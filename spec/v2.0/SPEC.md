@@ -41,47 +41,42 @@ The **Agent Trajectory Interchange Format (ATIF) v2.0** is a newline-delimited J
 
 ### Document Types
 
-Line 1 of every ATIF v2.0 document is a `meta` record declaring `schema_version: "ATIF-v2.0"` and `document_type: "events" | "trajectories"`:
-
-```mermaid
-flowchart TD
-    H["Agent Harness"] -->|"1:1 append-only emit"| E["events (.atif-e.jsonl)<br>Line 1: meta · Body: event, extension"]
-    E -->|"Stream Consolidation<br>(single or multi-trajectory)"| T["trajectories (.atif.jsonl / .atif.tar.zst)<br>Line 1: meta (+ optional manifest)<br>Body: session, trajectory, step, extension"]
-```
+Line 1 of every ATIF v2.0 document is a [`meta`](#document-header-and-manifest) record declaring `schema_version: "ATIF-v2.0"` and `document_type: "events" | "trajectories"`:
 
 | `document_type` | File Extension | Body Record `type`s | Purpose |
 | :--- | :--- | :--- | :--- |
-| `"events"` | `.atif-e.jsonl` | `"event"`, `"extension"` | Append-only stream emitted 1:1 as native harness events occur; derived fields (`step_id`, `final_metrics`, union `type` discriminators) are omitted until consolidation. |
-| `"trajectories"` | `.atif.jsonl`, `.atif.tar.zst` | `"session"`, `"trajectory"`, `"step"`, `"extension"` | Consolidated document holding one or more linear trajectories (roots, subagents, forks, candidates, rewinds) with an optional line-1 `meta.manifest` preview and optional `.atif.tar.zst` blob archive packaging. |
+| [`"events"`](#events-documents) | `.atif-e.jsonl` | `"event"`, `"extension"` | Append-only stream emitted 1:1 as native harness events occur; derived fields (`step_id`, `final_metrics`, union `type` discriminators) are omitted until [Stream Consolidation](#stream-consolidation-algorithm). |
+| [`"trajectories"`](#trajectories-documents-and-lineage) | `.atif.jsonl`, `.atif.tar.zst` | `"session"`, `"trajectory"`, `"step"`, `"extension"` | Consolidated document holding one or more linear trajectories (roots, subagents, forks, candidates, rewinds) with an optional line-1 [`meta.manifest`](#document-header-and-manifest) preview and optional [`.atif.tar.zst`](#portable-archive-layout) blob archive packaging. |
 
-### Minimal Examples
+### Paired Example: Events to Trajectories
 
-**Minimal `events` document (`.atif-e.jsonl`):**
+The paired fixtures below show one complete run: a user prompt (`ev-1`), a streamed agent turn sharing `response_id: "msg_01"` (`ev-2`, `ev-3`) with a `Bash` call and [`canonical.shell_command`](./references/canonical-actions.md) overlay, an asynchronous [`R2`](#r2-action-update-procedure) tool result (`ev-4`), a cancelled turn (`ev-5`), and a retry branching after `ev-4` (`ev-6`) that completes the run (`ev-7`). [Stream Consolidation](#stream-consolidation-algorithm) folds `ev-2`–`ev-4` into Step `2`, extracts `ev-5` into a [Delta Mode](#branching-modes) branch (`traj-1#retry-1`, `first_step_id: 3`), computes `final_metrics` and `meta.manifest`, and preserves trailing `extension` records.
 
-```jsonl
+```jsonl title="session.atif-e.jsonl"
 {"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T18:00:00Z"}}
-{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"my-agent","model":{"name":"claude-sonnet-4-5"}}}}}
-{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user","content":[{"text":"Check git status."}]}}}
-{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T18:00:02Z","step":{"source":"agent","content":[{"text":"Working tree is clean."}],"stop_reason":"completed"}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"environments":[{"os":"linux","cwd":"/workspace"}]}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user","content":[{"text":"Run pytest on auth."}]}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T18:00:02Z","response_id":"msg_01","step":{"source":"agent","content":[{"reasoning":{"text":"I'll run pytest on test_auth.py."}}],"metrics":{"input_tokens":1200,"output_tokens":0,"cache_read_tokens":1000}}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-3","timestamp":"2026-10-30T18:00:03Z","response_id":"msg_01","step":{"source":"agent","content":[{"text":"Running pytest now."},{"action_id":"toolu_01"}],"actions":[{"action_id":"toolu_01","type":"tool","name":"Bash","arguments":{"command":"pytest test_auth.py"},"canonical":{"shell_command":{"cwd":"/workspace","command":"pytest test_auth.py"}}}],"stop_reason":"tools","metrics":{"input_tokens":1200,"output_tokens":45,"cache_read_tokens":1000,"cost_usd":0.0015,"cost_source":"reported"}}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-4","timestamp":"2026-10-30T18:00:04Z","action":{"action_id":"toolu_01","output":[{"text":"1 passed in 0.12s"}],"canonical":{"shell_command":{"exit_code":0}},"end_time":"2026-10-30T18:00:04Z"}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-5","timestamp":"2026-10-30T18:00:05Z","response_id":"msg_bad","step":{"source":"agent","content":[{"text":" accidental extra edit..."}],"stop_reason":"cancelled","metrics":{"input_tokens":1300,"output_tokens":10,"cache_read_tokens":1200}}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-6","branch":{"after_event_id":"ev-4"},"timestamp":"2026-10-30T18:00:06Z","response_id":"msg_02","step":{"source":"agent","content":[{"text":"All auth tests pass."}],"stop_reason":"completed","metrics":{"input_tokens":1300,"output_tokens":20,"cache_read_tokens":1200,"cost_usd":0.0008,"cost_source":"reported"}}}}
+{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-7","timestamp":"2026-10-30T18:00:06Z","trajectory":{"status":"completed"}}}
 ```
 
-**Minimal `trajectories` document (`.atif.jsonl`):**
-
-```jsonl
-{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories","create_time":"2026-10-30T18:00:03Z"}}
-{"type":"trajectory","trajectory_id":"traj-1","trajectory":{"agent":{"name":"my-agent","model":{"name":"claude-sonnet-4-5"}},"status":"completed","step_count":2,"first_step_id":1}}
-{"type":"step","trajectory_id":"traj-1","step":{"step_id":1,"event_ids":["ev-1"],"source":"user","content":[{"type":"text","text":"Check git status."}]}}
-{"type":"step","trajectory_id":"traj-1","step":{"step_id":2,"event_ids":["ev-2"],"source":"agent","content":[{"type":"text","text":"Working tree is clean."}],"stop_reason":"completed"}}
+```jsonl title="session.atif.jsonl"
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories","create_time":"2026-10-30T18:00:07Z","manifest":{"sessions":[{"type":"session","session_id":"sess-1","session":{"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z","final_metrics":{"total_input_tokens":3800,"total_output_tokens":75,"total_cache_read_tokens":3400,"total_steps":4,"total_llm_calls":3,"total_duration_ms":5000.0}}}],"trajectories":[{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1","trajectory":{"agent":{"name":"claude-code","model":{"name":"claude-sonnet-4-5"}},"status":"completed","step_count":3,"first_step_id":1,"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z"}},{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1#retry-1","trajectory":{"parent_trajectory_id":"traj-1","parent_reason":"retry","parent_step_id":2,"parent_steps_excluded":true,"agent":{"name":"claude-code","model":{"name":"claude-sonnet-4-5"}},"status":"cancelled","step_count":1,"first_step_id":3,"start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z"}}]}}}
+{"type":"session","session_id":"sess-1","session":{"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z","final_metrics":{"total_input_tokens":3800,"total_output_tokens":75,"total_cache_read_tokens":3400,"total_steps":4,"total_llm_calls":3,"total_duration_ms":5000.0}}}
+{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1","trajectory":{"child_trajectory_ids":["traj-1#retry-1"],"trajectory_depth":0,"status":"completed","start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z","step_count":3,"first_step_id":1,"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"environments":[{"os":"linux","cwd":"/workspace"}],"final_metrics":{"total_input_tokens":2500,"total_output_tokens":65,"total_cache_read_tokens":2200,"total_cost_usd":0.0023,"cost_source":"reported","total_steps":3,"total_llm_calls":2,"total_duration_ms":5000.0}}}
+{"type":"step","session_id":"sess-1","trajectory_id":"traj-1","step":{"step_id":1,"event_ids":["ev-1"],"source":"user","start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:01Z","content":[{"type":"text","text":"Run pytest on auth."}]}}
+{"type":"step","session_id":"sess-1","trajectory_id":"traj-1","step":{"step_id":2,"event_ids":["ev-2","ev-3"],"source":"agent","start_time":"2026-10-30T18:00:02Z","end_time":"2026-10-30T18:00:04Z","content":[{"type":"reasoning","reasoning":{"text":"I'll run pytest on test_auth.py."}},{"type":"text","text":"Running pytest now."},{"type":"action","action_id":"toolu_01"}],"actions":[{"action_id":"toolu_01","event_ids":["ev-3","ev-4"],"type":"tool","name":"Bash","arguments":{"command":"pytest test_auth.py"},"output":[{"type":"text","text":"1 passed in 0.12s"}],"end_time":"2026-10-30T18:00:04Z","canonical":{"type":"shell_command","shell_command":{"cwd":"/workspace","command":"pytest test_auth.py","exit_code":0}}}],"stop_reason":"tools","metrics":{"input_tokens":1200,"output_tokens":45,"cache_read_tokens":1000,"cost_usd":0.0015,"cost_source":"reported","response_id":"msg_01"}}}
+{"type":"step","session_id":"sess-1","trajectory_id":"traj-1","step":{"step_id":3,"event_ids":["ev-6"],"source":"agent","start_time":"2026-10-30T18:00:06Z","end_time":"2026-10-30T18:00:06Z","content":[{"type":"text","text":"All auth tests pass."}],"stop_reason":"completed","metrics":{"input_tokens":1300,"output_tokens":20,"cache_read_tokens":1200,"cost_usd":0.0008,"cost_source":"reported","response_id":"msg_02"}}}
+{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1#retry-1","trajectory":{"parent_trajectory_id":"traj-1","parent_reason":"retry","parent_event_id":"ev-4","parent_step_id":2,"parent_steps_excluded":true,"ancestor_trajectory_ids":["traj-1"],"trajectory_depth":1,"status":"cancelled","start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z","step_count":1,"first_step_id":3,"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"final_metrics":{"total_input_tokens":1300,"total_output_tokens":10,"total_cache_read_tokens":1200,"total_steps":1,"total_llm_calls":1,"total_duration_ms":0.0}}}
+{"type":"step","session_id":"sess-1","trajectory_id":"traj-1#retry-1","step":{"step_id":3,"event_ids":["ev-5"],"source":"agent","start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z","content":[{"type":"text","text":" accidental extra edit..."}],"stop_reason":"cancelled","metrics":{"input_tokens":1300,"output_tokens":10,"cache_read_tokens":1200,"response_id":"msg_bad"}}}
+{"type":"extension","session_id":"sess-1","trajectory_id":"traj-1","extension":{"namespace":"com.example.annotation","data":{"id":"ann-1","step_id":3,"key":"accuracy","verdict":"POSITIVE","score":1.0}}}
 ```
 
-### Reading Paths
-
-| If you are building... | Read | Skip on first pass |
-| :--- | :--- | :--- |
-| **An event producer (harness / adapter)** | [Conventions](#conventions-and-conformance), [Wire Format](#wire-format-and-record-envelope), [Core Data Model](#core-data-model), [Metadata](#harness-environment-and-resource-metadata), [Metrics](#metrics-and-token-accounting), [Events Documents](#events-documents), [Canonical Actions](./references/canonical-actions.md), [Harness Examples](./references/harness-examples.md) | [Branching Modes](#branching-modes), [Stream Consolidation](#stream-consolidation-algorithm), [Archive Layout](#portable-archive-layout) |
-| **A reader, viewer, or SQL analyst** | [Conventions](#conventions-and-conformance), [Wire Format](#wire-format-and-record-envelope), [Core Data Model](#core-data-model), [Metadata](#harness-environment-and-resource-metadata)–[Extensions](#extensions-model), [Trajectories Documents](#trajectories-documents-and-lineage), [Security](#security-considerations), [Projections](./references/projections.md) | [Events Documents](#events-documents), [Stream Consolidation](#stream-consolidation-algorithm) |
-| **A consolidator or SDK** | All normative sections, [Appendix A](#appendix-a-end-to-end-consolidation-walkthrough), [Appendix B](#appendix-b-canonical-in-memory-sdk-model), and the conformance suite | [ATIF v1.x Migration](./references/v1-migration.md) |
-| **A v1.x → v2.0 migrator** | [Conventions](#conventions-and-conformance), [Core Data Model](#core-data-model), [ATIF v1.x Migration](./references/v1-migration.md), [Official Extensions](./references/extensions.md) | [Events Documents](#events-documents), [Stream Consolidation](#stream-consolidation-algorithm) |
+See [Appendix A](#appendix-a-end-to-end-consolidation-walkthrough) for the event-by-event consolidation trace, or download the raw fixtures directly ([`session.atif-e.jsonl`](./examples/session.atif-e.jsonl), [`session.atif.jsonl`](./examples/session.atif.jsonl)).
 
 ---
 
@@ -152,7 +147,7 @@ export type AtifRecordType = "meta" | "event" | "session" | "trajectory" | "step
 
 ### Record Envelope
 
-Every line in an ATIF v2.0 NDJSON file is one of six `AtifRecord` variants discriminated by `type`:
+Every line in an ATIF v2.0 NDJSON file is one of six `AtifRecord` variants discriminated by `type`, wrapping [`DocumentMeta`](#document-header-and-manifest), [`TrajectoryEvent`](#events-documents), [`Session`](#session), [`Trajectory`](#trajectory), [`Step`](#step), or [`ExtensionPayload`](#extension-payload):
 
 ```ts
 export interface MetaRecord {
@@ -268,12 +263,11 @@ export interface ExtensionPayload {
 
 ```mermaid
 flowchart LR
-    M["MetaRecord (line 1)<br>DocumentMeta + manifest?"]
-    S["SessionRecord (optional)<br>session_id"] --> T["TrajectoryRecord (1..N)<br>trajectory_id · parent_*"]
-    T --> ST["StepRecord (0..N)<br>step_id 1..N"]
-    ST --> CP["ContentPart[]<br>text · reasoning · data · media · action"]
-    ST --> AC["Action[]<br>call · output · canonical?"]
-    EXT["ExtensionRecord (0..N)<br>namespace + data"]
+    S["Session<br>(optional)"] -.-> T["Trajectory (1..N)<br>agent · environments"]
+    T -. "parent_trajectory_id" .-> T
+    T --> ST["Step (0..N)<br>step_id 1..N · metrics"]
+    ST --> CP["ContentPart[]<br>text · reasoning<br>data · media · action"]
+    ST --> AC["Action[]<br>call · output · canonical"]
 ```
 
 ### Session
@@ -296,9 +290,9 @@ export interface Session {
 | `title` | `string` | Optional | Human-readable session title. |
 | `start_time` | `Timestamp` | Derived | Earliest trajectory `start_time` in this file. |
 | `end_time` | `Timestamp` | Derived | Latest trajectory `end_time` in this file. |
-| `final_metrics` | `FinalMetrics` | Derived | Rollup across native steps (`original_trajectory_id == null`) in this file. |
+| `final_metrics` | [`FinalMetrics`](#step-and-final-metrics) | Derived | Rollup across native steps (`original_trajectory_id == null`) in this file. |
 | `tags` | `string[]` | Optional | Free-form session tags. |
-| `extensions` | `Extensions` | Optional | Namespaced session metadata. |
+| `extensions` | [`Extensions`](#extensions-model) | Optional | Namespaced session metadata. |
 
 ### Trajectory
 
@@ -363,13 +357,13 @@ export interface Trajectory {
 | `error` | `string` | Optional | Fatal trajectory-level error when `status` is `"failed"` or `"cancelled"`. |
 | `start_time` | `Timestamp` | Derived | Earliest step `start_time` (or earliest event timestamp). |
 | `end_time` | `Timestamp` | Derived | Latest step or action timestamp (falls back to event timestamp only when `step_count == 0`). |
-| `agent` | `AgentMetadata` | Required on full `trajectory` body records; optional in `meta.manifest` | Agent harness and model configuration. |
-| `environments` | `EnvironmentDefinition[]` | Optional | Runtime environments/sandboxes (`environments[0]` is default when `Action.environment_name` is omitted). |
+| `agent` | [`AgentMetadata`](#agent-metadata) | Required on full `trajectory` body records; optional in `meta.manifest` | Agent harness and model configuration. |
+| `environments` | [`EnvironmentDefinition[]`](#execution-environments) | Optional | Runtime environments/sandboxes (`environments[0]` is default when `Action.environment_name` is omitted). |
 | `step_count` | `number` | Derived | Count of serialized `StepRecord` lines for this trajectory. |
 | `first_step_id` | `number` | Derived | Starting `step_id` (`1` by default; `K` or `K+1` in Delta Mode; omitted when `step_count == 0`). |
-| `final_metrics` | `FinalMetrics` | Derived | Rollup across serialized `StepRecord` lines (and tool-internal `Action.metrics`). |
+| `final_metrics` | [`FinalMetrics`](#step-and-final-metrics) | Derived | Rollup across serialized `StepRecord` lines (and tool-internal `Action.metrics`). |
 | `tags`, `notes` | `string[]`, `string` | Optional | Free-form labels and human/harness remarks. |
-| `truncated_fields`, `extensions` | maps | Optional | Local truncation metadata and namespaced extensions. |
+| `truncated_fields`, `extensions` | maps | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
 
 **`TrajectoryLineageReason` standard values (open vocabulary):**
 
@@ -424,15 +418,15 @@ export interface Step {
 | `source` | `"system"` \| `"user"` \| `"agent"` | Required | Required | Closed vocabulary identifying who produced the step. |
 | `agent_name` | `string` | Optional | Optional | Step-level override when different from `Trajectory.agent.name` (matches `agent.subagents[].name`). |
 | `start_time`, `end_time` | `Timestamp` | Optional | Optional / Derived | Turn start and end timestamps. |
-| `model` | `ModelMetadata` | Optional | Optional | Step-level model override when different from `Trajectory.agent.model`. |
-| `compaction` | `CompactionInfo` | Optional | Optional | Context compaction metadata when this step compacts, truncates, or injects context. |
-| `content` | `ContentPart[]` | Optional | Optional | Interleaved multimodal blocks and `{ type: "action", action_id }` invocation markers in exact generation order. |
-| `actions` | `Action[]` | Optional | Optional | Actions executed during this step. |
-| `citations` | `Citation[]` | Optional | Optional | Cited sources or grounding references returned for this step. |
+| `model` | [`ModelMetadata`](#model-metadata) | Optional | Optional | Step-level model override when different from `Trajectory.agent.model`. |
+| `compaction` | [`CompactionInfo`](#context-compaction) | Optional | Optional | Context compaction metadata when this step compacts, truncates, or injects context. |
+| `content` | [`ContentPart[]`](#multimodal-content-and-citations) | Optional | Optional | Interleaved multimodal blocks and `{ type: "action", action_id }` invocation markers in exact generation order. |
+| `actions` | [`Action[]`](#actions-and-approvals) | Optional | Optional | Actions executed during this step. |
+| `citations` | [`Citation[]`](#multimodal-content-and-citations) | Optional | Optional | Cited sources or grounding references returned for this step. |
 | `error` | `string` | Optional | Optional | Error description when the step itself failed (`stop_reason: "errored"`). |
 | `stop_reason` | `string` | Optional | Optional | Open vocabulary: `"completed"`, `"tools"`, `"cancelled"`, `"max_tokens"`, `"timed_out"`, `"errored"`, `"refused"`. |
-| `metrics` | `StepMetrics` | Optional | Optional | Token, cost, latency, and RL token-ID metrics for this step. |
-| `truncated_fields`, `extensions` | maps | Optional | Optional | Local truncation metadata and namespaced extensions. |
+| `metrics` | [`StepMetrics`](#step-and-final-metrics) | Optional | Optional | Token, cost, latency, and RL token-ID metrics for this step. |
+| `truncated_fields`, `extensions` | maps | Optional | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
 
 **Copied step accounting:**
 
@@ -586,11 +580,11 @@ export interface ApprovalInfo {
 | `uri` | `ArdUrn` \| `string` | Optional | Optional | ARD URN or tool URI (see [Resource Identifiers](#resource-identifiers)). |
 | `arguments` | `Record<string, unknown>` | Optional | Optional | Raw tool call arguments. |
 | `approval` | `ApprovalInfo` | Optional | Optional | Human, agent, or policy approval decision (`decision` and `authority` are closed vocabularies). |
-| `output` | `ContentPart[]` | Optional | Optional | Multimodal action result parts. |
-| `canonical` | `CanonicalAction` | Optional | Optional | Harness-agnostic semantic overlay (see [Canonical Actions Catalog](./references/canonical-actions.md)). |
-| `model`, `metrics` | structs | Optional | Optional | Populated when the action itself performs an internal LLM call. |
+| `output` | [`ContentPart[]`](#multimodal-content-and-citations) | Optional | Optional | Multimodal action result parts. |
+| `canonical` | [`CanonicalAction`](./references/canonical-actions.md) | Optional | Optional | Harness-agnostic semantic overlay (see [Canonical Actions Catalog](./references/canonical-actions.md)). |
+| `model`, `metrics` | [`ModelMetadata`](#model-metadata), [`StepMetrics`](#step-and-final-metrics) | Optional | Optional | Populated when the action itself performs an internal LLM call. |
 | `start_time`, `end_time` | `Timestamp` | Optional | Optional / Derived | Action start and end timestamps. |
-| `truncated_fields`, `extensions` | maps | Optional | Optional | Local truncation metadata and namespaced extensions. |
+| `truncated_fields`, `extensions` | maps | Optional | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
 
 **Action invariants:**
 
@@ -958,7 +952,7 @@ The normative schemas for the three official `com.harborframework.*` namespaces 
 
 ## Events Documents
 
-An `"events"` document (`.atif-e.jsonl`) begins with line 1 `type: "meta"` (`document_type: "events"`), followed by `EventRecord` (`type: "event"`) and optional `ExtensionRecord` (`type: "extension"`) lines.
+An `"events"` document (`.atif-e.jsonl`) begins with line 1 `type: "meta"` (`document_type: "events"`), followed by `EventRecord` (`type: "event"`) and optional `ExtensionRecord` (`type: "extension"`) lines. Event streams fold deterministically into [`"trajectories"` documents](#trajectories-documents-and-lineage) via the [Stream Consolidation Algorithm](#stream-consolidation-algorithm); see [Translating Native Harness Formats](./references/harness-examples.md) for harness-specific emission patterns.
 
 ### Event Records and Patches
 
@@ -1041,6 +1035,8 @@ export interface TrajectoryPatch {
 
 ## Trajectories Documents and Lineage
 
+A `"trajectories"` document (`.atif.jsonl` or [`.atif.tar.zst`](#portable-archive-layout)) serializes consolidated [`Session`](#session), [`Trajectory`](#trajectory), [`Step`](#step), and [`Extension`](#extension-payload) records (produced either directly or by [Stream Consolidation](#stream-consolidation-algorithm)) and projects directly into the Protobuf and SQL schemas in [Wire & Warehouse Projections](./references/projections.md).
+
 ### Record Ordering and Self-Containment
 
 1. **Header**: Line 1 MUST be a `meta` record (`document_type: "trajectories"`). Subsequent lines MUST NOT have `type: "meta"`.
@@ -1060,25 +1056,13 @@ export interface TrajectoryPatch {
 
 ### Branching Modes
 
-Every branch is a sibling `trajectory` record plus its `step` records, keeping `(trajectory_id, step_id)` unique across NDJSON, Protobuf, and SQL. Context-continuing branches (`"rewind"`, `"retry"`, `"candidate"`, `"fork"`, `"continuation"`) serialize shared prefix steps in one of two modes:
+Every branch is a sibling `trajectory` record plus its `step` records, keeping `(trajectory_id, step_id)` unique across NDJSON, Protobuf, and SQL. Context-continuing branches (`"rewind"`, `"retry"`, `"candidate"`, `"fork"`, `"continuation"`) serialize shared prefix steps in one of two modes—illustrated below for the retry fork after `ev-4` from the [paired example](#paired-example-events-to-trajectories):
 
-```mermaid
-flowchart LR
-    subgraph Trunk["traj-1 (Trunk)"]
-      direction LR
-      T1["Step 1<br>user"] --> T2["Step 2<br>agent (fork @ ev-4)"] --> T3["Step 3<br>agent (ev-6)"]
-    end
-    subgraph Delta["traj-1#retry-1 (Delta Mode)"]
-      direction LR
-      D3["Step 3<br>first_step_id: 3<br>parent_steps_excluded: true"]
-    end
-    subgraph Self["traj-1#retry-1 (Self-Contained)"]
-      direction LR
-      S1["Step 1*<br>copied"] --> S2["Step 2*<br>copied"] --> S3["Step 3<br>native"]
-    end
-    T2 -. "Delta" .-> D3
-    T2 -. "Self-Contained" .-> S1
-```
+| Mode | `first_step_id` | Step 1 | Step 2 *(fork @ `ev-4`)* | Step 3 |
+| :--- | :---: | :--- | :--- | :--- |
+| **`traj-1`** *(trunk)* | `1` | `user` (`ev-1`) | `agent` + `Bash` (`ev-2`–`ev-4`) | `agent` `"All auth tests pass."` (`ev-6`) |
+| **`traj-1#retry-1`** — **Delta** (`parent_steps_excluded: true`) | `3` | *(omitted)* | *(omitted)* | `agent` cancelled (`ev-5`) |
+| **`traj-1#retry-1`** — **Self-Contained** (`parent_steps_excluded: false`) | `1` | copied (`traj-1`) | copied (`traj-1`) | `agent` cancelled (`ev-5`, native) |
 
 - **Delta Mode (`parent_steps_excluded: true`)**: Valid only when `parent_trajectory_id` appears earlier in the same file (default for in-session `"rewind"`, `"retry"`, and `"candidate"`). Omits unchanged leading prefix steps `1..p` that neither folded a branch event nor were updated on the parent after `parent_event_id`, normally starting at `first_step_id = parent_step_id + 1` (or `step_count: 0` if no step diverged or was added). When `parent_event_id` falls mid-step (or a late parent update mutates a prefix step after `parent_event_id`), the child retains its fork-consistent step from the first diverged index (e.g., Step `K`, containing pre-fork + branch events, never post-fork parent events).
 - **Self-Contained Mode (`parent_steps_excluded` omitted/`false`)**: Required when the parent is not in the same file (such as standalone session forks) or when explicitly exported self-contained. Includes every step from `1`, stamping steps opened at or before `parent_event_id` with `original_trajectory_id: "<parent_id>"` and `original_trajectory_reason`.
@@ -1125,15 +1109,16 @@ Each linear event sequence (`trunk` and each child trajectory) is folded by a 3-
 
 ```mermaid
 stateDiagram-v2
+    direction LR
     [*] --> IDLE
-    IDLE --> IDLE : R3 (user / system)
-    IDLE --> GENERATING : R6 (agent / new action)
-    GENERATING --> GENERATING : R7 (merge) / R8 (new turn)
-    GENERATING --> OBSERVED : R2 (action output)
-    OBSERVED --> OBSERVED : R2 / R9 (outputs or metrics)
-    OBSERVED --> GENERATING : R10 (new agent turn)
-    GENERATING --> IDLE : R4 (user / system)
-    OBSERVED --> IDLE : R4 (user / system)
+    IDLE --> IDLE : R3
+    IDLE --> GENERATING : R6
+    GENERATING --> GENERATING : R7 / R8
+    GENERATING --> OBSERVED : R2
+    OBSERVED --> OBSERVED : R2 / R9
+    OBSERVED --> GENERATING : R10
+    GENERATING --> IDLE : R4
+    OBSERVED --> IDLE : R4
 ```
 
 Rules are evaluated in strict precedence order (`R1`, `R2`, `R3`/`R4`, `R5`, `R9`, then `R6`/`R7`/`R8`/`R10`):
