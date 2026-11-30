@@ -150,21 +150,19 @@ if (fileExists('spec/v2.0/references/projections/index.html')) {
 if (fileExists('spec/index.html')) {
   const specRedirectHtml = readDist('spec/index.html');
   check(
-    specRedirectHtml.includes('/spec/v1.8/'),
-    '/spec/index.html does not redirect to latest final /spec/v1.8/'
+    specRedirectHtml.includes('/spec/v2.0/'),
+    '/spec/index.html does not redirect to latest final /spec/v2.0/'
   );
 }
 
 if (fileExists('spec/v2.0/index.html')) {
   const v2Html = readDist('spec/v2.0/index.html');
-  check(v2Html.includes('v2.0 (Draft)'), 'v2.0 page missing derived "v2.0 (Draft)" label');
+  check(v2Html.includes('v2.0 (Latest)'), 'v2.0 page missing derived "v2.0 (Latest)" label');
   check(
-    v2Html.includes('data-spec-role="draft"'),
-    'v2.0 (Draft) page missing Working Draft SpecStatusBanner'
-  );
-  check(
-    v2Html.includes('/spec/v1.8/'),
-    'v2.0 (Draft) banner must link to latest final /spec/v1.8/'
+    !v2Html.includes('data-spec-role="legacy"') &&
+      !v2Html.includes('data-spec-role="archived"') &&
+      !v2Html.includes('data-spec-role="draft"'),
+    'v2.0 (Latest) should not render a legacy/archived/draft status banner'
   );
   const peleCount = (v2Html.match(/class="pele\b/g) ?? []).length;
   check(
@@ -201,12 +199,14 @@ if (fileExists('spec/v2.0/changelog/index.html')) {
 
 if (fileExists('spec/v1.8/index.html')) {
   const v18Html = readDist('spec/v1.8/index.html');
-  check(v18Html.includes('v1.8 (Latest)'), 'v1.8 page missing derived "v1.8 (Latest)" label');
+  check(v18Html.includes('v1.8 (Legacy)'), 'v1.8 page missing derived "v1.8 (Legacy)" label');
   check(
-    !v18Html.includes('data-spec-role="legacy"') &&
-      !v18Html.includes('data-spec-role="archived"') &&
-      !v18Html.includes('data-spec-role="draft"'),
-    'v1.8 (Latest) should not render a legacy/archived/draft status banner'
+    v18Html.includes('data-spec-role="legacy"'),
+    'v1.8 (Legacy) page missing Legacy SpecStatusBanner'
+  );
+  check(
+    v18Html.includes('/spec/v2.0/'),
+    'v1.8 (Legacy) banner must link to latest final /spec/v2.0/'
   );
 }
 
@@ -222,8 +222,8 @@ for (const archivedVer of ['v1.0', 'v1.1', 'v1.2', 'v1.3', 'v1.4', 'v1.5', 'v1.6
       `${archivedVer} page missing Archived SpecStatusBanner`
     );
     check(
-      html.includes('/spec/v1.8/'),
-      `${archivedVer} Archived banner must link to latest final /spec/v1.8/`
+      html.includes('/spec/v2.0/'),
+      `${archivedVer} Archived banner must link to latest final /spec/v2.0/`
     );
   }
 }
@@ -463,8 +463,8 @@ if (fs.existsSync(firebasePath)) {
 
     const redirects = fb?.hosting?.redirects ?? [];
     check(
-      redirects.some((r) => r.source === '/spec' && r.destination === '/spec/v1.8/'),
-      'firebase.json missing /spec -> /spec/v1.8/ redirect'
+      redirects.some((r) => r.source === '/spec' && r.destination === '/spec/v2.0/'),
+      'firebase.json missing /spec -> /spec/v2.0/ redirect'
     );
 
     const headers = fb?.hosting?.headers ?? [];

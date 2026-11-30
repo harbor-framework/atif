@@ -50,7 +50,7 @@ export const GET: APIRoute = () => {
     '',
     '# ATIF (Agent Trajectory Interchange Format)',
     '',
-    'ATIF v2.0 (working draft) is a unified NDJSON standard for AI agent interaction traces with two document modes sharing one `AtifRecord` envelope: append-only runtime **events** (`.atif-e.jsonl`, `document_type: "events"`) and consolidated **trajectories** (`.atif.jsonl` / `.atif.tar.zst`, `document_type: "trajectories"`).',
+    `ATIF ${vDir}${primary?.role === 'draft' ? ' (working draft)' : ''} is a unified NDJSON standard for AI agent interaction traces with two document modes sharing one \`AtifRecord\` envelope: append-only runtime **events** (\`.atif-e.jsonl\`, \`document_type: "events"\`) and consolidated **trajectories** (\`.atif.jsonl\` / \`.atif.tar.zst\`, \`document_type: "trajectories"\`).`,
     'Readers dispatch on line 1 `meta.document_type` (never filename alone), fold event streams deterministically into contiguous `1..N` steps via 3-phase consolidation, and validate lines against JSON Schema 2020-12.',
     'Every page on this site exposes a raw `.md` mirror; fetch only the specific same-origin documents below needed for your task.',
     '',

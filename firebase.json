@@ -10,12 +10,12 @@
     "redirects": [
       {
         "source": "/spec",
-        "destination": "/spec/v1.8/",
+        "destination": "/spec/v2.0/",
         "type": 302
       },
       {
         "source": "/spec/",
-        "destination": "/spec/v1.8/",
+        "destination": "/spec/v2.0/",
         "type": 302
       },
       {

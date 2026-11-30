@@ -457,7 +457,7 @@ export function buildStarlightSidebar(activeVersionDir?: string): SidebarGroupIt
     groups.push({
       label: 'Specification (v2.0)',
       items: [
-        { label: 'Core Specification', link: '/spec/v2.0/', badge: { text: 'Draft', variant: 'note' } },
+        { label: 'Core Specification', link: '/spec/v2.0/', badge: { text: 'Latest', variant: 'success' } },
         { label: 'v2.0 Changelog', link: '/spec/v2.0/changelog/' },
         { label: 'Version History', link: '/spec/changelog/' },
       ],

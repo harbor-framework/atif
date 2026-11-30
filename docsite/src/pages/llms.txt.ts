@@ -53,7 +53,7 @@ export const GET: APIRoute = () => {
   }
 
   if (latest) {
-    appendVersionSection(lines, latest, `Specification (${latest.dirName} — Latest Final)`);
+    appendVersionSection(lines, latest, `Specification (${latest.dirName} — Latest)`);
   }
 
   lines.push(
