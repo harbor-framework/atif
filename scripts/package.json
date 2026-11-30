@@ -5,7 +5,9 @@
   "type": "module",
   "description": "Validation scripts for ATIF specifications, JSON Schema 2020-12 definitions, examples, and conformance fixtures.",
   "scripts": {
-    "validate": "node validate-spec.mjs"
+    "validate": "node validate-spec.mjs",
+    "sync:mintlify": "node sync-mintlify.mjs",
+    "check:mintlify": "node sync-mintlify.mjs --check"
   },
   "dependencies": {
     "ajv": "^8.17.1",

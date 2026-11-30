@@ -4,15 +4,15 @@ on:
   push:
     branches: [main]
     paths:
-      - "docsite/**"
+      - "docs-mintlify/**"
       - "spec/**"
-      - "firebase.json"
+      - "scripts/sync-mintlify.mjs"
       - ".github/workflows/docsite-ci.yml"
   pull_request:
     paths:
-      - "docsite/**"
+      - "docs-mintlify/**"
       - "spec/**"
-      - "firebase.json"
+      - "scripts/sync-mintlify.mjs"
       - ".github/workflows/docsite-ci.yml"
   workflow_dispatch:
 
@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   build-and-verify:
-    name: Build & Verify Astro Docs Site
+    name: Verify Mintlify Docs Site
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -36,11 +36,16 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: docsite/package-lock.json
+          cache-dependency-path: scripts/package-lock.json
 
-      - name: Install dependencies, build, and verify site
-        working-directory: docsite
+      - name: Verify docs-mintlify is in sync with spec/
+        working-directory: scripts
         run: |
           npm ci
-          npm run build
-          node tests/verify-build.mjs
+          node sync-mintlify.mjs --check
+
+      - name: Validate Mintlify config, MDX, and links
+        working-directory: docs-mintlify
+        run: |
+          npx --yes mint@4.3.107 validate
+          npx --yes mint@4.3.107 broken-links

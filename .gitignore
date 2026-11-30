@@ -9,10 +9,9 @@ Thumbs.db
 !.vscode/extensions.json
 !.vscode/settings.json
 
-# Node.js / Astro documentation site
+# Node.js / Mintlify local caches
 node_modules/
-docsite/dist/
-docsite/.astro/
+.mintlify/
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*

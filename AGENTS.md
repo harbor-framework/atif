@@ -12,11 +12,10 @@ Operational guide for AI coding agents working in `harbor-framework/atif`.
 | `spec/v2.0/` | ATIF v2.0 specification (`SPEC.md`, `CHANGELOG.md`), companion `references/*.md`, machine-readable `schema/` (`atif.proto`, `warehouse.sql`, `*.schema.json`, `buf.yaml`), and `examples/*.jsonl`. **Immutable once finalized.** |
 | `spec/CHANGELOG.md` | Master version timeline across all ATIF releases. |
 | `conformance/` | Language-agnostic test suite (`manifest.json`, `v1/`, `v2/events/`, `v2/trajectories/`, `v2/consolidation/`). |
-| `scripts/` | Spec & schema verification scripts (`validate-spec.mjs`, `validate-sql.py`). |
-| `docsite/` | Static Astro + Starlight site reading `spec/` directly via Content Collections, plus interactive Ajv validator, `.md` mirrors, `/llms.txt`, and `/.well-known/skills/` DVS endpoints. |
+| `scripts/` | Spec & schema verification and docs sync scripts (`validate-spec.mjs`, `validate-sql.py`, `sync-mintlify.mjs`). |
+| `docs-mintlify/` | Mintlify documentation site matching `docs.harborframework.com` (`luma` theme). `spec/`, `schema/`, `skill.md`, and `docs.json` are generated from `spec/` by `scripts/sync-mintlify.mjs`; authored pages live at `index.mdx` and `guides/*.mdx`. |
 | `sdks/` | Official SDK packages (`sdks/python/` minimal skeleton) and multi-language roadmap (`sdks/README.md`). |
 | `rfcs/` | Specification proposal workflow (`README.md`) and `TEMPLATE.md`. |
-| `firebase.json` | Firebase Hosting static deployment configuration (`public: "docsite/dist"`, redirects, MIME headers). |
 | `.github/workflows/` | CI pipelines: `spec-ci.yml`, `docsite-ci.yml`, `python-sdk-ci.yml`. |
 
 ## Critical Invariants
@@ -28,18 +27,18 @@ Operational guide for AI coding agents working in `harbor-framework/atif`.
   - `status`: strictly `"draft"` or `"final"` (never `"latest"`, `"legacy"`, or `"archived"`).
   - `supersedes`: optional backward-only pointer (omit on `v1.0` and `spec/CHANGELOG.md`).
   - **NEVER** add a `superseded_by` field.
-- `docsite/` derives **Latest**, **Legacy**, **Archived**, and **Draft** roles, badges, redirects, and banners purely in code by sorting discovered versions.
+- `scripts/sync-mintlify.mjs` derives **Latest**, **Legacy**, **Archived**, and **Draft** roles, badges, redirects, and banners purely in code by sorting discovered versions.
 
 ### 2. Single Source of Truth
 
-- `docsite/` reads `spec/**/*.md`, `spec/v2.0/schema/*`, and `spec/*/examples/*` directly from disk at build time. Never copy or vendor `spec/` files into `docsite/src/`.
+- `spec/` is the canonical source of truth and must remain pure, Mintlify-free CommonMark. Never edit generated files under `docs-mintlify/spec/`, `docs-mintlify/schema/`, `docs-mintlify/skill.md`, or `docs-mintlify/docs.json` by hand — regenerate them with `node scripts/sync-mintlify.mjs` (drift is enforced in CI via `--check`).
 - When modifying a `"draft"` spec version, keep normative prose (`SPEC.md`, `references/*.md`), machine-readable schemas (`atif.proto`, `warehouse.sql`, `*.schema.json`), examples, and `conformance/` fixtures strictly synchronized.
 
 ### 3. Build & Hygiene Rules
 
-- Never commit generated build outputs or local environment files (`docsite/dist/`, `docsite/.astro/`, `node_modules/`, `.venv/`, `__pycache__/`, `.firebase/`, `.firebaserc`).
+- Never commit local environment or cache files (`node_modules/`, `.venv/`, `__pycache__/`, `.mintlify/`).
 - Do **not** create `CLAUDE.md`.
-- Keep changes minimal and scoped to the relevant area (`spec/`, `conformance/`, `docsite/`, `sdks/`, or `rfcs/`).
+- Keep changes minimal and scoped to the relevant area (`spec/`, `conformance/`, `docs-mintlify/`, `scripts/`, `sdks/`, or `rfcs/`).
 
 ## Verification Commands
 
@@ -58,10 +57,12 @@ Run the commands matching the areas you touched before finishing a task:
 uv run --with sqlglot python3 scripts/validate-sql.py spec/v2.0/schema/warehouse.sql
 ```
 
-### Documentation Site
+### Documentation Site (`docs-mintlify/`)
 
 ```bash
-(cd docsite && npm ci && npm run build && node tests/verify-build.mjs)
+# Regenerate after spec/ edits, then verify drift + Mintlify build & links
+node scripts/sync-mintlify.mjs --check
+(cd docs-mintlify && npx --yes mint@4.3.107 validate && npx --yes mint@4.3.107 broken-links)
 ```
 
 ### Python SDK (`sdks/python/`)

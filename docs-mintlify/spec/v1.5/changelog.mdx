@@ -1,0 +1,29 @@
+---
+title: "ATIF v1.5 Changelog"
+sidebarTitle: "v1.5 Changelog"
+description: "Release notes for ATIF v1.5: optional tool_definitions on AgentSchema for SFT pipelines."
+---
+
+{/* AUTO-GENERATED from spec/v1.5/CHANGELOG.md — do not edit directly. Run: node scripts/sync-mintlify.mjs */}
+
+<Info>
+  **Archived** — ATIF v1.5 is preserved verbatim for historical reference. New work should target [ATIF v2.0](/spec/v2.0).
+</Info>
+
+- **Schema Version:** `ATIF-v1.5`
+- **Release Date:** 2025-12-22
+- **Supersedes:** ATIF v1.4
+- **Provenance:** [harbor-framework/harbor#225](https://github.com/harbor-framework/harbor/pull/225) · Commit [`c573843e`](https://github.com/harbor-framework/harbor/commit/c573843e92437a0937b13fa6b5c6be44a3bf5f8b) (`docs/rfcs/0001-trajectory-format.md`)
+
+## Summary
+
+Adds structured tool/function definitions to `AgentSchema` so supervised fine-tuning (SFT) pipelines can reconstruct exact function-calling schemas alongside trajectories.
+
+## Changes
+
+- Added optional `tool_definitions` array field to `AgentSchema`, with each element following OpenAI's function-calling schema (`type` and `function` fields containing the tool signature and documentation).
+- Updated the end-to-end example trajectory to `ATIF-v1.5` illustrating `agent.tool_definitions`.
+
+## Specification
+
+Read the archival [ATIF v1.5 Specification](/spec/v1.5).

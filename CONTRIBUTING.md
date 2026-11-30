@@ -25,11 +25,11 @@ Contributions that strengthen test coverage are always welcome:
 - Add valid and invalid edge-case fixtures under `conformance/v1/` or `conformance/v2/` and register them in `conformance/manifest.json`.
 - Ensure every new invalid fixture fails for the exact schema or invariant violation described in `manifest.json`.
 
-### 3. Documentation Site (`docsite/`)
+### 3. Documentation Site (`docs-mintlify/`)
 
-- The Astro + Starlight site reads directly from `spec/` at build time — do not duplicate specification files into `docsite/`.
-- Authored guides live under `docsite/src/content/docs/guides/`.
-- Keep the site maximally accessible to both humans and coding agents: every doc page must produce a clean `.md` mirror, pass link checks, and preserve valid `/.well-known/skills/` DVS skill metadata.
+- Keep `spec/` pure and Mintlify-free. Generated files under `docs-mintlify/spec/`, `docs-mintlify/schema/`, `docs-mintlify/skill.md`, and `docs-mintlify/docs.json` are produced by `node scripts/sync-mintlify.mjs` — do not hand-edit them.
+- Authored pages live at `docs-mintlify/index.mdx` and `docs-mintlify/guides/*.mdx`.
+- Run `node scripts/sync-mintlify.mjs --check`, `mint validate`, and `mint broken-links` before opening a PR.
 
 ### 4. SDKs & Tooling (`sdks/`)
 
@@ -46,8 +46,9 @@ Run the checks corresponding to the directories you modified:
 (cd scripts && npm ci && node validate-spec.mjs)
 uv run --with sqlglot python3 scripts/validate-sql.py spec/v2.0/schema/warehouse.sql
 
-# Documentation site build & agent-endpoint verification
-(cd docsite && npm ci && npm run build && node tests/verify-build.mjs)
+# Documentation site sync & Mintlify validation
+node scripts/sync-mintlify.mjs --check
+(cd docs-mintlify && npx --yes mint@4.3.107 validate && npx --yes mint@4.3.107 broken-links)
 
 # Python SDK checks
 (cd sdks/python && uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run pytest)
@@ -58,7 +59,7 @@ uv run --with sqlglot python3 scripts/validate-sql.py spec/v2.0/schema/warehouse
 - Keep PRs focused: separate normative spec/RFC PRs from docsite or SDK implementation PRs whenever possible.
 - Write clear PR descriptions explaining **why** the change is needed and referencing relevant RFCs or issues.
 - Ensure all CI checks (`spec-ci`, `docsite-ci`, `python-sdk-ci`) pass before requesting final review.
-- Do not commit generated artifacts (`docsite/dist/`, `node_modules/`, `.venv/`, `.firebase/`).
+- Do not commit local cache or environment files (`node_modules/`, `.venv/`, `.mintlify/`).
 
 ## Licensing
 
