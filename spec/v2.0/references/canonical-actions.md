@@ -29,7 +29,7 @@ Common primitive and metadata types (`ArdUrn`, `Extensions`, `FinalMetrics`, `Mo
 
 ---
 
-## Envelope and Shared Types
+## Canonical Action Envelope
 
 ### `CanonicalAction`
 
@@ -121,42 +121,7 @@ export interface CanonicalMcpProvenance {
 - `server_identifier`: Optional ARD URN (`"urn:air:..."`) for the MCP server.
 - `tool_name`: Unprefixed MCP tool name invoked on the server (e.g., `"get_issue"`, `"read_file"`).
 
-*Informative mappings:* `mcp__<server>__<tool>` (Claude Code, OpenCode, Pi), `MCP_TOOL` (Antigravity).
-
-### `FileScope`
-
-Closed vocabulary classifying the logical storage scope of filesystem actions:
-
-```ts
-export type FileScope =
-  | "workspace"
-  | "computer"
-  | "memory"
-  | "session"
-  | "scratch"
-  | "artifact";
-```
-
-| Value | Meaning |
-| :--- | :--- |
-| `"workspace"` | Project repository or working directory files. |
-| `"computer"` | Host/container OS files outside the project workspace. |
-| `"memory"` | Persistent cross-session agent memory files (e.g., `CLAUDE.md`, `MEMORY.md`). |
-| `"session"` | Ephemeral session state or plan files. |
-| `"scratch"` | Throwaway scratchpad or temporary directory files. |
-| `"artifact"` | Structured deliverable artifacts presented to the user. |
-
-### `MessageParticipant`
-
-Participant identity in multi-agent messaging (`message_send` and `message_read`), separating local runtime handle (`name`), execution path (`trajectory_id`), and catalog identity (`identifier`):
-
-```ts
-export interface MessageParticipant {
-  name?: string;
-  trajectory_id?: string;
-  identifier?: ArdUrn | string;
-}
-```
+*Example mappings:* `mcp__<server>__<tool>` (Claude Code, OpenCode, Pi), `MCP_TOOL` (Antigravity).
 
 ---
 
@@ -172,7 +137,7 @@ export interface CanonicalMultiAction {
 }
 ```
 
-*Informative mappings:* `multi_tool_use.parallel`, multi-file `apply_patch` batches, code-mode action batches.
+*Example mappings:* `multi_tool_use.parallel`, multi-file `apply_patch` batches, code-mode action batches.
 
 ---
 
@@ -199,7 +164,7 @@ export interface CanonicalSubagent {
 - `prompt`: Task prompt delegated to the subagent.
 - `usage`: Informational aggregated token/cost usage for the subagent run (not double-counted into parent or session `final_metrics`).
 
-*Informative mappings:* `Task`, `Agent` (Claude Code); `spawn_agent` (Codex); `task` (OpenCode, DeepAgents); `invoke_subagent` (Antigravity); `delegate_to_agent` (Goose).
+*Example mappings:* `Task`, `Agent` (Claude Code); `spawn_agent` (Codex); `task` (OpenCode, DeepAgents); `invoke_subagent` (Antigravity); `delegate_to_agent` (Goose).
 
 ### `message_send`
 
@@ -225,7 +190,7 @@ export interface CanonicalMessageSend {
 - `channel_id`, `thread_id`, `message_id`: Board/channel/room ID, thread ID, and assigned message ID or board sequence number.
 - `message`: Optional message body (subject to `Action.truncated_fields["canonical.message_send.message"]` when oversized).
 
-*Informative mappings:* `SendMessage` (Claude Code); `send_input` (Codex); `send_message`, `post_message` (Antigravity); `post`, `reply` (Vercel Board).
+*Example mappings:* `SendMessage` (Claude Code); `send_input` (Codex); `send_message`, `post_message` (Antigravity); `post`, `reply` (Vercel Board).
 
 ### `message_read`
 
@@ -246,7 +211,19 @@ export interface CanonicalMessageRead {
 - `senders`: Sender participants of the messages read, when known.
 - `wait`: `true` when the action parks or blocks waiting for incoming messages.
 
-*Informative mappings:* `read_board`, `swarm_wait` (Antigravity); `read`, `wait` (Vercel Board).
+*Example mappings:* `read_board`, `swarm_wait` (Antigravity); `read`, `wait` (Vercel Board).
+
+### `MessageParticipant`
+
+Participant identity shared by `message_send` and `message_read`, separating local runtime handle (`name`), execution path (`trajectory_id`), and catalog identity (`identifier`):
+
+```ts
+export interface MessageParticipant {
+  name?: string;
+  trajectory_id?: string;
+  identifier?: ArdUrn | string;
+}
+```
 
 ### `elicitation`
 
@@ -263,7 +240,7 @@ export interface CanonicalElicitation {
 - `choices`: Optional selectable options offered to the user.
 - `requested_schema`: Optional JSON Schema when requesting structured form input.
 
-*Informative mappings:* `AskUserQuestion` (Claude Code); `request_user_input` (Codex); `question` (OpenCode); `ask_question` (Antigravity).
+*Example mappings:* `AskUserQuestion` (Claude Code); `request_user_input` (Codex); `question` (OpenCode); `ask_question` (Antigravity).
 
 ### `timer`
 
@@ -283,7 +260,7 @@ export interface CanonicalTimer {
 - `expire_time`: Absolute wall-clock expiration timestamp.
 - `prompt`: Wakeup prompt delivered when the timer or cron fires.
 
-*Informative mappings:* `schedule` (Antigravity).
+*Example mappings:* `schedule` (Antigravity).
 
 ### `synthetic_context`
 
@@ -316,7 +293,7 @@ export interface CanonicalTaskStatus {
 - `wait`: `true` when waiting for progress or completion rather than returning an instant snapshot.
 - `wait_timeout_sec`: Maximum seconds waited for output or completion.
 
-*Informative mappings:* `TaskOutput` (Claude Code); `manage_task` (`status`, Antigravity); `wait` (Codex).
+*Example mappings:* `TaskOutput` (Claude Code); `manage_task` (`status`, Antigravity); `wait` (Codex).
 
 ### `task_list`
 
@@ -329,7 +306,7 @@ export interface CanonicalTaskList {
 }
 ```
 
-*Informative mappings:* `manage_task` (`list`, Antigravity).
+*Example mappings:* `manage_task` (`list`, Antigravity).
 
 ### `task_stop`
 
@@ -345,7 +322,7 @@ export interface CanonicalTaskStop {
 
 - `signal`: OS signal sent to the process (e.g., `"SIGTERM"`, `"SIGKILL"`).
 
-*Informative mappings:* `TaskStop`, `KillShell` (Claude Code); `manage_task` (`kill`, Antigravity); `close_agent` (Codex).
+*Example mappings:* `TaskStop`, `KillShell` (Claude Code); `manage_task` (`kill`, Antigravity); `close_agent` (Codex).
 
 ---
 
@@ -368,7 +345,7 @@ export interface CanonicalShellCommand {
 - `cwd`: Working directory in which the command executed.
 - `exit_code`: Process exit status code (`0` for success).
 
-*Informative mappings:* `Bash` (Claude Code); `exec_command`, `shell`, `local_shell_call` (Codex); `bash` (OpenCode, Pi); `run_command` (Antigravity); `run_terminal_cmd` (Cursor); `bash_command` (Terminus 2); `execute_bash` (OpenHands).
+*Example mappings:* `Bash` (Claude Code); `exec_command`, `shell`, `local_shell_call` (Codex); `bash` (OpenCode, Pi); `run_command` (Antigravity); `run_terminal_cmd` (Cursor); `bash_command` (Terminus 2); `execute_bash` (OpenHands).
 
 ### `shell_send_input`
 
@@ -381,7 +358,7 @@ export interface CanonicalShellSendInput {
 }
 ```
 
-*Informative mappings:* `write_stdin` (Codex); `manage_task` (`send_input`, Antigravity).
+*Example mappings:* `write_stdin` (Codex); `manage_task` (`send_input`, Antigravity).
 
 ### `script_exec`
 
@@ -402,11 +379,34 @@ export interface CanonicalScriptExec {
 - `language`: Programming language (e.g., `"python"`, `"javascript"`).
 - `path`, `source`: Disk path or inline source code executed.
 
-*Informative mappings:* `execute_ipython_cell` (OpenHands).
+*Example mappings:* `execute_ipython_cell` (OpenHands).
 
 ---
 
 ## Filesystem Operations
+
+### `FileScope`
+
+Closed vocabulary classifying the logical storage scope across all `file_*` actions:
+
+```ts
+export type FileScope =
+  | "workspace"
+  | "computer"
+  | "memory"
+  | "session"
+  | "scratch"
+  | "artifact";
+```
+
+| Value | Meaning |
+| :--- | :--- |
+| `"workspace"` | Project repository or working directory files. |
+| `"computer"` | Host/container OS files outside the project workspace. |
+| `"memory"` | Persistent cross-session agent memory files (e.g., `CLAUDE.md`, `MEMORY.md`). |
+| `"session"` | Ephemeral session state or plan files. |
+| `"scratch"` | Throwaway scratchpad or temporary directory files. |
+| `"artifact"` | Structured deliverable artifacts presented to the user. |
 
 ### `file_read`
 
@@ -425,7 +425,7 @@ export interface CanonicalFileRead {
 - `line_start`, `line_end`: 1-based inclusive line range when partial lines were requested.
 - `digest`: Optional SHA-256 digest (`"urn:sha256:<hex>"`) of the file version read.
 
-*Informative mappings:* `Read` (Claude Code); `read` (OpenCode, Pi); `read_file` (Antigravity); `readToolCall` (Cursor).
+*Example mappings:* `Read` (Claude Code); `read` (OpenCode, Pi); `read_file` (Antigravity); `readToolCall` (Cursor).
 
 ### `file_write`
 
@@ -446,7 +446,7 @@ export interface CanonicalFileWrite {
 - `diff`: Unified diff (`--- a/...`, `+++ b/...`, `@@ ... @@`) representing the change.
 - `before_digest`, `after_digest`: Optional pre-write (omitted on `"create"`) and post-write SHA-256 digests.
 
-*Informative mappings:* `Edit`, `MultiEdit`, `Write` (Claude Code); `apply_patch` (Codex); `edit`, `write`, `patch` (OpenCode, Pi); `edit_file`, `write_file` (Antigravity); `editToolCall` (Cursor); `str_replace_editor` (SWE-Agent, OpenHands).
+*Example mappings:* `Edit`, `MultiEdit`, `Write` (Claude Code); `apply_patch` (Codex); `edit`, `write`, `patch` (OpenCode, Pi); `edit_file`, `write_file` (Antigravity); `editToolCall` (Cursor); `str_replace_editor` (SWE-Agent, OpenHands).
 
 ### `file_search`
 
@@ -461,7 +461,7 @@ export interface CanonicalFileSearch {
 }
 ```
 
-*Informative mappings:* `Grep` (Claude Code); `grep` (OpenCode, Pi); `grep_search` (Antigravity).
+*Example mappings:* `Grep` (Claude Code); `grep` (OpenCode, Pi); `grep_search` (Antigravity).
 
 ### `file_list`
 
@@ -476,7 +476,7 @@ export interface CanonicalFileList {
 }
 ```
 
-*Informative mappings:* `Glob`, `LS` (Claude Code); `list`, `glob` (OpenCode, Pi); `find_by_name` (Antigravity).
+*Example mappings:* `Glob`, `LS` (Claude Code); `list`, `glob` (OpenCode, Pi); `find_by_name` (Antigravity).
 
 ### `file_move`
 
@@ -490,7 +490,7 @@ export interface CanonicalFileMove {
 }
 ```
 
-*Informative mappings:* `apply_patch` move entries (Codex).
+*Example mappings:* `apply_patch` move entries (Codex).
 
 ### `file_delete`
 
@@ -507,7 +507,7 @@ export interface CanonicalFileDelete {
 
 - `before_digest`: Optional pre-delete file SHA-256 digest (`"urn:sha256:<hex>"`).
 
-*Informative mappings:* `delete_file` (Cursor); `apply_patch` delete entries (Codex).
+*Example mappings:* `delete_file` (Cursor); `apply_patch` delete entries (Codex).
 
 ---
 
@@ -526,7 +526,7 @@ export interface CanonicalSearch {
 
 - `source`: Search corpus or provider (e.g., `"web"`, `"codebase"`, `"docs"`).
 
-*Informative mappings:* `WebSearch` (Claude Code); `web_search_call` (Codex); `websearch` (OpenCode); `search_web`, `code_search`, `moma_search` (Antigravity).
+*Example mappings:* `WebSearch` (Claude Code); `web_search_call` (Codex); `websearch` (OpenCode); `search_web`, `code_search`, `moma_search` (Antigravity).
 
 ### `web_fetch`
 
@@ -545,7 +545,7 @@ export interface CanonicalWebFetch {
 - `method`: HTTP method (defaults to `"GET"`).
 - `response_status`: HTTP status code (e.g., `200`, `404`).
 
-*Informative mappings:* `WebFetch` (Claude Code); `webfetch` (OpenCode).
+*Example mappings:* `WebFetch` (Claude Code); `webfetch` (OpenCode).
 
 ---
 
@@ -563,7 +563,7 @@ export interface CanonicalSkillActivate {
 }
 ```
 
-*Informative mappings:* `Skill` (Claude Code, OpenCode, Pi).
+*Example mappings:* `Skill` (Claude Code, OpenCode, Pi).
 
 ### `skill_reference`
 
@@ -639,7 +639,7 @@ export interface CanonicalResourceDiscovery {
 
 - `types`: Resource categories queried (e.g., `["tool", "skill", "plugin"]`).
 
-*Informative mappings:* `ToolSearch` (Claude Code); `skill_search`, `search_marketplace` (Antigravity).
+*Example mappings:* `ToolSearch` (Claude Code); `skill_search`, `search_marketplace` (Antigravity).
 
 ---
 
