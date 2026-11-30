@@ -3,7 +3,7 @@ title: "ATIF v2.0 Wire (Protobuf) & Warehouse (SQL) Projections"
 description: "Normative JSON Schema 2020-12 mapping, Protocol Buffer wire serialization rules, and BigQuery/DuckDB/Parquet warehouse table projections."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 30
@@ -12,7 +12,7 @@ source_ref: "harbor-framework/harbor#4134"
 
 # ATIF v2.0 Wire (Protobuf) & Warehouse (SQL) Projections
 
-*Normative companion to [ATIF v2.0 Specification](../SPEC.md) · Status: Working Draft.*
+*Normative companion to [ATIF v2.0 Specification](../SPEC.md).*
 
 - **JSON Schema 2020-12**: [`atif-record.schema.json`](../schema/atif-record.schema.json), [`canonical-actions.schema.json`](../schema/canonical-actions.schema.json), [`common-defs.schema.json`](../schema/common-defs.schema.json)
 - **Protocol Buffers (`proto3`)**: [`atif.proto`](../schema/atif.proto) (Buf config: [`buf.yaml`](../schema/buf.yaml))

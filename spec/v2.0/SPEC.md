@@ -3,7 +3,7 @@ title: "ATIF v2.0 Specification"
 description: "Core normative specification for Agent Trajectory Interchange Format v2.0 (dual-mode NDJSON, lineage, streaming consolidation, and canonical actions)."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "spec"
 order: 1
@@ -14,8 +14,8 @@ supersedes: "1.8"
 # Agent Trajectory Interchange Format (ATIF) v2.0 Specification
 
 - **Schema Version**: `ATIF-v2.0`
-- **Status**: Working Draft
-- **Updated**: 2026-11-25
+- **Status**: Final
+- **Released**: 2026-11-25
 - **Supersedes**: [ATIF v1.8 Specification](../v1.8/SPEC.md)
 - **Origin**: [Harbor RFC 0004 (PR #4134)](https://github.com/harbor-framework/harbor/pull/4134)
 - **Companion Documents**:
@@ -50,33 +50,27 @@ Line 1 of every ATIF v2.0 document is a [`meta`](#document-header-and-manifest) 
 
 ### Paired Example: Events to Trajectories
 
-The paired fixtures below show one complete run: a user prompt (`ev-1`), a streamed agent turn sharing `response_id: "msg_01"` (`ev-2`, `ev-3`) with a `Bash` call and [`canonical.shell_command`](./references/canonical-actions.md) overlay, an asynchronous [`R2`](#r2-action-update-procedure) tool result (`ev-4`), a cancelled turn (`ev-5`), and a retry branching after `ev-4` (`ev-6`) that completes the run (`ev-7`). [Stream Consolidation](#stream-consolidation-algorithm) folds `ev-2`–`ev-4` into Step `2`, extracts `ev-5` into a [Delta Mode](#branching-modes) branch (`traj-1#retry-1`, `first_step_id: 3`), computes `final_metrics` and `meta.manifest`, and preserves trailing `extension` records.
+A single run — one user prompt (`ev-1`), an agent turn issuing two parallel shell calls (`ev-2`), two out-of-order tool results (`ev-3`, `ev-4`), and a final reply (`ev-5`) — consolidates into one `user` step and two `agent` steps. [Stream Consolidation](#stream-consolidation-algorithm) merges each [`R2`](#r2-action-update-procedure) result back into its `Action` on Step `2`, advances `end_time`, fills derived `type` discriminators, and computes trajectory rollups:
 
-```jsonl title="session.atif-e.jsonl"
+```jsonl title="run.atif-e.jsonl"
 {"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T18:00:00Z"}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"environments":[{"os":"linux","cwd":"/workspace"}]}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user","content":[{"text":"Run pytest on auth."}]}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T18:00:02Z","response_id":"msg_01","step":{"source":"agent","content":[{"reasoning":{"text":"I'll run pytest on test_auth.py."}}],"metrics":{"input_tokens":1200,"output_tokens":0,"cache_read_tokens":1000}}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-3","timestamp":"2026-10-30T18:00:03Z","response_id":"msg_01","step":{"source":"agent","content":[{"text":"Running pytest now."},{"action_id":"toolu_01"}],"actions":[{"action_id":"toolu_01","type":"tool","name":"Bash","arguments":{"command":"pytest test_auth.py"},"canonical":{"shell_command":{"cwd":"/workspace","command":"pytest test_auth.py"}}}],"stop_reason":"tools","metrics":{"input_tokens":1200,"output_tokens":45,"cache_read_tokens":1000,"cost_usd":0.0015,"cost_source":"reported"}}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-4","timestamp":"2026-10-30T18:00:04Z","action":{"action_id":"toolu_01","output":[{"text":"1 passed in 0.12s"}],"canonical":{"shell_command":{"exit_code":0}},"end_time":"2026-10-30T18:00:04Z"}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-5","timestamp":"2026-10-30T18:00:05Z","response_id":"msg_bad","step":{"source":"agent","content":[{"text":" accidental extra edit..."}],"stop_reason":"cancelled","metrics":{"input_tokens":1300,"output_tokens":10,"cache_read_tokens":1200}}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-6","branch":{"after_event_id":"ev-4"},"timestamp":"2026-10-30T18:00:06Z","response_id":"msg_02","step":{"source":"agent","content":[{"text":"All auth tests pass."}],"stop_reason":"completed","metrics":{"input_tokens":1300,"output_tokens":20,"cache_read_tokens":1200,"cost_usd":0.0008,"cost_source":"reported"}}}}
-{"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-7","timestamp":"2026-10-30T18:00:06Z","trajectory":{"status":"completed"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"my-agent","model":{"name":"claude-sonnet-4-5"}}}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user","content":[{"text":"Check git status and recent commits."}]}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T18:00:02Z","response_id":"msg_1","step":{"source":"agent","content":[{"text":"Checking both now."},{"action_id":"call_1"},{"action_id":"call_2"}],"actions":[{"action_id":"call_1","name":"Bash","arguments":{"command":"git status -s"},"canonical":{"shell_command":{"command":"git status -s"}}},{"action_id":"call_2","name":"Bash","arguments":{"command":"git log -n 2 --oneline"},"canonical":{"shell_command":{"command":"git log -n 2 --oneline"}}}],"stop_reason":"tools"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-3","timestamp":"2026-10-30T18:00:03Z","action":{"action_id":"call_2","output":[{"text":"a1b2c3d Fix auth retry"}],"canonical":{"shell_command":{"exit_code":0}}}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-4","timestamp":"2026-10-30T18:00:04Z","action":{"action_id":"call_1","output":[{"text":"M src/auth.py"}],"canonical":{"shell_command":{"exit_code":0}}}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-5","timestamp":"2026-10-30T18:00:05Z","response_id":"msg_2","step":{"source":"agent","content":[{"text":"src/auth.py has uncommitted changes since a1b2c3d."}],"stop_reason":"completed"}}}
 ```
 
-```jsonl title="session.atif.jsonl"
-{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories","create_time":"2026-10-30T18:00:07Z","manifest":{"sessions":[{"type":"session","session_id":"sess-1","session":{"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z","final_metrics":{"total_input_tokens":3800,"total_output_tokens":75,"total_cache_read_tokens":3400,"total_steps":4,"total_llm_calls":3,"total_duration_ms":5000.0}}}],"trajectories":[{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1","trajectory":{"agent":{"name":"claude-code","model":{"name":"claude-sonnet-4-5"}},"status":"completed","step_count":3,"first_step_id":1,"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z"}},{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1#retry-1","trajectory":{"parent_trajectory_id":"traj-1","parent_reason":"retry","parent_step_id":2,"parent_steps_excluded":true,"agent":{"name":"claude-code","model":{"name":"claude-sonnet-4-5"}},"status":"cancelled","step_count":1,"first_step_id":3,"start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z"}}]}}}
-{"type":"session","session_id":"sess-1","session":{"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z","final_metrics":{"total_input_tokens":3800,"total_output_tokens":75,"total_cache_read_tokens":3400,"total_steps":4,"total_llm_calls":3,"total_duration_ms":5000.0}}}
-{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1","trajectory":{"child_trajectory_ids":["traj-1#retry-1"],"trajectory_depth":0,"status":"completed","start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:06Z","step_count":3,"first_step_id":1,"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"environments":[{"os":"linux","cwd":"/workspace"}],"final_metrics":{"total_input_tokens":2500,"total_output_tokens":65,"total_cache_read_tokens":2200,"total_cost_usd":0.0023,"cost_source":"reported","total_steps":3,"total_llm_calls":2,"total_duration_ms":5000.0}}}
-{"type":"step","session_id":"sess-1","trajectory_id":"traj-1","step":{"step_id":1,"event_ids":["ev-1"],"source":"user","start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:01Z","content":[{"type":"text","text":"Run pytest on auth."}]}}
-{"type":"step","session_id":"sess-1","trajectory_id":"traj-1","step":{"step_id":2,"event_ids":["ev-2","ev-3"],"source":"agent","start_time":"2026-10-30T18:00:02Z","end_time":"2026-10-30T18:00:04Z","content":[{"type":"reasoning","reasoning":{"text":"I'll run pytest on test_auth.py."}},{"type":"text","text":"Running pytest now."},{"type":"action","action_id":"toolu_01"}],"actions":[{"action_id":"toolu_01","event_ids":["ev-3","ev-4"],"type":"tool","name":"Bash","arguments":{"command":"pytest test_auth.py"},"output":[{"type":"text","text":"1 passed in 0.12s"}],"end_time":"2026-10-30T18:00:04Z","canonical":{"type":"shell_command","shell_command":{"cwd":"/workspace","command":"pytest test_auth.py","exit_code":0}}}],"stop_reason":"tools","metrics":{"input_tokens":1200,"output_tokens":45,"cache_read_tokens":1000,"cost_usd":0.0015,"cost_source":"reported","response_id":"msg_01"}}}
-{"type":"step","session_id":"sess-1","trajectory_id":"traj-1","step":{"step_id":3,"event_ids":["ev-6"],"source":"agent","start_time":"2026-10-30T18:00:06Z","end_time":"2026-10-30T18:00:06Z","content":[{"type":"text","text":"All auth tests pass."}],"stop_reason":"completed","metrics":{"input_tokens":1300,"output_tokens":20,"cache_read_tokens":1200,"cost_usd":0.0008,"cost_source":"reported","response_id":"msg_02"}}}
-{"type":"trajectory","session_id":"sess-1","trajectory_id":"traj-1#retry-1","trajectory":{"parent_trajectory_id":"traj-1","parent_reason":"retry","parent_event_id":"ev-4","parent_step_id":2,"parent_steps_excluded":true,"ancestor_trajectory_ids":["traj-1"],"trajectory_depth":1,"status":"cancelled","start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z","step_count":1,"first_step_id":3,"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"final_metrics":{"total_input_tokens":1300,"total_output_tokens":10,"total_cache_read_tokens":1200,"total_steps":1,"total_llm_calls":1,"total_duration_ms":0.0}}}
-{"type":"step","session_id":"sess-1","trajectory_id":"traj-1#retry-1","step":{"step_id":3,"event_ids":["ev-5"],"source":"agent","start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z","content":[{"type":"text","text":" accidental extra edit..."}],"stop_reason":"cancelled","metrics":{"input_tokens":1300,"output_tokens":10,"cache_read_tokens":1200,"response_id":"msg_bad"}}}
-{"type":"extension","session_id":"sess-1","trajectory_id":"traj-1","extension":{"namespace":"com.example.annotation","data":{"id":"ann-1","step_id":3,"key":"accuracy","verdict":"POSITIVE","score":1.0}}}
+```jsonl title="run.atif.jsonl"
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories","create_time":"2026-10-30T18:00:06Z"}}
+{"type":"trajectory","trajectory_id":"traj-1","trajectory":{"agent":{"name":"my-agent","model":{"name":"claude-sonnet-4-5"}},"status":"completed","step_count":3,"first_step_id":1,"start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:05Z"}}
+{"type":"step","trajectory_id":"traj-1","step":{"step_id":1,"event_ids":["ev-1"],"source":"user","start_time":"2026-10-30T18:00:01Z","end_time":"2026-10-30T18:00:01Z","content":[{"type":"text","text":"Check git status and recent commits."}]}}
+{"type":"step","trajectory_id":"traj-1","step":{"step_id":2,"event_ids":["ev-2"],"source":"agent","start_time":"2026-10-30T18:00:02Z","end_time":"2026-10-30T18:00:04Z","content":[{"type":"text","text":"Checking both now."},{"type":"action","action_id":"call_1"},{"type":"action","action_id":"call_2"}],"actions":[{"action_id":"call_1","event_ids":["ev-2","ev-4"],"name":"Bash","arguments":{"command":"git status -s"},"output":[{"type":"text","text":"M src/auth.py"}],"end_time":"2026-10-30T18:00:04Z","canonical":{"type":"shell_command","shell_command":{"command":"git status -s","exit_code":0}}},{"action_id":"call_2","event_ids":["ev-2","ev-3"],"name":"Bash","arguments":{"command":"git log -n 2 --oneline"},"output":[{"type":"text","text":"a1b2c3d Fix auth retry"}],"end_time":"2026-10-30T18:00:03Z","canonical":{"type":"shell_command","shell_command":{"command":"git log -n 2 --oneline","exit_code":0}}}],"stop_reason":"tools"}}
+{"type":"step","trajectory_id":"traj-1","step":{"step_id":3,"event_ids":["ev-5"],"source":"agent","start_time":"2026-10-30T18:00:05Z","end_time":"2026-10-30T18:00:05Z","content":[{"type":"text","text":"src/auth.py has uncommitted changes since a1b2c3d."}],"stop_reason":"completed"}}
 ```
 
-See [Appendix A](#appendix-a-end-to-end-consolidation-walkthrough) for the event-by-event consolidation trace, or download the raw fixtures directly ([`session.atif-e.jsonl`](./examples/session.atif-e.jsonl), [`session.atif.jsonl`](./examples/session.atif.jsonl)).
+For a fuller walkthrough covering streamed `response_id` slices, metrics rollups, cancelled retries ([Delta Mode](#branching-modes)), `meta.manifest`, and extensions, see [Appendix A](#appendix-a-end-to-end-consolidation-walkthrough) and the reference fixtures ([`session.atif-e.jsonl`](./examples/session.atif-e.jsonl), [`session.atif.jsonl`](./examples/session.atif.jsonl)).
 
 ---
 
@@ -1056,7 +1050,7 @@ A `"trajectories"` document (`.atif.jsonl` or [`.atif.tar.zst`](#portable-archiv
 
 ### Branching Modes
 
-Every branch is a sibling `trajectory` record plus its `step` records, keeping `(trajectory_id, step_id)` unique across NDJSON, Protobuf, and SQL. Context-continuing branches (`"rewind"`, `"retry"`, `"candidate"`, `"fork"`, `"continuation"`) serialize shared prefix steps in one of two modes—illustrated below for the retry fork after `ev-4` from the [paired example](#paired-example-events-to-trajectories):
+Every branch is a sibling `trajectory` record plus its `step` records, keeping `(trajectory_id, step_id)` unique across NDJSON, Protobuf, and SQL. Context-continuing branches (`"rewind"`, `"retry"`, `"candidate"`, `"fork"`, `"continuation"`) serialize shared prefix steps in one of two modes—illustrated below for the retry fork after `ev-4` in [Appendix A](#appendix-a-end-to-end-consolidation-walkthrough):
 
 | Mode | `first_step_id` | Step 1 | Step 2 *(fork @ `ev-4`)* | Step 3 |
 | :--- | :---: | :--- | :--- | :--- |

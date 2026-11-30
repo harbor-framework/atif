@@ -3,7 +3,7 @@ title: "ATIF v2.0 Official Extension Namespaces"
 description: "Normative schemas for standardized com.harborframework.* extension namespaces covering evaluation grading, RL rollouts, and v1.x round-trip compatibility."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 20
@@ -12,7 +12,7 @@ source_ref: "harbor-framework/harbor#4134"
 
 # ATIF v2.0 Official Extension Namespaces
 
-*Normative companion to [ATIF v2.0 Specification](../SPEC.md#extensions-model) · Status: Working Draft.*
+*Normative companion to [ATIF v2.0 Specification](../SPEC.md#extensions-model).*
 
 ---
 

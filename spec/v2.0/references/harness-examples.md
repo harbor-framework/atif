@@ -3,7 +3,7 @@ title: "Translating Native Harness Formats to ATIF v2.0"
 description: "Non-normative 1:1 streaming translation examples for Claude Code, OpenAI Codex CLI, Cursor CLI, and end-to-end consolidation fixtures."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 40
@@ -12,7 +12,7 @@ source_ref: "harbor-framework/harbor#4134"
 
 # Translating Native Harness Formats to ATIF v2.0
 
-*Non-normative companion to [ATIF v2.0 Specification](../SPEC.md) · Status: Working Draft · Fixtures: [`session.atif-e.jsonl`](../examples/session.atif-e.jsonl) → [`session.atif.jsonl`](../examples/session.atif.jsonl).*
+*Non-normative companion to [ATIF v2.0 Specification](../SPEC.md) · Fixtures: [`session.atif-e.jsonl`](../examples/session.atif-e.jsonl) → [`session.atif.jsonl`](../examples/session.atif.jsonl).*
 
 ---
 

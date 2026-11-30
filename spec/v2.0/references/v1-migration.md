@@ -3,7 +3,7 @@ title: "ATIF v1.x to v2.0 Migration"
 description: "Normative format detection and lossless ATIF v1.0–v1.8 to v2.0 field mapping and round-trip rules."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 50
@@ -12,7 +12,7 @@ source_ref: "harbor-framework/harbor#4134"
 
 # ATIF v1.x to v2.0 Migration
 
-*Normative companion to [ATIF v2.0 Specification](../SPEC.md) · Status: Working Draft · Legacy spec: [ATIF v1.8 Specification](../../v1.8/SPEC.md) · Round-trip extension schema: [`com.harborframework.v1`](./extensions.md#comharborframeworkv1).*
+*Normative companion to [ATIF v2.0 Specification](../SPEC.md) · Legacy spec: [ATIF v1.8 Specification](../../v1.8/SPEC.md) · Round-trip extension schema: [`com.harborframework.v1`](./extensions.md#comharborframeworkv1).*
 
 ---
 
