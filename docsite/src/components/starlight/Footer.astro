@@ -66,3 +66,107 @@ import Default from '@astrojs/starlight/components/Footer.astro';
     text-underline-offset: 0.25em;
   }
 </style>
+
+<script is:inline>
+  (() => {
+    if (window.__atifCodeInit) return;
+    window.__atifCodeInit = true;
+
+    const setRowExpanded = (row, expanded) => {
+      row.setAttribute('data-expanded', expanded ? 'true' : 'false');
+      const gutter = row.querySelector('[data-jsonl-gutter]');
+      if (gutter) gutter.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      const wrapped = row.querySelector('.atif-jsonl__pre--wrapped');
+      const pretty = row.querySelector('.atif-jsonl__pre--expanded');
+      if (wrapped) wrapped.hidden = expanded;
+      if (pretty) pretty.hidden = !expanded;
+    };
+
+    const syncToggleAll = (container) => {
+      const btn = container.querySelector('[data-jsonl-toggle-all]');
+      if (!btn) return;
+      const rows = Array.from(container.querySelectorAll('[data-jsonl-row]'));
+      const allExpanded =
+        rows.length > 0 && rows.every((r) => r.getAttribute('data-expanded') === 'true');
+      btn.textContent = allExpanded ? 'Collapse all' : 'Expand all';
+      btn.setAttribute('aria-pressed', allExpanded ? 'true' : 'false');
+    };
+
+    const flashCopied = (btn) => {
+      const label = btn.querySelector('[data-atif-copy-label]');
+      const prev = label ? label.textContent : '';
+      btn.setAttribute('data-copied', 'true');
+      if (label) label.textContent = 'Copied';
+      clearTimeout(btn.__copyTimer);
+      btn.__copyTimer = setTimeout(() => {
+        btn.removeAttribute('data-copied');
+        if (label) label.textContent = prev || 'Copy';
+      }, 1500);
+    };
+
+    document.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+
+      // 1. Copy button (works for standard code, JSONL raw NDJSON, and schema embeds)
+      const copyBtn = target.closest('[data-atif-copy]');
+      if (copyBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const block = copyBtn.closest('.atif-code');
+        if (!block) return;
+        let text = '';
+        if (block.hasAttribute('data-atif-jsonl')) {
+          text =
+            Array.from(block.querySelectorAll('[data-jsonl-raw]'))
+              .map((el) => el.textContent || '')
+              .join('\n') + '\n';
+        } else {
+          const codeEl = block.querySelector('pre code');
+          text = codeEl ? codeEl.textContent || '' : '';
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => flashCopied(copyBtn)).catch(() => {});
+        }
+        return;
+      }
+
+      // 2. JSONL "Expand all" / "Collapse all"
+      const toggleAllBtn = target.closest('[data-jsonl-toggle-all]');
+      if (toggleAllBtn) {
+        const container = toggleAllBtn.closest('[data-atif-jsonl]');
+        if (!container) return;
+        const rows = Array.from(container.querySelectorAll('[data-jsonl-row]'));
+        const allExpanded =
+          rows.length > 0 && rows.every((r) => r.getAttribute('data-expanded') === 'true');
+        rows.forEach((row) => setRowExpanded(row, !allExpanded));
+        syncToggleAll(container);
+        return;
+      }
+
+      // 3. JSONL gutter disclosure button (toggles open or closed)
+      const gutterBtn = target.closest('[data-jsonl-gutter]');
+      if (gutterBtn) {
+        const row = gutterBtn.closest('[data-jsonl-row]');
+        const container = gutterBtn.closest('[data-atif-jsonl]');
+        if (!row || !container) return;
+        const isExpanded = row.getAttribute('data-expanded') === 'true';
+        setRowExpanded(row, !isExpanded);
+        syncToggleAll(container);
+        return;
+      }
+
+      // 4. Clicking a collapsed JSONL line expands it (unless user drag-selected text)
+      const cell = target.closest('[data-jsonl-cell]');
+      if (cell) {
+        const row = cell.closest('[data-jsonl-row]');
+        const container = cell.closest('[data-atif-jsonl]');
+        if (!row || !container || row.getAttribute('data-expanded') === 'true') return;
+        const sel = window.getSelection();
+        if (sel && sel.toString().length > 0) return;
+        setRowExpanded(row, true);
+        syncToggleAll(container);
+      }
+    });
+  })();
+</script>

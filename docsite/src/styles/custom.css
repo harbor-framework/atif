@@ -124,6 +124,14 @@
   --atif-archive-bg: oklch(0.225 0.014 240.8);
   --atif-archive-border: oklch(0.35 0.016 240);
   --atif-archive-ink: oklch(0.845 0.01 232);
+
+  /* Unified code-block surface tokens (Min Dark harmonized with carbon slate) */
+  --atif-code-bg: oklch(0.214 0.014 240.8);
+  --atif-code-bar: oklch(0.244 0.016 240.8);
+  --atif-code-gutter: oklch(0.228 0.015 240.8);
+  --atif-code-border: oklch(0.31 0.017 240);
+  --atif-code-fg: #d4d8dc;
+  --atif-code-shadow: 0 1px 0 oklch(1 0 0 / 0.03) inset, 0 10px 28px -18px oklch(0 0 0 / 0.55);
 }
 
 :root[data-theme='light'] {
@@ -219,6 +227,15 @@
   --atif-archive-bg: oklch(0.965 0.004 230);
   --atif-archive-border: oklch(0.86 0.007 232);
   --atif-archive-ink: oklch(0.35 0.015 240);
+
+  /* Unified code-block surface tokens (Min Light harmonized with cool paper) */
+  --atif-code-bg: oklch(1 0 0);
+  --atif-code-bar: oklch(0.976 0.0035 232);
+  --atif-code-gutter: oklch(0.986 0.0025 232);
+  --atif-code-border: oklch(0.892 0.007 232);
+  --atif-code-fg: #24292e;
+  --atif-code-shadow: 0 1px 2px oklch(0.238 0.016 240.8 / 0.035),
+    0 6px 18px -12px oklch(0.238 0.016 240.8 / 0.08);
 }
 
 /* Generous wide-monitor content measure so spec tables, code, & diagrams breathe */
@@ -391,25 +408,333 @@ table,
 }
 
 /* ==========================================================================
-   Code Blocks & Tables — Strict Zero Horizontal Page Overflow
+   Unified Code Blocks & Interactive JSONL Viewer (@pierre/highlights · Min)
    ========================================================================== */
 
-.sl-markdown-content pre,
-.sl-markdown-content .expressive-code {
-  max-width: 100%;
-  margin: 1.35rem 0;
-  --ec-frm-edActTabIndTopCol: var(--atif-accent);
-  --ec-frm-frameBoxShdCssValue: none;
-  --ec-brdCol: var(--atif-border);
+.highlights {
+  color: var(--atif-code-fg);
 }
 
-/* Prevent Starlight sibling-margin rule from creating an empty band under EC tab headers */
-.expressive-code figure.frame > * {
+.highlights span {
+  color: var(--hls-dark, inherit);
+}
+
+:root[data-theme='light'] .highlights span {
+  color: var(--hls-light, inherit);
+}
+
+.sl-markdown-content pre {
+  max-width: 100%;
+}
+
+.atif-code {
+  position: relative;
+  max-width: 100%;
+  margin: 1.45rem 0;
+  border: 1px solid var(--atif-code-border);
+  border-radius: 0.55rem;
+  background: var(--atif-code-bg);
+  box-shadow: var(--atif-code-shadow);
+  overflow: hidden;
+}
+
+.atif-code > * {
   margin-top: 0 !important;
 }
 
-.expressive-code pre {
+.atif-code__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 2.25rem;
+  padding: 0.38rem 0.55rem 0.38rem 0.85rem;
+  background: var(--atif-code-bar);
+  border-bottom: 1px solid var(--atif-border);
+}
+
+.atif-code__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--sl-color-white);
+  letter-spacing: -0.005em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Logomark hollow emerald start node for titled files */
+.atif-code__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.6px solid var(--atif-emerald);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.atif-code__lang {
+  font-family: var(--sl-font-mono);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.075em;
+  text-transform: uppercase;
+  color: var(--atif-text-muted);
+  user-select: none;
+}
+
+.atif-code__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  flex-shrink: 0;
+}
+
+.atif-code__sep {
+  width: 1px;
+  height: 0.85rem;
+  margin: 0 0.2rem;
+  background: var(--atif-border);
+  flex-shrink: 0;
+}
+
+.atif-code__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.24rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--atif-text-muted);
+  font-family: var(--sl-font);
+  font-size: 0.74rem;
+  font-weight: 500;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 130ms ease, background-color 130ms ease, border-color 130ms ease;
+}
+
+.atif-code__btn:hover {
+  color: var(--sl-color-white);
+  background: color-mix(in oklch, var(--atif-ink) 6%, transparent);
+}
+
+.atif-code__btn:focus-visible {
+  outline: 2px solid var(--atif-emerald);
+  outline-offset: 1px;
+}
+
+.atif-code__btn[data-copied='true'] {
+  color: var(--atif-emerald-strong);
+}
+
+.atif-code__icon {
+  flex-shrink: 0;
+}
+
+.atif-code__icon--check {
+  display: none;
+}
+
+.atif-code__btn[data-copied='true'] .atif-code__icon--copy {
+  display: none;
+}
+
+.atif-code__btn[data-copied='true'] .atif-code__icon--check {
+  display: inline-block;
+}
+
+.atif-code__body {
+  background: var(--atif-code-bg);
+}
+
+.atif-code__pre {
   margin: 0 !important;
+  padding: 0.92rem 1.05rem !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  overflow-x: auto;
+  font-family: var(--sl-font-mono);
+  font-size: 0.82rem;
+  line-height: 1.66;
+  tab-size: 2;
+  -webkit-overflow-scrolling: touch;
+}
+
+.atif-code__pre > code {
+  display: block;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+
+/* Interactive JSONL lines (wrapped wire view -> click to expand smart-compact) */
+.atif-jsonl {
+  background: var(--atif-code-bg);
+}
+
+.atif-jsonl__row {
+  display: grid;
+  grid-template-columns: 3.15rem minmax(0, 1fr);
+  border-bottom: 1px solid color-mix(in oklch, var(--atif-border) 72%, transparent);
+  transition: background-color 120ms ease;
+}
+
+.atif-jsonl__row:last-child {
+  border-bottom: none;
+}
+
+.atif-jsonl__row[data-expanded='false']:hover {
+  background: color-mix(in oklch, var(--atif-ink) 2.4%, transparent);
+}
+
+.atif-jsonl__row[data-expanded='true'] {
+  background: color-mix(in oklch, var(--atif-emerald) 4%, var(--atif-code-bg));
+  box-shadow: inset 2px 0 0 var(--atif-emerald);
+}
+
+.atif-jsonl__gutter {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  width: 100%;
+  margin: 0;
+  padding: 0.5rem 0.52rem 0.5rem 0.35rem;
+  border: none;
+  border-right: 1px solid color-mix(in oklch, var(--atif-border) 68%, transparent);
+  background: var(--atif-code-gutter);
+  color: var(--atif-text-muted);
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  line-height: 1.64;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.atif-jsonl__row[data-expanded='true'] .atif-jsonl__gutter {
+  background: color-mix(in oklch, var(--atif-emerald) 6%, var(--atif-code-gutter));
+  color: var(--sl-color-white);
+}
+
+.atif-jsonl__gutter:hover {
+  color: var(--sl-color-white);
+  background: color-mix(in oklch, var(--atif-ink) 5%, var(--atif-code-gutter));
+}
+
+.atif-jsonl__gutter:focus-visible {
+  outline: 2px solid var(--atif-emerald);
+  outline-offset: -2px;
+}
+
+.atif-jsonl__chev {
+  margin-top: 0.28rem;
+  flex-shrink: 0;
+  opacity: 0.62;
+  transition: transform 150ms cubic-bezier(0.2, 0.7, 0.2, 1), opacity 120ms ease, color 120ms ease;
+}
+
+.atif-jsonl__row:hover .atif-jsonl__chev,
+.atif-jsonl__gutter:hover .atif-jsonl__chev {
+  opacity: 1;
+}
+
+.atif-jsonl__row[data-expanded='true'] .atif-jsonl__chev {
+  transform: rotate(90deg);
+  opacity: 1;
+  color: var(--atif-emerald);
+}
+
+.atif-jsonl__num {
+  min-width: 1.2ch;
+  text-align: right;
+}
+
+.atif-jsonl__cell {
+  min-width: 0;
+}
+
+.atif-jsonl__pre {
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-family: var(--sl-font-mono);
+  font-size: 0.805rem;
+  line-height: 1.62;
+  tab-size: 2;
+}
+
+.atif-jsonl__pre[hidden] {
+  display: none !important;
+}
+
+.atif-jsonl__pre > code {
+  display: block;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+
+.atif-jsonl__pre--wrapped {
+  padding: 0.48rem 0.95rem !important;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  overflow-x: visible;
+  cursor: pointer;
+}
+
+.atif-jsonl__pre--expanded {
+  padding: 0.65rem 0.95rem 0.75rem !important;
+  white-space: pre;
+  overflow-x: auto;
+  cursor: text;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 40rem) {
+  .atif-code__pre {
+    padding: 0.8rem 0.85rem !important;
+    font-size: 0.78rem;
+  }
+
+  .atif-jsonl__row {
+    grid-template-columns: 2.75rem minmax(0, 1fr);
+  }
+
+  .atif-jsonl__pre {
+    font-size: 0.765rem;
+  }
+
+  .atif-jsonl__pre--wrapped {
+    padding: 0.44rem 0.75rem !important;
+  }
+
+  .atif-jsonl__pre--expanded {
+    padding: 0.58rem 0.75rem 0.68rem !important;
+  }
 }
 
 .atif-table-wrap {
@@ -1338,7 +1663,7 @@ main:has(.atif-home) .sl-markdown-content {
   color: var(--sl-color-gray-2);
 }
 
-.atif-glimpse .expressive-code {
+.atif-glimpse .atif-code {
   margin: 0 !important;
 }
 

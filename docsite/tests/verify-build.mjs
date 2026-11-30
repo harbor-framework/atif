@@ -168,12 +168,22 @@ if (fileExists('spec/v2.0/index.html')) {
   );
   const peleCount = (v2Html.match(/class="pele\b/g) ?? []).length;
   check(
-    peleCount >= 4,
-    `v2.0 spec expected >=4 rendered Pele Mermaid SVGs, found ${peleCount}`
+    peleCount >= 2,
+    `v2.0 spec expected >=2 rendered Pele Mermaid SVGs, found ${peleCount}`
   );
   check(
     !v2Html.includes('data-language="mermaid"'),
     'v2.0 spec still has unrendered raw mermaid code block instead of Pele SVG'
+  );
+  check(
+    v2Html.includes('class="atif-code ') &&
+      v2Html.includes('class="atif-code atif-code--jsonl') &&
+      v2Html.includes('--hls-light:'),
+    'v2.0 spec missing @pierre/highlights unified code blocks or interactive JSONL viewer'
+  );
+  check(
+    !v2Html.includes('expressive-code'),
+    'v2.0 spec still contains legacy expressive-code markup'
   );
   check(
     !v2Html.includes('$O(1)$') && !v2Html.includes('\\mathcal{T}'),

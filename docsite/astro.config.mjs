@@ -7,6 +7,7 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { buildStarlightSidebar, getSiteUrl } from './src/lib/spec-loader';
 import { remarkPeleMermaid } from './src/lib/remark-pele-mermaid';
+import { remarkPierreHighlights } from './src/lib/remark-pierre-highlights';
 import { rehypeAtifSpec } from './src/lib/rehype-spec';
 
 const siteUrl = getSiteUrl().replace(/\/+$/, '');
@@ -19,8 +20,9 @@ export default defineConfig({
   },
   trailingSlash: 'ignore',
   markdown: {
+    syntaxHighlight: false,
     processor: unified({
-      remarkPlugins: [remarkMath, remarkPeleMermaid],
+      remarkPlugins: [remarkMath, remarkPeleMermaid, remarkPierreHighlights],
       rehypePlugins: [rehypeKatex, rehypeAtifSpec],
     }),
   },
@@ -38,22 +40,7 @@ export default defineConfig({
         },
       ],
       customCss: ['./src/styles/custom.css'],
-      expressiveCode: {
-        themes: ['github-dark-default', 'github-light-default'],
-        // Code surfaces take the site's carbon-slate UI colours instead of the themes' own blacks
-        useStarlightUiThemeColors: true,
-        styleOverrides: {
-          borderRadius: '0.45rem',
-          borderColor: 'var(--atif-border)',
-          codeFontFamily: "var(--sl-font-mono), ui-monospace, SFMono-Regular, Menlo, monospace",
-          codeFontSize: '0.845rem',
-          codeLineHeight: '1.65',
-          frames: {
-            editorActiveTabIndicatorTopColor: 'var(--atif-accent)',
-            frameBoxShadowCssValue: 'none',
-          },
-        },
-      },
+      expressiveCode: false,
       components: {
         Head: './src/components/starlight/Head.astro',
         SiteTitle: './src/components/starlight/SiteTitle.astro',
