@@ -1,0 +1,40 @@
+ATIF Python SDK
+Copyright 2026 Harbor Framework Contributors
+
+This product includes software ported from harbor-framework/harbor
+(https://github.com/harbor-framework/harbor), licensed under the
+Apache License, Version 2.0, at commit
+fc76b3a07959b41e33f36655be02cf1bcc457ef8:
+
+  - src/harbor/models/trajectories/__init__.py -> src/atif/v1/__init__.py
+  - src/harbor/models/trajectories/agent.py -> src/atif/v1/agent.py
+  - src/harbor/models/trajectories/content.py -> src/atif/v1/content.py
+  - src/harbor/models/trajectories/final_metrics.py -> src/atif/v1/final_metrics.py
+  - src/harbor/models/trajectories/metrics.py -> src/atif/v1/metrics.py
+  - src/harbor/models/trajectories/observation.py -> src/atif/v1/observation.py
+  - src/harbor/models/trajectories/observation_result.py -> src/atif/v1/observation_result.py
+  - src/harbor/models/trajectories/step.py -> src/atif/v1/step.py
+  - src/harbor/models/trajectories/subagent_trajectory_ref.py -> src/atif/v1/subagent_trajectory_ref.py
+  - src/harbor/models/trajectories/tool_call.py -> src/atif/v1/tool_call.py
+  - src/harbor/models/trajectories/trajectory.py -> src/atif/v1/trajectory.py
+  - src/harbor/utils/trajectory_validator.py -> src/atif/v1/validator.py
+  - src/harbor/utils/trajectory_utils.py -> src/atif/v1/utils.py
+  - src/harbor/models/agent/context.py (ModelUsage) -> src/atif/v1/utils.py
+  - tests/conftest.py (run_validator_cli) -> tests/v1/conftest.py
+  - tests/unit/models/test_trajectory.py -> tests/v1/test_trajectory.py
+  - tests/unit/models/test_step.py -> tests/v1/test_step.py
+  - tests/unit/models/test_content.py -> tests/v1/test_content.py
+  - tests/unit/models/test_content_audio.py -> tests/v1/test_content_audio.py
+  - tests/unit/models/test_tool_call.py -> tests/v1/test_tool_call.py
+  - tests/unit/models/test_observation_result.py -> tests/v1/test_observation_result.py
+  - tests/unit/test_trajectory_validator.py -> tests/v1/test_trajectory_validator.py
+  - tests/unit/utils/test_model_usage.py -> tests/v1/test_model_usage.py
+  - tests/golden/terminus_2/hello-world-context-summarization-linear-history.trajectory.json -> tests/v1/fixtures/hello-world-context-summarization-linear-history.trajectory.json
+
+Modifications from upstream are limited to updating internal import paths from
+`harbor.*` to `atif.v1.*`, placing `ModelUsage` directly in `atif.v1.utils`,
+re-exporting `ModelUsage` and `atif==1.8.0` v1-only type aliases from `atif.v1`,
+pointing `test_accepts_golden_trajectory_json_string` to the bundled fixture,
+using a `tmp_path`-rooted missing absolute path in
+`test_validator_rejects_missing_absolute_file_paths`, and omitting the
+Harbor-specific `AgentContext` assertion from `tests/v1/test_model_usage.py`.

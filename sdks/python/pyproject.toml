@@ -1,9 +1,12 @@
 [project]
 name = "atif"
+# Keep in sync with `src/atif/_version.py` (`uv_build` requires a static version;
+# parity is enforced in `tests/test_import.py`).
 version = "2.0.0.dev0"
 description = "Python SDK for the Agent Trajectory Interchange Format (ATIF)"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 keywords = [
     "atif",
@@ -23,6 +26,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    # Required for per-call `extra=` validation overrides and `Field(exclude_if=...)`,
+    # matching Harbor's own Pydantic floor.
     "pydantic>=2.14.0",
 ]
 
@@ -35,7 +40,8 @@ Issues = "https://github.com/harbor-framework/atif/issues"
 dev = [
     "pytest>=8.0",
     "ruff>=0.9",
-    "ty",
+    # Pin pre-1.0 `ty` to prevent unrelated CI breaks on new releases.
+    "ty==0.0.106",
 ]
 
 [build-system]
@@ -49,8 +55,51 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
+[tool.ruff.lint.per-file-ignores]
+# Preserve upstream harbor-framework/harbor@fc76b3a code with minimal diff.
+"src/atif/v1/**" = ["B904", "E501", "SIM102", "UP015"]
+
+[tool.ruff.format]
+# Keep ported upstream harbor-framework/harbor@fc76b3a files wrapped at Harbor's
+# 88-column layout without gratuitous reformatting churn.
+exclude = [
+    "src/atif/v1/content.py",
+    "src/atif/v1/validator.py",
+    "tests/v1/test_content.py",
+    "tests/v1/test_content_audio.py",
+    "tests/v1/test_model_usage.py",
+    "tests/v1/test_trajectory_validator.py",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "unit: marks tests as unit tests (fast, no external dependencies)",
+]
 
 [tool.ty.environment]
 python-version = "3.12"
+
+[[tool.ty.overrides]]
+# Upstream harbor-framework/harbor@fc76b3a carries `ty: ignore` comments for an
+# older `ty` release that are now unnecessary under `ty==0.0.106`.
+include = ["src/atif/v1/validator.py"]
+
+[tool.ty.overrides.rules]
+unused-ignore-comment = "ignore"
+
+[[tool.ty.overrides]]
+# Upstream Harbor unit tests intentionally pass invalid arguments/unions and are
+# excluded from Harbor's own `[tool.ty.src]` config.
+include = [
+    "tests/v1/test_content.py",
+    "tests/v1/test_content_audio.py",
+    "tests/v1/test_model_usage.py",
+    "tests/v1/test_tool_call.py",
+]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+missing-union-attribute = "ignore"
+not-subscriptable = "ignore"
+unknown-argument = "ignore"
