@@ -23,15 +23,18 @@ from atif.v1.tool_call import ToolCall
 from atif.v1.trajectory import Trajectory
 from atif.v1.utils import ModelUsage
 
-# Compatibility type aliases matching the PyPI `atif==1.8.0` v1-only exports.
+# Compatibility type aliases matching PyPI `atif==1.8.0` exports.
+ContentPartType = Literal["text", "image", "audio"]
 ImageMediaType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 ReasoningEffort = str | float
+StepSource = Literal["system", "user", "agent"]
 
 __all__ = [
     "Agent",
     "AudioMediaType",
     "AudioSource",
     "ContentPart",
+    "ContentPartType",
     "FinalMetrics",
     "ImageMediaType",
     "ImageSource",
@@ -41,6 +44,7 @@ __all__ = [
     "ObservationResult",
     "ReasoningEffort",
     "Step",
+    "StepSource",
     "SubagentTrajectoryRef",
     "ToolCall",
     "Trajectory",

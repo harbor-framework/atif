@@ -51,13 +51,20 @@ build-backend = "uv_build"
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
 # Preserve upstream harbor-framework/harbor@fc76b3a code with minimal diff.
-"src/atif/v1/**" = ["B904", "E501", "SIM102", "UP015"]
+"src/atif/v1/agent.py" = ["E501"]
+"src/atif/v1/final_metrics.py" = ["E501"]
+"src/atif/v1/metrics.py" = ["E501"]
+"src/atif/v1/step.py" = ["B904"]
+"src/atif/v1/trajectory.py" = ["E501", "SIM102"]
+"src/atif/v1/utils.py" = ["E501"]
+"src/atif/v1/validator.py" = ["E501", "UP015"]
 
 [tool.ruff.format]
 # Keep ported upstream harbor-framework/harbor@fc76b3a files wrapped at Harbor's
@@ -91,15 +98,29 @@ unused-ignore-comment = "ignore"
 [[tool.ty.overrides]]
 # Upstream Harbor unit tests intentionally pass invalid arguments/unions and are
 # excluded from Harbor's own `[tool.ty.src]` config.
-include = [
-    "tests/v1/test_content.py",
-    "tests/v1/test_content_audio.py",
-    "tests/v1/test_model_usage.py",
-    "tests/v1/test_tool_call.py",
-]
+include = ["tests/v1/test_content.py"]
 
 [tool.ty.overrides.rules]
 invalid-argument-type = "ignore"
 missing-union-attribute = "ignore"
+unknown-argument = "ignore"
+
+[[tool.ty.overrides]]
+include = ["tests/v1/test_content_audio.py"]
+
+[tool.ty.overrides.rules]
+missing-union-attribute = "ignore"
 not-subscriptable = "ignore"
+unknown-argument = "ignore"
+
+[[tool.ty.overrides]]
+include = ["tests/v1/test_model_usage.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+
+[[tool.ty.overrides]]
+include = ["tests/v1/test_tool_call.py"]
+
+[tool.ty.overrides.rules]
 unknown-argument = "ignore"

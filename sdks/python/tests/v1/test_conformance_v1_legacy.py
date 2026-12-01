@@ -31,11 +31,14 @@ _KNOWN_LEGACY_ACCEPTANCES = frozenset({"v1-invalid-broken-subagent-ref"})
     reason="conformance/ directory is unavailable outside a repository checkout",
 )
 def test_conformance_v1_legacy_validator() -> None:
-    """Verify legacy ``TrajectoryValidator`` matches 6 of 7 ``conformance/v1/`` vectors."""
+    """Verify legacy ``TrajectoryValidator`` matches all ``conformance/v1/`` vectors
+    except the explicitly documented behavior-frozen acceptances.
+    """
     assert _CONFORMANCE_DIR is not None
     manifest = json.loads((_CONFORMANCE_DIR / "manifest.json").read_text(encoding="utf-8"))
     v1_cases = [case for case in manifest["cases"] if case["kind"] == "v1_trajectory"]
-    assert len(v1_cases) == 7
+    assert len(v1_cases) > 0
+    assert {case["id"] for case in v1_cases} >= _KNOWN_LEGACY_ACCEPTANCES
 
     matched = 0
     for case in v1_cases:
@@ -58,7 +61,7 @@ def test_conformance_v1_legacy_validator() -> None:
         )
         matched += 1
 
-    assert matched == 6
+    assert matched == len(v1_cases) - len(_KNOWN_LEGACY_ACCEPTANCES)
 
 
 def test_validator_cli_help_smoke() -> None:
