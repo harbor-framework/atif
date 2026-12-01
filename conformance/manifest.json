@@ -182,6 +182,14 @@
       "description": "ATIF-v1.8 trajectory accepting all eight canonical AudioSource media_type values with omitted, zero, and positive duration_sec."
     },
     {
+      "id": "v1-valid-audio-media-type-aliases-1.8",
+      "version": "1.x",
+      "kind": "v1_trajectory",
+      "path": "v1/valid/audio-media-type-aliases-v1.8.json",
+      "expect_valid": true,
+      "description": "ATIF-v1.8 trajectory accepting all eleven documented AudioSource MIME type aliases from ATIF v1.8."
+    },
+    {
       "id": "v1-valid-audio-in-observation-1.8",
       "version": "1.x",
       "kind": "v1_trajectory",

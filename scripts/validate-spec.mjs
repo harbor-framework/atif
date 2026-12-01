@@ -519,7 +519,10 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. ATIF v1.x Document Validator (for conformance/v1/* & spec/v1.8/examples/*)
+// 5. ATIF v1.x Document Validator (for conformance/v1/*)
+// Checks keys against the union of v1.x fields while version-gating
+// `session_id` (<= 1.6), `subagent_trajectory_ref` resolvability/lookup (>= 1.7),
+// and `audio` ContentPart (>= 1.8).
 // ---------------------------------------------------------------------------
 
 const V1_TRAJECTORY_KEYS = new Set([
@@ -597,6 +600,19 @@ const V1_AUDIO_MEDIA_TYPES = new Set([
   'audio/flac',
   'audio/webm',
   'audio/aiff',
+]);
+const V1_AUDIO_MEDIA_TYPE_ALIASES = new Set([
+  'audio/mp3',
+  'audio/mpga',
+  'audio/x-mpeg',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/vnd.wave',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/x-aac',
+  'audio/x-flac',
+  'audio/x-aiff',
 ]);
 const V1_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/.+/;
 const V1_ISO_TIMESTAMP_RE =
@@ -698,10 +714,13 @@ function validateV1ContentParts(parts, minor, sv, label, errors) {
       }
     } else {
       checkAllowedKeys(src, V1_AUDIO_SOURCE_KEYS, sp, errors);
-      if (typeof src.media_type !== 'string' || !V1_AUDIO_MEDIA_TYPES.has(src.media_type)) {
-        errors.push(
-          `${sp}.media_type: unsupported canonical audio media_type ${JSON.stringify(src.media_type)}`
-        );
+      const normalizedAudioType =
+        typeof src.media_type === 'string' ? src.media_type.trim().toLowerCase() : '';
+      if (
+        !V1_AUDIO_MEDIA_TYPES.has(normalizedAudioType) &&
+        !V1_AUDIO_MEDIA_TYPE_ALIASES.has(normalizedAudioType)
+      ) {
+        errors.push(`${sp}.media_type: unsupported audio media_type ${JSON.stringify(src.media_type)}`);
       }
       if (!isValidV1MediaPath(src.path)) {
         errors.push(`${sp}.path: required non-empty path or valid URL`);
@@ -964,7 +983,11 @@ function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
                     checkOptionalString(ref, 'session_id', srp, errors);
                     checkOptionalString(ref, 'trajectory_path', srp, errors);
                     checkOptionalObject(ref, 'extra', srp, errors);
-                    if (!isNonNullish(ref.trajectory_id) && !isNonNullish(ref.trajectory_path)) {
+                    if (
+                      minor >= 7 &&
+                      !isNonNullish(ref.trajectory_id) &&
+                      !isNonNullish(ref.trajectory_path)
+                    ) {
                       errors.push(
                         `${srp}: must specify at least one of trajectory_id or trajectory_path`
                       );

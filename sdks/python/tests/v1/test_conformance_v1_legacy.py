@@ -26,6 +26,28 @@ _CONFORMANCE_DIR = _find_conformance_dir()
 # The new wire-level rule engine (PR 3) enforces this check.
 _KNOWN_LEGACY_ACCEPTANCES = frozenset({"v1-invalid-broken-subagent-ref"})
 
+# Guard against unrelated errors masking the intended model-validator diagnostic
+# on migrated negative conformance fixtures.
+_EXPECTED_LEGACY_ERROR_SUBSTRINGS: dict[str, tuple[str, ...]] = {
+    "v1-invalid-content-part-text-missing-text": ("'text' field is required",),
+    "v1-invalid-content-part-text-with-image-source": ("'source' field is not allowed",),
+    "v1-invalid-content-part-image-missing-source": ("'source' field is required",),
+    "v1-invalid-content-part-image-with-text": ("'text' field is not allowed",),
+    "v1-invalid-content-part-audio-missing-source": ("'source' field is required",),
+    "v1-invalid-content-part-audio-with-text": ("'text' field is not allowed",),
+    "v1-invalid-content-part-audio-with-image-source": ("requires a AudioSource",),
+    "v1-invalid-content-part-image-with-audio-source": ("requires a ImageSource",),
+    "v1-invalid-content-part-text-with-audio-source": ("'source' field is not allowed",),
+    "v1-invalid-llm-call-count-negative": ("llm_call_count",),
+    "v1-invalid-llm-call-count-zero-with-metrics": ("metrics", "must be absent"),
+    "v1-invalid-llm-call-count-zero-with-reasoning": ("reasoning_content", "must be absent"),
+    "v1-invalid-subagent-non-sequential-step-id": ("step_id",),
+    "v1-invalid-subagent-missing-trajectory-id": ("trajectory_id",),
+    "v1-invalid-subagent-duplicate-trajectory-id": ("not unique",),
+    "v1-invalid-subagent-ref-session-id-only": ("trajectory_id", "trajectory_path"),
+    "v1-invalid-subagent-ref-empty": ("trajectory_id", "trajectory_path"),
+}
+
 
 def _load_v1_cases() -> list[dict[str, Any]]:
     if _CONFORMANCE_DIR is None:
@@ -44,7 +66,9 @@ _V1_CASES = _load_v1_cases()
 def test_conformance_v1_manifest_has_expected_entries() -> None:
     """Verify ``conformance/manifest.json`` exposes v1 vectors and known acceptances."""
     assert len(_V1_CASES) > 0
-    assert {case["id"] for case in _V1_CASES} >= _KNOWN_LEGACY_ACCEPTANCES
+    case_ids = {case["id"] for case in _V1_CASES}
+    assert case_ids >= _KNOWN_LEGACY_ACCEPTANCES
+    assert case_ids >= set(_EXPECTED_LEGACY_ERROR_SUBSTRINGS)
 
 
 @pytest.mark.skipif(
@@ -74,6 +98,13 @@ def test_conformance_v1_legacy_validator(case: dict[str, Any]) -> None:
         f"{case_id}: expected {case['expect_valid']}, got {actual_valid} "
         f"(errors={validator.errors})"
     )
+
+    if case_id in _EXPECTED_LEGACY_ERROR_SUBSTRINGS:
+        joined_errors = "\n".join(validator.get_errors())
+        for substring in _EXPECTED_LEGACY_ERROR_SUBSTRINGS[case_id]:
+            assert substring in joined_errors, (
+                f"{case_id}: expected error substring {substring!r} in {validator.get_errors()}"
+            )
 
 
 def test_validator_cli_help_smoke() -> None:

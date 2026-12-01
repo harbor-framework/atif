@@ -1,0 +1,93 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "v1-sess-audio-aliases",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": [
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/mp3",
+            "path": "audio/a.mp3"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/mpga",
+            "path": "audio/b.mpga"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/x-mpeg",
+            "path": "audio/c.mpeg"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/x-wav",
+            "path": "audio/d.wav"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/wave",
+            "path": "audio/e.wav"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/vnd.wave",
+            "path": "audio/f.wav"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/x-m4a",
+            "path": "audio/g.m4a"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/m4a",
+            "path": "audio/h.m4a"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/x-aac",
+            "path": "audio/i.aac"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/x-flac",
+            "path": "audio/j.flac"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/x-aiff",
+            "path": "audio/k.aiff"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 """Python-specific unit tests for ``atif.v1`` Pydantic models.
 
+Derived from ``harbor-framework/harbor@fc76b3a`` model unit tests
+(``tests/unit/models/test_{content,content_audio,observation_result,step,tool_call,trajectory}.py``).
 Language-agnostic ATIF v1.x document-validity vectors live in
 ``conformance/v1/`` and are exercised via ``test_conformance_v1_legacy.py``.
 This module retains assertions specific to the Python SDK model layer:
