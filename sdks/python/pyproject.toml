@@ -72,8 +72,6 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 exclude = [
     "src/atif/v1/content.py",
     "src/atif/v1/validator.py",
-    "tests/v1/test_content.py",
-    "tests/v1/test_content_audio.py",
     "tests/v1/test_model_usage.py",
     "tests/v1/test_trajectory_validator.py",
 ]
@@ -96,31 +94,9 @@ include = ["src/atif/v1/validator.py"]
 unused-ignore-comment = "ignore"
 
 [[tool.ty.overrides]]
-# Upstream Harbor unit tests intentionally pass invalid arguments/unions and are
+# Upstream Harbor unit tests intentionally pass invalid arguments and are
 # excluded from Harbor's own `[tool.ty.src]` config.
-include = ["tests/v1/test_content.py"]
-
-[tool.ty.overrides.rules]
-invalid-argument-type = "ignore"
-missing-union-attribute = "ignore"
-unknown-argument = "ignore"
-
-[[tool.ty.overrides]]
-include = ["tests/v1/test_content_audio.py"]
-
-[tool.ty.overrides.rules]
-missing-union-attribute = "ignore"
-not-subscriptable = "ignore"
-unknown-argument = "ignore"
-
-[[tool.ty.overrides]]
 include = ["tests/v1/test_model_usage.py"]
 
 [tool.ty.overrides.rules]
 invalid-argument-type = "ignore"
-
-[[tool.ty.overrides]]
-include = ["tests/v1/test_tool_call.py"]
-
-[tool.ty.overrides.rules]
-unknown-argument = "ignore"

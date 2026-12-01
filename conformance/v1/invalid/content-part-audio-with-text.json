@@ -1,0 +1,24 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "v1-bad-audio-text",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": [
+        {
+          "type": "audio",
+          "text": "a transcript",
+          "source": {
+            "media_type": "audio/wav",
+            "path": "audio/a.wav"
+          }
+        }
+      ]
+    }
+  ]
+}

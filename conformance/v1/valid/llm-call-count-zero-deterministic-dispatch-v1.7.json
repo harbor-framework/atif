@@ -1,0 +1,33 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "v1-sess-zero-dispatch",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "agent",
+      "message": "",
+      "llm_call_count": 0,
+      "tool_calls": [
+        {
+          "tool_call_id": "c1",
+          "function_name": "rule_based_router__dispatch",
+          "arguments": {
+            "case": "premium_customer"
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "c1",
+            "content": "routed"
+          }
+        ]
+      }
+    }
+  ]
+}

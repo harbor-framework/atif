@@ -1,0 +1,23 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "v1-bad-audio-video",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": [
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "video/mp4",
+            "path": "audio/a.mp4"
+          }
+        }
+      ]
+    }
+  ]
+}

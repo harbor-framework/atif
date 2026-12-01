@@ -1,0 +1,44 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "session_id": "v1-sess-img-types",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": [
+        {
+          "type": "image",
+          "source": {
+            "media_type": "image/png",
+            "path": "images/test.png"
+          }
+        },
+        {
+          "type": "image",
+          "source": {
+            "media_type": "image/jpeg",
+            "path": "images/photo.jpg"
+          }
+        },
+        {
+          "type": "image",
+          "source": {
+            "media_type": "image/gif",
+            "path": "images/animation.gif"
+          }
+        },
+        {
+          "type": "image",
+          "source": {
+            "media_type": "image/webp",
+            "path": "images/modern.webp"
+          }
+        }
+      ]
+    }
+  ]
+}

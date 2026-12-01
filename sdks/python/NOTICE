@@ -21,15 +21,16 @@ fc76b3a07959b41e33f36655be02cf1bcc457ef8:
   - src/harbor/utils/trajectory_utils.py -> src/atif/v1/utils.py
   - src/harbor/models/agent/context.py (ModelUsage) -> src/atif/v1/utils.py
   - tests/conftest.py (run_validator_cli) -> tests/v1/conftest.py
-  - tests/unit/models/test_trajectory.py -> tests/v1/test_trajectory.py
-  - tests/unit/models/test_step.py -> tests/v1/test_step.py
-  - tests/unit/models/test_content.py -> tests/v1/test_content.py
-  - tests/unit/models/test_content_audio.py -> tests/v1/test_content_audio.py
-  - tests/unit/models/test_tool_call.py -> tests/v1/test_tool_call.py
-  - tests/unit/models/test_observation_result.py -> tests/v1/test_observation_result.py
   - tests/unit/test_trajectory_validator.py -> tests/v1/test_trajectory_validator.py
   - tests/unit/utils/test_model_usage.py -> tests/v1/test_model_usage.py
   - tests/golden/terminus_2/hello-world-context-summarization-linear-history.trajectory.json -> tests/v1/fixtures/hello-world-context-summarization-linear-history.trajectory.json
+
+Language-agnostic ATIF v1.x document-validity cases derived from upstream
+`tests/unit/models/test_{content,content_audio,observation_result,step,tool_call,trajectory}.py`
+were migrated to the repository-wide `conformance/v1/` suite; the remaining
+Python-specific model behavior assertions (defaults, `has_multimodal_content()`,
+audio MIME alias normalization, `to_json_dict()` round-trips, and constructor
+diagnostics) are consolidated in `tests/v1/test_models_python.py`.
 
 Modifications from upstream are limited to updating internal import paths from
 `harbor.*` to `atif.v1.*`, placing `ModelUsage` directly in `atif.v1.utils`,
