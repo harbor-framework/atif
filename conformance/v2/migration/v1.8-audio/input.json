@@ -1,0 +1,61 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "sess-v18-audio",
+  "agent": {
+    "name": "voice-agent",
+    "version": "1.8.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": [
+        {
+          "type": "text",
+          "text": "Transcribe this clip:"
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/mp3",
+            "path": "audio/prompt.mp3",
+            "duration_sec": 3.5
+          }
+        }
+      ]
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:04Z",
+      "source": "agent",
+      "message": "Synthesizing reply.",
+      "tool_calls": [
+        {
+          "tool_call_id": "tts-1",
+          "function_name": "synthesize",
+          "arguments": {
+            "text": "Hello"
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "tts-1",
+            "content": [
+              {
+                "type": "audio",
+                "source": {
+                  "media_type": "audio/wav",
+                  "path": "audio/reply.wav",
+                  "duration_sec": 1.25
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

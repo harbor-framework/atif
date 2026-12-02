@@ -1,0 +1,18 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "trajectory_id": "seg-2",
+  "session_id": "sess-cycle",
+  "agent": {
+    "name": "cycle-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:01Z",
+      "source": "agent",
+      "message": "Segment 2 pointing back to seg-1."
+    }
+  ],
+  "continued_trajectory_ref": "seg-1.json"
+}

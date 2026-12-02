@@ -1,0 +1,43 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "sess-null-source",
+  "agent": {
+    "name": "terminus-2",
+    "version": "2.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": "Run check."
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:02Z",
+      "source": "agent",
+      "message": "Checking status.",
+      "tool_calls": [
+        {
+          "tool_call_id": "c-1",
+          "function_name": "check",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "Environment banner\n"
+          },
+          {
+            "source_call_id": "c-1",
+            "content": "ok\n"
+          },
+          {
+            "content": "Trailing screen snapshot\n"
+          }
+        ]
+      }
+    }
+  ]
+}

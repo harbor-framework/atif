@@ -2082,6 +2082,37 @@ def load(
         return traj_doc
 
 
+def load_trajectories(
+    source: Source,
+    *,
+    on_finding: FindingCallback | None = None,
+    limits: ReadLimits = DEFAULT_LIMITS,
+) -> AtifTrajectoriesDocument:
+    """Load any ATIF v1.x or v2.x file or stream as a consolidated ``AtifTrajectoriesDocument``.
+
+    Detects and reads ``source`` via :func:`load`:
+    - :class:`~atif.v2.documents.AtifTrajectoriesDocument` is returned directly.
+    - :class:`~atif.v2.documents.AtifEventsDocument` is consolidated via
+      :func:`atif.consolidation.consolidate`.
+    - :class:`~atif.v1.Trajectory` is upgraded via :func:`atif.migration.upgrade_v1`
+      (imported lazily so loading ATIF v2 inputs never imports ``atif.v1``).
+    """
+    loaded = load(source, on_finding=on_finding, limits=limits)
+    if isinstance(loaded, AtifTrajectoriesDocument):
+        return loaded
+    if isinstance(loaded, AtifEventsDocument):
+        from atif.consolidation import consolidate
+
+        doc = consolidate(loaded, on_finding=on_finding)
+        doc._origin = loaded._origin
+        return doc
+    from atif.migration import upgrade_v1
+
+    upgraded = upgrade_v1(loaded, on_finding=on_finding)
+    upgraded._origin = Path(source) if isinstance(source, (str, Path)) else None
+    return upgraded
+
+
 def loads(
     data: bytes | str,
     *,
@@ -2169,6 +2200,7 @@ __all__ = [
     "dumps",
     "iter_records",
     "load",
+    "load_trajectories",
     "loads",
     "parse_record",
     "write_records",

@@ -1,0 +1,4 @@
+{
+  "description": "ATIF-v1.8 audio content parts in message and observation, including v1.8 audio MIME alias normalization (audio/mp3 -> audio/mpeg) and duration_sec preservation.",
+  "roundtrip": true
+}

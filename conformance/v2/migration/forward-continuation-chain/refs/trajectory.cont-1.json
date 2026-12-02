@@ -1,0 +1,38 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "sess-chain-1",
+  "agent": {
+    "name": "terminus-2",
+    "version": "2.0.0",
+    "extra": {
+      "parser": "json",
+      "continuation_index": 1
+    }
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": "Create hello.txt.",
+      "is_copied_context": true
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:04Z",
+      "source": "agent",
+      "message": "Finished hello.txt.",
+      "metrics": {
+        "prompt_tokens": 80,
+        "completion_tokens": 15,
+        "cost_usd": 0.0008
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 180,
+    "total_completion_tokens": 35,
+    "total_cached_tokens": 0,
+    "total_cost_usd": 0.0018
+  }
+}

@@ -165,6 +165,41 @@
       ],
       "summary": "Cycle detected in parent_trajectory_id lineage edges (non-DAG trajectory graph)."
     },
+    "migration-continuation-cycle": {
+      "category": "migration",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "Cycle detected while following continued_trajectory_ref or external subagent_trajectory_ref.trajectory_path references; stopped expanding the cyclic edge."
+    },
+    "migration-lossy-downgrade": {
+      "category": "migration",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "ATIF v2.0 construct cannot be represented natively in ATIF v1.x during downgrade_to_v1() (e.g., agent-only fields on non-agent steps, unsupported media types, canonical actions, citations, multiple environments, or non-root Delta/branch trajectories) and was stripped or stashed."
+    },
+    "migration-naive-timestamp": {
+      "category": "migration",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "Naive or date-only ATIF v1.x Step.timestamp lacked an explicit timezone offset; assumed UTC ('Z') when normalizing to RFC 3339."
+    },
+    "migration-unpromoted-metric-alias": {
+      "category": "migration",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "Skipped promoting a v1.x metrics.extra or final_metrics.extra token alias because promotion would violate ATIF v2.0 inclusive token accounting (original extra preserved verbatim)."
+    },
+    "migration-unresolved-external-ref": {
+      "category": "migration",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "External continued_trajectory_ref or subagent_trajectory_ref.trajectory_path could not be resolved because no resolver was supplied or the resolver returned None."
+    },
     "missing-delta-parent": {
       "category": "ordering",
       "severities": [

@@ -12,6 +12,8 @@ SCHEMA_VERSION = "ATIF-v2.0"
 # Version-neutral helpers resolved lazily on first attribute access so `import atif`
 # and `import atif.v1` stay isolated from `atif.v2` and `atif.codec`.
 _LAZY: dict[str, str] = {
+    "ActionNormalizer": ".normalization",
+    "ActionNormalizerChain": ".normalization",
     "AtifDecodeError": ".errors",
     "AtifError": ".errors",
     "BlobStore": ".blobs",
@@ -20,6 +22,7 @@ _LAZY: dict[str, str] = {
     "Finding": ".findings",
     "LimitExceededError": ".errors",
     "MigrationError": ".errors",
+    "NoopActionNormalizer": ".normalization",
     "ReadLimits": ".codec",
     "Rule": ".validation",
     "Severity": ".findings",
@@ -32,15 +35,22 @@ _LAZY: dict[str, str] = {
     "consolidate": ".consolidation",
     "default_rules": ".validation",
     "detect_format": ".codec",
+    "downgrade_to_v1": ".migration",
     "dump": ".codec",
     "dump_record": ".codec",
     "dumps": ".codec",
+    "fold_tool_name": ".normalization",
     "hydrate": ".hydration",
     "hydrate_trajectory": ".hydration",
     "iter_records": ".codec",
     "load": ".codec",
+    "load_trajectories": ".codec",
     "loads": ".codec",
+    "normalize_action": ".normalization",
+    "normalize_document_actions": ".normalization",
+    "normalize_trajectory_actions": ".normalization",
     "parse_record": ".codec",
+    "upgrade_v1": ".migration",
     "validate": ".validation",
     "validate_bytes": ".validation",
     "validate_document": ".validation",
@@ -81,6 +91,8 @@ _V1_ONLY: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "ActionNormalizer",
+    "ActionNormalizerChain",
     "AtifDecodeError",
     "AtifError",
     "BlobStore",
@@ -89,6 +101,7 @@ __all__ = [
     "Finding",
     "LimitExceededError",
     "MigrationError",
+    "NoopActionNormalizer",
     "ReadLimits",
     "Rule",
     "SCHEMA_VERSION",
@@ -103,15 +116,22 @@ __all__ = [
     "consolidate",
     "default_rules",
     "detect_format",
+    "downgrade_to_v1",
     "dump",
     "dump_record",
     "dumps",
+    "fold_tool_name",
     "hydrate",
     "hydrate_trajectory",
     "iter_records",
     "load",
+    "load_trajectories",
     "loads",
+    "normalize_action",
+    "normalize_document_actions",
+    "normalize_trajectory_actions",
     "parse_record",
+    "upgrade_v1",
     "validate",
     "validate_bytes",
     "validate_document",
@@ -132,6 +152,7 @@ if _TYPE_CHECKING:
         dumps,
         iter_records,
         load,
+        load_trajectories,
         loads,
         parse_record,
         write_records,
@@ -147,6 +168,16 @@ if _TYPE_CHECKING:
     )
     from .findings import Finding, Severity
     from .hydration import TreeIndex, hydrate, hydrate_trajectory
+    from .migration import downgrade_to_v1, upgrade_v1
+    from .normalization import (
+        ActionNormalizer,
+        ActionNormalizerChain,
+        NoopActionNormalizer,
+        fold_tool_name,
+        normalize_action,
+        normalize_document_actions,
+        normalize_trajectory_actions,
+    )
     from .validation import (
         Rule,
         ValidationContext,

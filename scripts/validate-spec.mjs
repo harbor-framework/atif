@@ -12,8 +12,8 @@
  * 5. Conformance suite under conformance/: rules.json registry, strict tree hygiene,
  *    optional case.json metadata, and every discovered folder-per-case fixture
  *    (v1/valid, v1/invalid, v2/events/{valid,invalid}, v2/trajectories/{valid,invalid},
- *    v2/consolidation input + expected pairs, v2/hydration input + expected pairs, and
- *    v2/reader expected fixtures).
+ *    v2/consolidation input + expected pairs, v2/hydration input + expected pairs,
+ *    v2/migration input + expected (+ optional refs/) fixtures, and v2/reader expected fixtures).
  */
 
 import fs from 'node:fs';
@@ -2221,6 +2221,13 @@ const CONFORMANCE_CONSOLIDATION_CASE_META_KEYS = new Set([
   'self_contained',
 ]);
 const CONFORMANCE_HYDRATION_CASE_META_KEYS = new Set(['description', 'recompute']);
+const CONFORMANCE_MIGRATION_CASE_META_KEYS = new Set([
+  'description',
+  'rules',
+  'roundtrip',
+  'trajectory_id',
+  'parent_trajectory_id',
+]);
 const CONFORMANCE_READER_CASE_META_KEYS = new Set([
   'description',
   'rules',
@@ -2244,6 +2251,7 @@ const CONFORMANCE_V2_VALIDATION_RULE_CATEGORIES = new Set([
 ]);
 const CONFORMANCE_READER_RULE_CATEGORIES = new Set(['reader']);
 const CONFORMANCE_CONSOLIDATION_RULE_CATEGORIES = new Set(['consolidation']);
+const CONFORMANCE_MIGRATION_RULE_CATEGORIES = new Set(['migration']);
 
 const CONFORMANCE_SUITES = [
   {
@@ -2305,6 +2313,14 @@ const CONFORMANCE_SUITES = [
     inputFile: 'input.atif.jsonl',
     expectedFile: 'expected.atif.jsonl',
     allowedRuleCategories: null,
+  },
+  {
+    relDir: 'v2/migration',
+    kind: 'v2_migration',
+    expectValid: true,
+    inputFile: 'input.json',
+    expectedFile: 'expected.atif.jsonl',
+    allowedRuleCategories: CONFORMANCE_MIGRATION_RULE_CATEGORIES,
   },
   {
     relDir: 'v2/reader',
@@ -2508,6 +2524,7 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
     allowUnknownMetaFieldsKey = false,
     allowConsolidationFlags = false,
     allowRecomputeKey = false,
+    allowMigrationKeys = false,
     allowRulesKey = true,
     allowedRuleCategories = null,
     allowedRuleSlugs = null,
@@ -2533,7 +2550,9 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
       ? CONFORMANCE_CONSOLIDATION_CASE_META_KEYS
       : allowRecomputeKey
         ? CONFORMANCE_HYDRATION_CASE_META_KEYS
-        : CONFORMANCE_CASE_META_KEYS;
+        : allowMigrationKeys
+          ? CONFORMANCE_MIGRATION_CASE_META_KEYS
+          : CONFORMANCE_CASE_META_KEYS;
   const errs = [];
   for (const key of Object.keys(meta)) {
     if (!allowedKeys.has(key)) {
@@ -2560,6 +2579,19 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
   if (allowRecomputeKey && Object.hasOwn(meta, 'recompute')) {
     if (typeof meta.recompute !== 'boolean') {
       errs.push('recompute must be a boolean');
+    }
+  }
+  if (allowMigrationKeys) {
+    if (Object.hasOwn(meta, 'roundtrip') && typeof meta.roundtrip !== 'boolean') {
+      errs.push('roundtrip must be a boolean');
+    }
+    for (const strKey of ['trajectory_id', 'parent_trajectory_id']) {
+      if (
+        Object.hasOwn(meta, strKey) &&
+        (typeof meta[strKey] !== 'string' || meta[strKey].trim().length === 0)
+      ) {
+        errs.push(`${strKey} must be a non-empty string`);
+      }
     }
   }
   if (allowRulesKey && Object.hasOwn(meta, 'rules')) {
@@ -2632,7 +2664,7 @@ function validateConformance(v2) {
         path.join(conformanceDir, 'v2'),
         'conformance/v2/',
         [],
-        ['events', 'trajectories', 'consolidation', 'hydration', 'reader']
+        ['events', 'trajectories', 'consolidation', 'hydration', 'migration', 'reader']
       )
     : null;
   const v2EventsDirs = v2Dirs?.has('events')
@@ -2661,6 +2693,7 @@ function validateConformance(v2) {
   if (v2TrajDirs?.has('invalid')) verifiedSuiteRelDirs.add('v2/trajectories/invalid');
   if (v2Dirs?.has('consolidation')) verifiedSuiteRelDirs.add('v2/consolidation');
   if (v2Dirs?.has('hydration')) verifiedSuiteRelDirs.add('v2/hydration');
+  if (v2Dirs?.has('migration')) verifiedSuiteRelDirs.add('v2/migration');
   if (v2Dirs?.has('reader')) verifiedSuiteRelDirs.add('v2/reader');
 
   for (const suite of CONFORMANCE_SUITES) {
@@ -2669,15 +2702,22 @@ function validateConformance(v2) {
     }
     const suiteDir = path.join(conformanceDir, suite.relDir);
     const suiteLabel = `conformance/${suite.relDir}/`;
+    const isMigrationSuite = suite.kind === 'v2_migration';
 
     const entries = fs
       .readdirSync(suiteDir, { withFileTypes: true })
       .sort((a, b) => compareAscii(a.name, b.name));
 
     const caseNames = [];
+    let sawMigrationReadme = false;
     for (const entry of entries) {
       if (entry.isSymbolicLink()) {
         recordFail(suiteLabel, `Forbidden symlink "${entry.name}" in suite directory`);
+        continue;
+      }
+      if (isMigrationSuite && entry.isFile() && entry.name === 'README.md') {
+        sawMigrationReadme = true;
+        recordPass();
         continue;
       }
       if (!entry.isDirectory()) {
@@ -2692,6 +2732,10 @@ function validateConformance(v2) {
         continue;
       }
       caseNames.push(entry.name);
+    }
+
+    if (isMigrationSuite && !sawMigrationReadme) {
+      recordFail(suiteLabel, 'Missing required README.md documenting com.harborframework.v1 keys');
     }
 
     if (caseNames.length === 0) {
@@ -2721,12 +2765,17 @@ function validateConformance(v2) {
         .sort((a, b) => compareAscii(a.name, b.name));
 
       const seenFiles = new Set();
+      let hasRefsDir = false;
       const hygieneErrs = [];
       for (const entry of caseEntries) {
         if (entry.isSymbolicLink()) {
           hygieneErrs.push(`forbidden symlink "${entry.name}"`);
         } else if (entry.isDirectory()) {
-          hygieneErrs.push(`unexpected subdirectory "${entry.name}"`);
+          if (isMigrationSuite && entry.name === 'refs') {
+            hasRefsDir = true;
+          } else {
+            hygieneErrs.push(`unexpected subdirectory "${entry.name}"`);
+          }
         } else if (!entry.isFile()) {
           hygieneErrs.push(`unexpected non-regular entry "${entry.name}"`);
         } else if (!allowedFiles.has(entry.name)) {
@@ -2789,6 +2838,7 @@ function validateConformance(v2) {
           allowUnknownMetaFieldsKey: isReaderSuite,
           allowConsolidationFlags: isConsolidationSuite,
           allowRecomputeKey: isHydrationSuite,
+          allowMigrationKeys: isMigrationSuite,
           allowRulesKey: !isHydrationSuite,
           allowedRuleCategories: suite.allowedRuleCategories,
           allowedRuleSlugs: suite.allowedRuleSlugs ?? null,
@@ -2962,6 +3012,76 @@ function validateConformance(v2) {
             `Invalid hydration expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
           );
         } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_migration') {
+        let inputErrs = [];
+        try {
+          const v1Doc = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+          inputErrs = validateV1Document(v1Doc);
+        } catch (err) {
+          inputErrs = [`Invalid JSON: ${err.message}`];
+        }
+        if (inputErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid migration v1 input (${caseId}/${suite.inputFile}): ${inputErrs.join(' | ')}`
+          );
+          continue;
+        }
+
+        let refsOk = true;
+        if (hasRefsDir) {
+          const refsDir = path.join(caseDir, 'refs');
+          const refEntries = fs
+            .readdirSync(refsDir, { withFileTypes: true })
+            .sort((a, b) => compareAscii(a.name, b.name));
+          const refErrs = [];
+          let refCount = 0;
+          for (const refEntry of refEntries) {
+            if (refEntry.isSymbolicLink()) {
+              refErrs.push(`refs/${refEntry.name}: forbidden symlink`);
+            } else if (!refEntry.isFile()) {
+              refErrs.push(`refs/${refEntry.name}: expected regular .json file`);
+            } else if (!refEntry.name.endsWith('.json')) {
+              refErrs.push(`refs/${refEntry.name}: unexpected non-.json file in refs/`);
+            } else {
+              refCount += 1;
+              try {
+                const refDoc = JSON.parse(
+                  fs.readFileSync(path.join(refsDir, refEntry.name), 'utf8')
+                );
+                const docErrs = validateV1Document(refDoc, `refs/${refEntry.name}`);
+                refErrs.push(...docErrs);
+              } catch (err) {
+                refErrs.push(`refs/${refEntry.name}: invalid JSON (${err.message})`);
+              }
+            }
+          }
+          if (refCount === 0 && refErrs.length === 0) {
+            refErrs.push('refs/: directory must contain at least one .json file');
+          }
+          if (refErrs.length > 0) {
+            recordFail(label, `Invalid migration refs/ (${caseId}): ${refErrs.join(' | ')}`);
+            refsOk = false;
+          } else {
+            recordPass();
+          }
+        }
+
+        const expectedPath = path.join(caseDir, suite.expectedFile);
+        const expErrs = validateV2Document(
+          fs.readFileSync(expectedPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'trajectories'
+        );
+        if (expErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid migration expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
+          );
+        } else if (refsOk) {
           recordPass();
         }
       }
