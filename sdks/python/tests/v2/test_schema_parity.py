@@ -407,16 +407,20 @@ def test_valid_v2_fixtures_and_examples_roundtrip_and_match_json_schema() -> Non
 
     for path in fixture_paths:
         label = path.relative_to(REPO_ROOT)
-        findings: list[atif.Finding] = []
-        doc = atif.load(path, on_finding=findings.append)
-        assert findings == [], f"Unexpected findings on valid fixture {label}: {findings}"
-        emitted = atif.dumps(doc).decode("utf-8")
-
         orig_lines = [
             json.loads(line)
             for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+        # Skip forward-compatibility ATIF-v2.<n> (n > 0) fixtures against pinned v2.0 schemas.
+        if orig_lines and orig_lines[0].get("meta", {}).get("schema_version") != "ATIF-v2.0":
+            continue
+
+        findings: list[atif.Finding] = []
+        doc = atif.load(path, on_finding=findings.append)
+        assert findings == [], f"Unexpected findings on valid fixture {label}: {findings}"
+        emitted = atif.dumps(doc).decode("utf-8")
+
         out_lines = [json.loads(line) for line in emitted.splitlines() if line.strip()]
 
         for idx, rec in enumerate(out_lines, start=1):

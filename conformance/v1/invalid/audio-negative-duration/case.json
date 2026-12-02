@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.8 trajectory with negative AudioSource.duration_sec (-1)."
+  "description": "Invalid ATIF-v1.8 trajectory with negative AudioSource.duration_sec (-1).",
+  "rules": [
+    "v1-invalid-content-part"
+  ]
 }

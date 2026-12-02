@@ -1,0 +1,15 @@
+{
+  "schema_version": "ATIF-v1.9",
+  "session_id": "sess-1",
+  "agent": {
+    "name": "demo",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "hello"
+    }
+  ]
+}

@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.8 trajectory with forbidden extra field 'sample_rate_hz' on AudioSource."
+  "description": "Invalid ATIF-v1.8 trajectory with forbidden extra field 'sample_rate_hz' on AudioSource.",
+  "rules": [
+    "v1-invalid-trajectory"
+  ]
 }

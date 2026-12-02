@@ -32,9 +32,16 @@ def _find_conformance_dir() -> Path | None:
 _CONFORMANCE_DIR = _find_conformance_dir()
 
 # Behavior-frozen Harbor `fc76b3a` `TrajectoryValidator` does not resolve
-# `subagent_trajectory_ref.trajectory_id` against `subagent_trajectories`.
-# The new wire-level rule engine (PR 3) enforces this check.
-_KNOWN_LEGACY_ACCEPTANCES = frozenset({"v1/invalid/broken-v1.7-subagent-ref"})
+# `subagent_trajectory_ref.trajectory_id` against `subagent_trajectories` and does
+# not version-gate required `session_id` on `<= ATIF-v1.6`. The new wire-level rule
+# engine (`atif.validate`) enforces both checks (`v1-invalid-subagent-ref`,
+# `v1-invalid-session-id`).
+_KNOWN_LEGACY_ACCEPTANCES = frozenset(
+    {
+        "v1/invalid/broken-v1.7-subagent-ref",
+        "v1/invalid/missing-session-id-v1.6",
+    }
+)
 
 # Guard against unrelated errors masking the intended model-validator diagnostic
 # on migrated negative conformance fixtures.
@@ -114,8 +121,8 @@ def test_conformance_v1_layout_has_expected_entries() -> None:
     valid_cases = [case for case in _V1_CASES if case.expect_valid]
     invalid_cases = [case for case in _V1_CASES if not case.expect_valid]
     assert len(valid_cases) == 22
-    assert len(invalid_cases) == 28
-    assert len(_V1_CASES) == 50
+    assert len(invalid_cases) == 31
+    assert len(_V1_CASES) == 53
 
     case_ids = {case.case_id for case in _V1_CASES}
     assert case_ids >= _KNOWN_LEGACY_ACCEPTANCES

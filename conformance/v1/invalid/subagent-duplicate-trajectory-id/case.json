@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 trajectory with duplicate trajectory_id values in subagent_trajectories."
+  "description": "Invalid ATIF-v1.7 trajectory with duplicate trajectory_id values in subagent_trajectories.",
+  "rules": [
+    "v1-invalid-subagent-ref"
+  ]
 }
