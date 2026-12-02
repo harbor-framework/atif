@@ -2259,32 +2259,38 @@ def _collect_v1_subagent_ids(subagents: list[V1Trajectory] | None) -> frozenset[
 
 
 def _compute_min_v1_minor(traj: V1Trajectory) -> int:
-    """Return the minimum ATIF v1.x minor version required by features emitted in ``traj``."""
+    """Return the minimum ATIF v1.x minor version required by features emitted in ``traj``.
+
+    Aligns with the archival v1.x version gates enforced by :mod:`atif.validation` and
+    ``validateV1Document()`` (without bumping solely for optional fields accepted on older
+    recorded ``schema_version`` values such as ``trajectory_id``, ``llm_call_count``,
+    ``ToolCall.extra``, or ``ObservationResult.extra``):
+
+    - ``audio`` :class:`~atif.v1.ContentPart` requires ``>= ATIF-v1.8``.
+    - Omitted ``session_id``, embedded ``subagent_trajectories``, or embedded
+      ``subagent_trajectory_ref.trajectory_id`` requires ``>= ATIF-v1.7``.
+    - Multimodal :class:`~atif.v1.ContentPart` list requires ``>= ATIF-v1.6``.
+    - ``agent.tool_definitions`` requires ``>= ATIF-v1.5``.
+    """
     min_minor = 0
     if not traj.session_id:
         min_minor = max(min_minor, 7)
-    if traj.trajectory_id is not None or traj.subagent_trajectories:
+    if traj.subagent_trajectories:
         min_minor = max(min_minor, 7)
     if traj.agent.tool_definitions is not None:
-        min_minor = max(min_minor, 6)
+        min_minor = max(min_minor, 5)
 
     for step in traj.steps:
         if isinstance(step.message, list):
             min_minor = max(min_minor, 6)
             if any(part.type == "audio" for part in step.message):
                 min_minor = max(min_minor, 8)
-        if step.llm_call_count is not None:
-            min_minor = max(min_minor, 7)
-        if step.tool_calls and any(tc.extra is not None for tc in step.tool_calls):
-            min_minor = max(min_minor, 7)
         if step.observation is not None:
             for res in step.observation.results:
                 if isinstance(res.content, list):
                     min_minor = max(min_minor, 6)
                     if any(part.type == "audio" for part in res.content):
                         min_minor = max(min_minor, 8)
-                if res.extra is not None:
-                    min_minor = max(min_minor, 7)
                 if res.subagent_trajectory_ref and any(
                     ref.trajectory_id is not None for ref in res.subagent_trajectory_ref
                 ):
