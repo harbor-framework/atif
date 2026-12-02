@@ -1,0 +1,3 @@
+{
+  "description": "Multiple independent root trajectories sharing a session emit roots first in first-appearance order (traj-a, traj-b) followed by displaced child traj-a#retry-1 (Appendix A Row 16)."
+}

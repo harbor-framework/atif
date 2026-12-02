@@ -130,7 +130,13 @@ def _all_corpus_trajectory_files() -> list[Path]:
     ):
         base = CONFORMANCE_DIR / rel
         if base.is_dir():
-            files.extend(sorted(base.rglob("*.atif.jsonl")))
+            for path in sorted(base.rglob("*.atif.jsonl")):
+                case_json = path.parent / "case.json"
+                if rel == "v2/consolidation" and case_json.is_file():
+                    meta = json.loads(case_json.read_text(encoding="utf-8"))
+                    if meta.get("allow_invalid_output") is True:
+                        continue
+                files.append(path)
     return files
 
 

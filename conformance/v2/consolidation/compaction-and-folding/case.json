@@ -1,0 +1,3 @@
+{
+  "description": "ContentPart folding (adjacent text & unsigned reasoning), non-folding guards (signed/redacted reasoning, truncated_fields, extensions), consecutive system compaction boundary+summary coalescing (R3), and pre-Step-1 header event_id_start resolution to step_id_start=1."
+}

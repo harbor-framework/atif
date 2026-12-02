@@ -1,0 +1,6 @@
+{
+  "description": "Duplicate [session_id, event_id] and [trajectory_id, event_id] events are deduplicated first-seen-wins during Phase 1 with consolidation-duplicate-event-id WARNING findings.",
+  "rules": [
+    "consolidation-duplicate-event-id"
+  ]
+}

@@ -1,0 +1,3 @@
+{
+  "description": "Mid-step fork after ev-2 (before call_1 resolved): Delta child omits unchanged Step 1, retains diverged Step 2 stamped with original_trajectory_id='traj-1' (preventing double-counting in Session.final_metrics), and never leaks post-fork trunk update ev-6."
+}

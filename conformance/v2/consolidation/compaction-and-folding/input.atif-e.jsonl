@@ -1,0 +1,8 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T11:00:00Z"}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-0","timestamp":"2026-10-30T11:00:00Z","trajectory":{"agent":{"name":"claude-code"}}}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-1","timestamp":"2026-10-30T11:00:01Z","step":{"source":"user","content":[{"text":"Summarize."}]}}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-2","timestamp":"2026-10-30T11:00:02Z","response_id":"r1","step":{"source":"agent","content":[{"reasoning":{"text":"Part A. "}},{"reasoning":{"text":"Part B."}},{"reasoning":{"text":"Signed.","signature":"sig-1"}},{"reasoning":{"signature":"redacted-enc"}}]}}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-3","timestamp":"2026-10-30T11:00:03Z","response_id":"r1","step":{"source":"agent","content":[{"text":"Hello, "}]}}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-4","timestamp":"2026-10-30T11:00:04Z","response_id":"r1","step":{"source":"agent","content":[{"text":"world!"},{"text":"[cut]","truncated_fields":{"text":{"original_bytes":100,"strategy":"head"}}},{"text":"plain"},{"text":"tagged","extensions":{"com.example.meta":{"k":1}}}],"stop_reason":"completed"}}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-5","timestamp":"2026-10-30T11:00:05Z","step":{"source":"system","compaction":{"trigger":"limit","boundary":"replace","event_id_start":"ev-0","event_id_end":"ev-4","tokens_before":10000}}}}
+{"type":"event","trajectory_id":"traj-cf","event":{"event_id":"ev-6","timestamp":"2026-10-30T11:00:06Z","step":{"source":"system","compaction":{"summary":"Compacted turns 1-2.","tokens_after":500}}}}

@@ -1,0 +1,8 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T10:00:00Z"}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T10:00:00Z","trajectory":{"agent":{"name":"my-agent"}}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T10:00:01Z","step":{"source":"user","content":[{"text":"Solve x"}]}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T10:00:02Z","step":{"source":"agent","content":[{"text":"bad try 1"}],"stop_reason":"cancelled"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-3","branch":{"after_event_id":"ev-1"},"timestamp":"2026-10-30T10:00:03Z","step":{"source":"agent","content":[{"text":"bad try 2"}],"stop_reason":"cancelled"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-4","branch":{"after_event_id":"ev-1"},"timestamp":"2026-10-30T10:00:04Z","step":{"source":"user","content":[{"text":"wrong turn"}]}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-5","timestamp":"2026-10-30T10:00:05Z","step":{"source":"agent","content":[{"text":"wrong answer"}],"stop_reason":"completed"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-6","branch":{"after_event_id":"ev-1"},"timestamp":"2026-10-30T10:00:06Z","step":{"source":"agent","content":[{"text":"final answer"}],"stop_reason":"completed"}}}
