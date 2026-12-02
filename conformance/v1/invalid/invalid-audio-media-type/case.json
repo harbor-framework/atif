@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.8 trajectory using unsupported AudioSource media_type 'audio/midi'."
+  "description": "Invalid ATIF-v1.8 trajectory using unsupported AudioSource media_type 'audio/midi'.",
+  "rules": [
+    "v1-invalid-content-part"
+  ]
 }

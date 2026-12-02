@@ -1,0 +1,6 @@
+{
+  "description": "Invalid ATIF-v1.6 trajectory omitting session_id (required in <= ATIF-v1.6).",
+  "rules": [
+    "v1-invalid-session-id"
+  ]
+}

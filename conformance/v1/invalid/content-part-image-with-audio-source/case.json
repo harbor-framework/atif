@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.8 trajectory with type='image' ContentPart referencing an audio media_type source."
+  "description": "Invalid ATIF-v1.8 trajectory with type='image' ContentPart referencing an audio media_type source.",
+  "rules": [
+    "v1-invalid-content-part"
+  ]
 }

@@ -1,3 +1,6 @@
 {
-  "description": "Invalid TrajectoryEvent omitting required event_id field."
+  "description": "Invalid TrajectoryEvent omitting required event_id field.",
+  "rules": [
+    "schema-violation"
+  ]
 }

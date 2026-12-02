@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 trajectory with forbidden unknown field on ToolCall."
+  "description": "Invalid ATIF-v1.7 trajectory with forbidden unknown field on ToolCall.",
+  "rules": [
+    "v1-invalid-trajectory"
+  ]
 }

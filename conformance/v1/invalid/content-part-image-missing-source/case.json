@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.6 trajectory with type='image' ContentPart missing required 'source' field."
+  "description": "Invalid ATIF-v1.6 trajectory with type='image' ContentPart missing required 'source' field.",
+  "rules": [
+    "v1-invalid-content-part"
+  ]
 }

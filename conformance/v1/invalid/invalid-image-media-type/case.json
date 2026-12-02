@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.6 trajectory using unsupported ImageSource media_type 'image/bmp'."
+  "description": "Invalid ATIF-v1.6 trajectory using unsupported ImageSource media_type 'image/bmp'.",
+  "rules": [
+    "v1-invalid-content-part"
+  ]
 }

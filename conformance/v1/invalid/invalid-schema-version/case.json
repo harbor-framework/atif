@@ -1,0 +1,6 @@
+{
+  "description": "Invalid ATIF v1.x trajectory declaring unsupported schema_version 'ATIF-v1.9'.",
+  "rules": [
+    "v1-invalid-schema-version"
+  ]
+}

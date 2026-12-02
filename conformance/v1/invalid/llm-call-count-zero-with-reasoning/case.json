@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 agent step setting reasoning_content when llm_call_count is 0."
+  "description": "Invalid ATIF-v1.7 agent step setting reasoning_content when llm_call_count is 0.",
+  "rules": [
+    "v1-invalid-llm-call-count"
+  ]
 }

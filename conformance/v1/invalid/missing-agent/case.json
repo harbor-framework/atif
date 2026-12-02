@@ -1,3 +1,6 @@
 {
-  "description": "Invalid v1.0 trajectory missing required agent object."
+  "description": "Invalid v1.0 trajectory missing required agent object.",
+  "rules": [
+    "v1-invalid-trajectory"
+  ]
 }

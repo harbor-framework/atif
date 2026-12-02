@@ -1,0 +1,6 @@
+{
+  "description": "Invalid ATIF-v1.6 trajectory whose ObservationResult.source_call_id does not match step.tool_calls.",
+  "rules": [
+    "v1-invalid-tool-or-observation"
+  ]
+}

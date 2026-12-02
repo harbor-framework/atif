@@ -4,7 +4,7 @@ This directory contains the language-agnostic conformance test suite for the **A
 
 ## Structure
 
-- **`rules.json`**: Canonical machine-readable registry of kebab-case rule slugs. Top-level JSON object with exact keys:
+- **`rules.json`**: Canonical machine-readable registry of kebab-case rule slugs (41 total: 35 validation rules and 6 reader recovery rules). Top-level JSON object with exact keys:
   - `schema_version`: Strictly `"1.0"`.
   - `rules`: JSON object mapping each rule slug matching `^[a-z][a-z0-9]*(-[a-z0-9]+)*$` to an object with exact keys:
     - `category`: One of `"framing"`, `"identity"`, `"ordering"`, `"semantics"`, `"v1"`, `"reader"`, `"consolidation"`, or `"migration"`.
@@ -17,20 +17,27 @@ This directory contains the language-agnostic conformance test suite for the **A
     - `input.<ext>` — `input.json` for `v1/{valid,invalid}/`, `input.atif-e.jsonl` for `v2/events/{valid,invalid}/` and `v2/consolidation/`, and `input.atif.jsonl` for `v2/trajectories/{valid,invalid}/`.
     - `expected.atif.jsonl` — golden consolidated output for `v2/consolidation/<case>/`.
     - Matching `input.atif-e.jsonl` + `expected.atif-e.jsonl` **or** `input.atif.jsonl` + `expected.atif.jsonl` — golden lenient-reader input and re-emitted output pair for `v2/reader/<case>/`.
-  - Optional metadata files per case directory:
-    - `case.json` — optional JSON object with allowed keys:
+  - Optional metadata files per case directory (note: `case.json` with non-empty `rules` is required on invalid validation cases):
+    - `case.json` — JSON object with allowed keys:
       - `description`: Optional non-empty string summarizing the invariant exercised.
-      - `rules`: Optional array of unique rule slugs registered in `rules.json` (for `v2/reader/<case>/`, every slug must have `category: "reader"`).
+      - `rules`: Optional array of unique rule slugs registered in `rules.json` (required and non-empty on invalid validation cases). Allowed categories per suite:
+        - `v1/*`: `category: "v1"` or slug in `{"invalid-document-framing", "invalid-json"}`.
+        - `v2/events/*` and `v2/trajectories/*`: `category` in `{"framing", "identity", "ordering", "semantics"}`.
+        - `v2/reader/*`: `category: "reader"`.
+        - `v2/consolidation/*`: `category: "consolidation"`.
+        - Validation runners check **subset** semantics (`set(rules) <= {f.rule_id for f in findings}`) rather than exact ordered equality so cascading or secondary findings do not create brittle cross-SDK mismatches.
       - `allow_unknown_meta_fields`: Optional boolean allowed **only** on `v2/reader/<case>/` (rejected on all other suites), indicating that `expected.*` retains an unknown forward-compatible field on line-1 `meta`.
-      - Omitting `case.json` uses defaults (no expected rules, and `allow_unknown_meta_fields: false` on `v2/reader/` cases).
+      - Omitting `case.json` (on valid/golden cases) uses defaults (no expected rules, and `allow_unknown_meta_fields: false` on `v2/reader/` cases).
     - `NOTES.md` — optional human-readable background notes for complex cases.
   - Unexpected loose files, subdirectories, or symlinks anywhere under `conformance/` are rejected by `scripts/validate-spec.mjs`.
+- **Duplicate JSON object keys**: Conformance fixtures and validators follow RFC 8259 / ECMA-262 **last-key-wins** semantics when duplicate keys appear in a JSON object (matching `ajv` / `JSON.parse` and Python's `json.loads`).
+- **Archival ATIF v1.x ISO 8601 timestamps**: `Step.timestamp` in `v1/*` accepts date-only `YYYY-MM-DD`, `T` or space date-time separators, and colon-less timezone offsets such as `+0000`, while rejecting impossible UTC calendar dates (such as `2026-02-30`).
 
 ### Suites
 
-- **`v1/valid/<case>/` & `v1/invalid/<case>/`** (`input.json`): ATIF v1.x trajectory vectors (22 valid, 28 invalid): v1.0 minimal trajectories; v1.6 multimodal images (`media_type` allowlist, relative/absolute/URL path forms, `ContentPart` discriminator rules, empty text parts, explicit `null` `ObservationResult.content`) and pre-v1.7 `session_id`-only `SubagentTrajectoryRef`; v1.7 `llm_call_count` bounds & deterministic `llm_call_count: 0` dispatch rules, `ToolCall.extra` & `ObservationResult.extra`, optional/run-scoped `session_id`, embedded `subagent_trajectories` (`trajectory_id` presence, uniqueness, and recursive validation), and external vs. embedded `SubagentTrajectoryRef` resolvability; v1.8 canonical audio MIME types, documented audio MIME aliases, non-negative `duration_sec`, and audio parts inside observations; plus strict unknown-field (`extra: "forbid"`) and structural negative vectors. Note: `validateV1Document()` in `scripts/validate-spec.mjs` checks keys against the union of v1.x fields while version-gating `session_id` (`<= 1.6`), `subagent_trajectory_ref` resolvability/lookup (`>= 1.7`), and `audio` `ContentPart` (`>= 1.8`).
-- **`v2/events/valid/<case>/` & `v2/events/invalid/<case>/`** (`input.atif-e.jsonl`): ATIF v2.0 append-only `events` streams (7 valid, 6 invalid), exercising line-1 `meta`, `EventBranch` rollbacks and root branches, out-of-order parallel tool calls, multi-environment `EnvironmentDefinition[]`, closed `Action.executor` planes, canonical actions (`file_read`/`file_write`/`file_delete` SHA-256 digests, `message_send`/`message_read`, orthogonal `mcp`), blobs/truncation, and compaction.
-- **`v2/trajectories/valid/<case>/` & `v2/trajectories/invalid/<case>/`** (`input.atif.jsonl`): ATIF v2.0 consolidated `trajectories` documents (5 valid, 5 invalid), exercising `meta.manifest`, standalone single-trajectory runs, multi-trajectory lineage, Delta Mode `parent_steps_excluded`, `Step.agent_name`, `Step.citations`, `StepMetrics.duration_ms`, `Step.compaction`, and official `com.harborframework.*` extensions.
+- **`v1/valid/<case>/` & `v1/invalid/<case>/`** (`input.json`): ATIF v1.x trajectory vectors (22 valid, 31 invalid): v1.0 minimal trajectories; v1.6 multimodal images (`media_type` allowlist, relative/absolute/URL path forms, `ContentPart` discriminator rules, empty text parts, explicit `null` `ObservationResult.content`) and pre-v1.7 `session_id`-only `SubagentTrajectoryRef`; v1.7 `llm_call_count` bounds & deterministic `llm_call_count: 0` dispatch rules, `ToolCall.extra` & `ObservationResult.extra`, optional/run-scoped `session_id`, embedded `subagent_trajectories` (`trajectory_id` presence, uniqueness, and recursive validation), and external vs. embedded `SubagentTrajectoryRef` resolvability; v1.8 canonical audio MIME types, documented audio MIME aliases, non-negative `duration_sec`, and audio parts inside observations; plus strict unknown-field (`extra: "forbid"`) and structural negative vectors. Note: `validateV1Document()` in `scripts/validate-spec.mjs` checks keys against the union of v1.x fields while version-gating `session_id` (`<= 1.6`), `subagent_trajectory_ref` resolvability/lookup (`>= 1.7`), and `audio` `ContentPart` (`>= 1.8`).
+- **`v2/events/valid/<case>/` & `v2/events/invalid/<case>/`** (`input.atif-e.jsonl`): ATIF v2.0 append-only `events` streams (11 valid, 15 invalid), exercising line-1 `meta`, `EventBranch` rollbacks and root branches, out-of-order parallel tool calls, multi-environment `EnvironmentDefinition[]`, closed `Action.executor` planes, canonical actions (`file_read`/`file_write`/`file_delete` SHA-256 digests, `message_send`/`message_read`, orthogonal `mcp`), blobs/truncation, compaction, coalesced action upserts, opaque `null` payloads, warning-only duplicate `event_id`s, and `ATIF-v2.1` forward compatibility.
+- **`v2/trajectories/valid/<case>/` & `v2/trajectories/invalid/<case>/`** (`input.atif.jsonl`): ATIF v2.0 consolidated `trajectories` documents (6 valid, 19 invalid), exercising `meta.manifest`, standalone single-trajectory runs, multi-trajectory lineage, Delta Mode `parent_steps_excluded`, `Step.agent_name`, `Step.citations`, `StepMetrics.duration_ms`, `Step.compaction`, chronology inversion warnings, and official `com.harborframework.*` extensions.
 - **`v2/consolidation/<case>/`** (`input.atif-e.jsonl` → `expected.atif.jsonl`): Golden pairs (3 cases) testing the normative Three-Phase Stream Consolidation Algorithm:
   1. `basic-session`: Reference end-to-end session with a cancelled retry (`traj-1#retry-1`)
   2. `branching-rewind`: Explicit standalone `EventBranch` rollback (`reason: "rewind"`) producing Delta child lineage (`traj-rw#rewind-1`)
@@ -42,7 +49,76 @@ This directory contains the language-agnostic conformance test suite for the **A
   4. `truncated-final-line`: Unterminated, unparseable final line ignored in crash-tolerant `events` ingestion (`reader-truncated-tail`)
   5. `unknown-record-and-meta-field`: Unrecognized record `type: "future_checkpoint"` skipped (`reader-skipped-unknown-record`) while preserving unknown `DocumentMeta` fields (`allow_unknown_meta_fields: true`)
 
-## Reader Recovery Rule Slugs (`category: "reader"`)
+## Canonical Validation & Diagnostic Rule Slugs
+
+Rule slugs are registered in `rules.json` using stable `kebab-case` identifiers so Python, Go, and future SDKs report identical diagnostic identifiers. Slugs are never reused or renamed once finalized.
+
+> **Forward compatibility on newer minor versions (`ATIF-v2.<n>` with `n > 0`):** When `meta.schema_version` declares a newer minor version than `ATIF-v2.0`, validators downgrade forward-compatible extension diagnostics to `INFO` (so `has_errors` remains `false`):
+> - Unknown record `type` (`invalid-record-type`) and unknown object fields (`unknown-field`).
+> - Extensible string vocabularies/enums (`unknown-enum-value`) — wrong JSON types (e.g., an integer where a string is required) remain `schema-violation` `ERROR`, and `meta.document_type` remains `unknown-enum-value` `ERROR`.
+> - Zero known payload / variant checks on `TrajectoryEvent` (`schema-violation`), `ContentPart` (`invalid-content-part`), and `CanonicalAction` (`invalid-canonical-action`) **when unknown keys are present** on that object (genuinely empty objects with no unknown keys, or multiple known payloads/variants, remain `ERROR`).
+
+### Wire Framing, Envelope & Schema (`category: "framing"`)
+
+| Rule Slug | Severity | Condition |
+| :--- | :--- | :--- |
+| `invalid-document-framing` | `ERROR` | Empty document, non-object top-level JSON record, or pretty-printed ATIF v2 JSON (must be single-line NDJSON). |
+| `invalid-envelope-id` | `ERROR` | Envelope identifier violation: missing `trajectory_id` on `trajectory`/`step`/non-session `event`; `session` event missing `session_id` or carrying `trajectory_id`; `StepRecord.session_id` (when present) mismatching its parent trajectory's `session_id`. |
+| `invalid-json` | `ERROR` | Invalid UTF-8, malformed RFC 8259 JSON syntax, non-finite or overflowed IEEE-754 float (`NaN`, `Infinity`, `1e400`), or excessive nesting depth. |
+| `invalid-meta-header` | `ERROR` | Missing mandatory line-1 `type="meta"` record or duplicate `type="meta"` record after line 1. |
+| `invalid-record-type` | `ERROR` / `INFO` | Unrecognized record `type` (`ERROR` on `ATIF-v2.0`, `INFO` on newer `ATIF-v2.<n>`), record `type` disallowed for `meta.document_type` (always `ERROR`), or `meta.document_type` mismatching an explicit caller format override (`ERROR`). |
+| `invalid-schema-version` | `ERROR` | Missing, non-string, or invalid `meta.schema_version` (must match `^ATIF-v2\.(0|[1-9][0-9]*)$`). |
+| `schema-violation` | `ERROR` / `INFO` | Strict JSON Schema violation: missing required field, wrong JSON type (including quoted `protojson` integer strings or `bool` for numbers), explicit `null` on a typed field (outside opaque `JsonObject`/`Extensions` payload values), `minLength` violation (including empty extension namespace keys), `minimum`/`maximum` violation, invalid RFC 3339 `Timestamp`, or `TrajectoryEvent` payload `oneOf` violation (downgraded to `INFO` on newer `ATIF-v2.<n>` only when zero known payloads are set and unknown keys are present). |
+| `unknown-field` | `ERROR` / `INFO` | Unknown/unexpected field on a structured ATIF v2 object (`ERROR` on `ATIF-v2.0`, `INFO` on newer `ATIF-v2.<n>` with `n > 0`). |
+
+### Identity, Uniqueness & References (`category: "identity"`)
+
+| Rule Slug | Severity | Condition |
+| :--- | :--- | :--- |
+| `duplicate-action-id` | `ERROR` | Duplicate `action_id` declaration within the same `trajectory_id` across distinct steps (or repeated within the same `actions[]` array). In `events` streams, re-sending/upserting the same `action_id` across coalesced `step` events belonging to the same logical step (consolidation rules `R5` matching `response_id` and `R7` open `GENERATING` step) and `R2` standalone `{action}` updates remain valid. |
+| `duplicate-event-id` | `WARNING` | Duplicate `[trajectory_id, event_id]` (or `[session_id, event_id]` for session events) in an `events` stream (deduplicated during Phase 1 consolidation). |
+| `duplicate-record-id` | `ERROR` | Duplicate `trajectory_id` across `trajectory` records (or duplicate `session_id` across `session` records) in a `trajectories` document. |
+| `invalid-branch` | `ERROR` | `event.branch` constraint violation: `branch` paired with `action`, `session`, or `trajectory`, or `branch.after_event_id` not referencing an earlier `event_id` in the same `trajectory_id`. |
+| `invalid-environment-name` | `ERROR` | `environments[].name` missing/empty when `len(environments) > 1`, or duplicate `environments[].name` within the same `environments` array. |
+| `unresolved-action-ref` | `ERROR` | `ContentPart` with `action_id` (`type="action"`) does not resolve to an `Action` in the same `Step.actions[]` (`trajectories`) or trajectory (`events`). |
+
+### Record Ordering, Counts & Lineage (`category: "ordering"`)
+
+| Rule Slug | Severity | Condition |
+| :--- | :--- | :--- |
+| `lineage-cycle` | `ERROR` | Cycle detected in `parent_trajectory_id` lineage edges (non-DAG trajectory graph). |
+| `missing-delta-parent` | `ERROR` | Delta Mode `parent_steps_excluded=true` without an earlier in-file `trajectory` record for `parent_trajectory_id`. |
+| `non-contiguous-step-id` | `ERROR` | Non-contiguous or invalid starting `step_id` (must start at `first_step_id`, or `1` for non-delta trajectories when omitted, and increment by `+1`). |
+| `session-after-trajectory` | `ERROR` | `session` record appeared after a `trajectory` record carrying the same `session_id`. |
+| `step-before-trajectory` | `ERROR` | `step` record appeared before its parent `trajectory` record. |
+| `step-count-mismatch` | `ERROR` | `first_step_id` present when `step_count == 0`, or declared `trajectory.step_count` differs from the serialized `step` record count. |
+
+### Semantics, Metrics, Ranges & Vocabularies (`category: "semantics"`)
+
+| Rule Slug | Severity | Condition |
+| :--- | :--- | :--- |
+| `chronology-inversion` | `WARNING` | Chronology violation (`start_time > end_time` on session/trajectory/step/action, or step `start_time` moving backward within a trajectory). |
+| `integer-out-of-range` | `ERROR` | Integer value outside its `atif.proto` wire range (signed `int32` `[-2^31, 2^31 - 1]` or signed `int64` `[-2^63, 2^63 - 1]`). |
+| `invalid-canonical-action` | `ERROR` / `INFO` | `CanonicalAction` single-variant exclusivity violation, `type` mismatch, missing `type` in `CanonicalActionStrict` (`trajectories`), or missing required variant fields in `CanonicalActionStrict` (including nested `multi.actions`; zero known variants with unknown keys present is downgraded to `INFO` on newer `ATIF-v2.<n>`). |
+| `invalid-content-part` | `ERROR` / `INFO` | `ContentPart` single-payload exclusivity violation, missing `type` in consolidated `trajectories` documents, `type` mismatch with payload key, or `source.media_type` prefix mismatch with `type` (zero known payloads with unknown keys present is downgraded to `INFO` on newer `ATIF-v2.<n>`). |
+| `invalid-sha256-urn` | `ERROR` | Malformed `Sha256Urn` digest not matching `^urn:sha256:[0-9a-f]{64}$`. |
+| `non-inclusive-tokens` | `ERROR` | Inclusive token accounting violation (`input_tokens < cache_read_tokens + cache_write_tokens` or `output_tokens < reasoning_tokens`, including `total_*` on `FinalMetrics` and `GranularTokenUsage`). |
+| `unknown-enum-value` | `ERROR` / `INFO` | Closed vocabulary violation outside the schema `enum` (`document_type` always `ERROR`; extensible vocabularies `source`, `executor`, `ContentPart.type`, `TruncationInfo.strategy`, `FileScope`, `ApprovalInfo.decision`/`authority`, `CanonicalAction.type`, `CanonicalSyntheticContext.source`, `CanonicalFileWrite.operation` are `ERROR` on `ATIF-v2.0` and `INFO` on newer `ATIF-v2.<n>`). |
+
+### ATIF v1.x Archival Spec Rules (`category: "v1"`)
+
+| Rule Slug | Severity | Condition |
+| :--- | :--- | :--- |
+| `v1-invalid-content-part` | `ERROR` | Invalid `ContentPart`, `ImageSource`, or `AudioSource` (including `audio` version gate `>= ATIF-v1.8`, MIME allowlists and v1.8 aliases, non-negative `duration_sec`, and media path/URL format). |
+| `v1-invalid-llm-call-count` | `ERROR` | Invalid `Step.llm_call_count` (non-integer, negative, or `0` paired with `metrics` or `reasoning_content` on an `agent` step). |
+| `v1-invalid-schema-version` | `ERROR` | Missing or invalid ATIF v1.x `schema_version` (must be `ATIF-v1.0`..`ATIF-v1.8`). |
+| `v1-invalid-session-id` | `ERROR` | Missing required non-empty `session_id` in `<= ATIF-v1.6`, or non-string `session_id`/`trajectory_id`. |
+| `v1-invalid-step` | `ERROR` | Missing or empty `steps`, non-sequential `step_id` (`1..N`), invalid `source`, agent-only fields on non-agent steps, invalid archival ISO 8601 `timestamp` (accepts date-only `YYYY-MM-DD`, `T` or space date-time separator, and colon-less timezone offsets such as `+0000`, while rejecting impossible calendar dates like `2026-02-30`), or invalid step/metrics field types. |
+| `v1-invalid-subagent-ref` | `ERROR` | Invalid `subagent_trajectory_ref` (`>= ATIF-v1.7` missing both `trajectory_id` and `trajectory_path`, or unresolved embedded `trajectory_id`) or invalid `subagent_trajectories` (missing/empty or duplicate `trajectory_id`). |
+| `v1-invalid-tool-or-observation` | `ERROR` | Invalid `tool_calls` or `observation` (including `ObservationResult.source_call_id` not matching any `tool_call_id` in `step.tool_calls`). |
+| `v1-invalid-trajectory` | `ERROR` | Missing or invalid `agent` (`name`, `version`), invalid top-level/metrics structural field, or unexpected extra field (`extra: "forbid"`). |
+
+### Reader Recovery Rule Slugs (`category: "reader"`)
 
 | Rule Slug | Severity | Condition |
 | :--- | :--- | :--- |

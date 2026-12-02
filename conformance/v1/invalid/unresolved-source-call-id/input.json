@@ -1,0 +1,30 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "session_id": "sess-1",
+  "agent": {
+    "name": "demo",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "agent",
+      "message": "calling tool",
+      "tool_calls": [
+        {
+          "tool_call_id": "call-1",
+          "function_name": "run",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "call-missing",
+            "content": "ok"
+          }
+        ]
+      }
+    }
+  ]
+}
