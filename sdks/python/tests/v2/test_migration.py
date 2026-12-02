@@ -935,6 +935,132 @@ def test_downgrade_bumps_schema_version_and_drops_dangling_native_subagent_refs(
     assert not has_errors(atif.validate_bytes(atif.dumps(rt_native[0]), format="v1_trajectory"))
 
 
+def test_v15_tool_definitions_roundtrips_losslessly_without_version_bump() -> None:
+    """Valid ``ATIF-v1.5`` with ``agent.tool_definitions`` stays ``ATIF-v1.5`` with 0 findings."""
+    v15 = V1Trajectory(
+        schema_version="ATIF-v1.5",
+        session_id="s-v15",
+        agent=V1Agent(
+            name="demo",
+            version="1.0",
+            tool_definitions=[
+                {
+                    "type": "function",
+                    "function": {"name": "search", "description": "Search docs"},
+                }
+            ],
+        ),
+        steps=[V1Step(step_id=1, source="user", message="hi")],
+    )
+    assert not has_errors(atif.validate_bytes(atif.dumps(v15), format="v1_trajectory"))
+    up_findings: list[Finding] = []
+    doc = atif.upgrade_v1(v15, on_finding=up_findings.append)
+    assert up_findings == []
+    assert not has_errors(atif.validate_document(doc))
+
+    down_findings: list[Finding] = []
+    restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert len(restored) == 1
+    assert restored[0].schema_version == "ATIF-v1.5"
+    assert not has_errors(atif.validate_bytes(atif.dumps(restored[0]), format="v1_trajectory"))
+    assert _json_equal(_normalize_v1(restored[0].to_json_dict()), _normalize_v1(v15.to_json_dict()))
+
+
+def test_v16_optional_fields_preserve_version_while_newer_gates_bump() -> None:
+    """``ATIF-v1.6`` optional fields do not force bumps; added audio/child features still bump."""
+    v16 = V1Trajectory(
+        schema_version="ATIF-v1.6",
+        session_id="s-v16",
+        trajectory_id="t-v16",
+        agent=V1Agent(name="demo", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                source="agent",
+                message="calling tool",
+                llm_call_count=2,
+                tool_calls=[
+                    V1ToolCall(
+                        tool_call_id="c1",
+                        function_name="run",
+                        arguments={"x": 1},
+                        extra={"tc_meta": True},
+                    )
+                ],
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(
+                            source_call_id="c1",
+                            content="ok",
+                            extra={"obs_meta": True},
+                        )
+                    ]
+                ),
+            )
+        ],
+    )
+    assert not has_errors(atif.validate_bytes(atif.dumps(v16), format="v1_trajectory"))
+    up_findings: list[Finding] = []
+    doc = atif.upgrade_v1(v16, on_finding=up_findings.append)
+    assert up_findings == []
+    down_findings: list[Finding] = []
+    rt = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert rt[0].schema_version == "ATIF-v1.6"
+    assert not has_errors(atif.validate_bytes(atif.dumps(rt[0]), format="v1_trajectory"))
+    assert _json_equal(_normalize_v1(rt[0].to_json_dict()), _normalize_v1(v16.to_json_dict()))
+
+    # v1.6 mutated in v2 to add an audio part -> must bump to ATIF-v1.8.
+    audio_doc = atif.upgrade_v1(_minimal_v1(schema_version="ATIF-v1.6", session_id="s-v16-aud"))
+    audio_doc.trajectories[0].steps[0].content.append(
+        ContentPart(
+            type="audio",
+            source=MediaSource(media_type="audio/mpeg", uri="clip.mp3", duration_sec=1.0),
+        )
+    )
+    aud_findings: list[Finding] = []
+    rt_aud = atif.downgrade_to_v1(audio_doc, on_finding=aud_findings.append)
+    assert rt_aud[0].schema_version == "ATIF-v1.8"
+    assert any(
+        f.rule_id == "migration-lossy-downgrade" and f.field_path == "schema_version"
+        for f in aud_findings
+    )
+    assert not has_errors(atif.validate_bytes(atif.dumps(rt_aud[0]), format="v1_trajectory"))
+
+    # v1.0 mutated in v2 to attach a native embedded child subagent -> must bump to ATIF-v1.7.
+    v10_doc = atif.upgrade_v1(
+        _minimal_v1(schema_version="ATIF-v1.0", session_id="s-v10-child"),
+        trajectory_id="root-v10",
+    )
+    v10_doc.trajectories.append(
+        TrajectoryWithSteps(
+            session_id="s-v10-child",
+            trajectory_id="child-v10",
+            trajectory=Trajectory(
+                parent_trajectory_id="root-v10",
+                parent_reason="subagent",
+                agent=AgentMetadata(name="worker", version="1.0"),
+            ),
+            steps=[
+                Step(
+                    step_id=1,
+                    source="agent",
+                    content=[ContentPart(type="text", text="child done")],
+                )
+            ],
+        )
+    )
+    child_findings: list[Finding] = []
+    rt_child = atif.downgrade_to_v1(v10_doc, on_finding=child_findings.append)
+    assert rt_child[0].schema_version == "ATIF-v1.7"
+    assert any(
+        f.rule_id == "migration-lossy-downgrade" and f.field_path == "schema_version"
+        for f in child_findings
+    )
+    assert not has_errors(atif.validate_bytes(atif.dumps(rt_child[0]), format="v1_trajectory"))
+
+
 def test_downgrade_emits_lossy_warning_for_v2x_unknown_records_and_model_extras() -> None:
     """Dropping ``ATIF-v2.x`` ``unknown_records`` and ``model_extra`` emits warnings."""
     step = Step(
