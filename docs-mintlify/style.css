@@ -8,3 +8,70 @@ code-block {
   font-family: "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco,
     Consolas, monospace;
 }
+
+/* Widen Luma's main content column on larger monitors while preserving centered
+   alignment and clearance from the 14rem left sidebar and 18rem right TOC. */
+@media (min-width: 90rem) {
+  :root {
+    --content-width: 50rem; /* 800px inner (vs 40.5rem / 648px default) */
+  }
+}
+
+@media (min-width: 100rem) {
+  :root {
+    --content-width: 58rem; /* 928px inner */
+  }
+}
+
+@media (min-width: 120rem) {
+  :root {
+    --content-width: 64rem; /* 1024px inner */
+  }
+}
+
+/* Soft-wrap JSONL code blocks so single-line NDJSON records stay readable
+   without horizontal scrolling, with subtle dividers separating each record. */
+[data-component-part="scroll-area-content"]:has(code[language="jsonl"]) {
+  min-width: 0 !important;
+  width: 100% !important;
+}
+
+div:has(> pre > code[language="jsonl"]),
+pre:has(> code[language="jsonl"]) {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+pre > code[language="jsonl"] {
+  display: flex !important;
+  flex-direction: column;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+}
+
+pre > code[language="jsonl"] > .line {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding-block: 0.35rem;
+  border-bottom: 1px solid rgb(0 0 0 / 7%);
+}
+
+pre > code[language="jsonl"] > .line:first-child {
+  padding-top: 0;
+}
+
+pre > code[language="jsonl"] > .line:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.dark pre > code[language="jsonl"] > .line {
+  border-bottom-color: rgb(255 255 255 / 8%);
+}
