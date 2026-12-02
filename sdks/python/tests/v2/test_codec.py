@@ -1,0 +1,1012 @@
+"""Tests for ATIF format detection, streaming NDJSON/gzip codec, EventWriter, and v2.1 compat."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import os
+import stat
+import tarfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+import atif
+import atif.v1 as v1
+import atif.v2 as v2
+from atif.codec import _BoundedGzipReader, _ByteReader, _TextToUtf8Reader
+
+_META_EVENTS = (
+    b'{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events",'
+    b'"create_time":"2026-10-30T10:00:00Z"}}\n'
+)
+_EV1 = (
+    b'{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-1","seq":1,'
+    b'"timestamp":"2026-10-30T10:00:01Z","step":{"source":"user","content":[{"text":"hi"}]}}}\n'
+)
+_EV2 = (
+    b'{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-2","seq":2,'
+    b'"timestamp":"2026-10-30T10:00:02Z","step":{"source":"agent","content":[{"text":"ok"}]}}}\n'
+)
+
+_META_TRAJ = (
+    b'{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories"}}\n'
+)
+_TRAJ_REC = (
+    b'{"type":"trajectory","trajectory_id":"t1","trajectory":{"agent":{"name":"demo"},'
+    b'"ancestor_trajectory_ids":[],"step_count":1,"first_step_id":1}}\n'
+)
+_STEP_REC = (
+    b'{"type":"step","trajectory_id":"t1","step":{"step_id":1,"source":"user",'
+    b'"content":[{"type":"text","text":"hello"}]}}\n'
+)
+
+_V1_OBJ = {
+    "schema_version": "ATIF-v1.8",
+    "session_id": "s1",
+    "agent": {"name": "legacy", "version": "1.0"},
+    "steps": [
+        {"step_id": 1, "source": "user", "message": "hello"},
+    ],
+}
+
+
+class _NonSeekableBytesIO:
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def seekable(self) -> bool:
+        return False
+
+
+def test_detect_format_all_four_steps_and_seek_preservation() -> None:
+    # Step 1a: meta events
+    stream = io.BytesIO(_META_EVENTS + _EV1)
+    stream.seek(0)
+    assert atif.detect_format(stream) == atif.DetectedFormat(
+        kind="v2_events", schema_version="ATIF-v2.0", headerless=False, compression="none"
+    )
+    assert stream.tell() == 0
+
+    # Step 1b: meta trajectories (via TextIO)
+    text_stream = io.StringIO((_META_TRAJ + _TRAJ_REC).decode("utf-8"))
+    assert atif.detect_format(text_stream) == atif.DetectedFormat(
+        kind="v2_trajectories", schema_version="ATIF-v2.0", headerless=False, compression="none"
+    )
+    assert text_stream.tell() == 0
+
+    # Step 2: minified v1.x
+    minified_v1 = json.dumps(_V1_OBJ, separators=(",", ":")).encode("utf-8") + b"\n"
+    assert atif.detect_format(io.BytesIO(minified_v1)) == atif.DetectedFormat(
+        kind="v1_trajectory", schema_version="ATIF-v1.8", headerless=False, compression="none"
+    )
+
+    # Step 3: headerless v2 events
+    assert atif.detect_format(io.BytesIO(_EV1 + _EV2)) == atif.DetectedFormat(
+        kind="v2_events", schema_version=None, headerless=True, compression="none"
+    )
+
+    # Step 4: pretty-printed v1.x
+    pretty_v1 = json.dumps(_V1_OBJ, indent=2).encode("utf-8")
+    assert atif.detect_format(io.BytesIO(pretty_v1)) == atif.DetectedFormat(
+        kind="v1_trajectory", schema_version="ATIF-v1.8", headerless=False, compression="none"
+    )
+
+    # Step 4b: omitted schema_version Harbor v1 doc
+    no_ver = {k: v for k, v in _V1_OBJ.items() if k != "schema_version"}
+    assert atif.detect_format(io.BytesIO(json.dumps(no_ver, indent=2).encode("utf-8"))) == (
+        atif.DetectedFormat(
+            kind="v1_trajectory", schema_version=None, headerless=False, compression="none"
+        )
+    )
+
+    # Gzip transparent detection
+    gz_bytes = gzip.compress(_META_EVENTS + _EV1, mtime=0)
+    assert atif.detect_format(io.BytesIO(gz_bytes)) == atif.DetectedFormat(
+        kind="v2_events", schema_version="ATIF-v2.0", headerless=False, compression="gzip"
+    )
+
+
+def test_magic_byte_errors_and_unsupported_version() -> None:
+    # Zstandard magic
+    with pytest.raises(atif.UnsupportedFormatError, match="Zstandard"):
+        atif.detect_format(io.BytesIO(b"\x28\xb5\x2f\xfd\x00\x00"))
+
+    # POSIX ustar tar archive (uncompressed & gzip-wrapped)
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        info = tarfile.TarInfo("atif.jsonl")
+        info.size = len(_META_TRAJ)
+        tf.addfile(info, io.BytesIO(_META_TRAJ))
+    tar_bytes = tar_buf.getvalue()
+
+    with pytest.raises(atif.UnsupportedFormatError, match="tar archive"):
+        atif.detect_format(io.BytesIO(tar_bytes))
+    with pytest.raises(atif.UnsupportedFormatError, match="tar archive"):
+        atif.detect_format(io.BytesIO(gzip.compress(tar_bytes, mtime=0)))
+
+    # ATIF-v3.0 raises UnsupportedVersionError across detect_format, parse_record, and loads.
+    v3_line = b'{"type":"meta","meta":{"schema_version":"ATIF-v3.0","document_type":"events"}}\n'
+    with pytest.raises(atif.UnsupportedVersionError) as exc_info:
+        atif.detect_format(io.BytesIO(v3_line))
+    assert exc_info.value.schema_version == "ATIF-v3.0"
+
+    with pytest.raises(atif.UnsupportedVersionError) as exc_info2:
+        atif.parse_record(v3_line)
+    assert exc_info2.value.schema_version == "ATIF-v3.0"
+
+    with pytest.raises(atif.UnsupportedVersionError):
+        atif.loads(v3_line)
+
+
+def test_non_seekable_stream_and_multimember_gzip() -> None:
+    non_seekable = _NonSeekableBytesIO(_META_EVENTS + _EV1 + _EV2)
+    records = list(atif.iter_records(non_seekable))  # ty: ignore[invalid-argument-type]
+    assert len(records) == 3
+
+    multi_gz = gzip.compress(_META_EVENTS + _EV1, mtime=0) + gzip.compress(_EV2, mtime=0)
+    doc = atif.loads(multi_gz)
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in doc.events] == ["ev-1", "ev-2"]
+
+
+def test_newline_only_splitting_bom_surrogates_and_non_json_rejection() -> None:
+    # U+2028 (line separator) and U+0085 (next line) must NOT split records!
+    special_text = "before\u2028middle\u0085after"
+    ev_special = (
+        '{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-u",'
+        '"timestamp":"2026-10-30T10:00:01Z","step":{"source":"user",'
+        f'"content":[{{"text":"{special_text}"}}]}}}}}}'
+    ).encode()
+    bom_payload = b"\xef\xbb\xbf" + _META_EVENTS.replace(b"\n", b"\r\n") + ev_special + b"\r\n"
+
+    findings: list[atif.Finding] = []
+    doc = atif.loads(bom_payload, on_finding=findings.append)
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [f.rule_id for f in findings] == ["reader-stripped-bom"]
+    assert doc.events[0].event.step is not None
+    assert doc.events[0].event.step.message_text == special_text
+
+    # Lone surrogate escape replaced with U+FFFD (`reader-replaced-surrogate` WARNING);
+    # valid pair preserved cleanly.
+    surrogate_line = (
+        b'{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-s",'
+        b'"timestamp":"2026-10-30T10:00:01Z","step":{"source":"user",'
+        b'"content":[{"text":"bad:\\ud800 good:\\ud83d\\ude00"}]}}}'
+    )
+    surr_findings: list[atif.Finding] = []
+    rec = atif.parse_record(surrogate_line, on_finding=surr_findings.append)
+    assert isinstance(rec, v2.EventRecord)
+    assert rec.event.step is not None
+    assert rec.event.step.message_text == "bad:\ufffd good:\U0001f600"
+    assert [f.rule_id for f in surr_findings] == ["reader-replaced-surrogate"]
+    assert surr_findings[0].severity == atif.Severity.WARNING
+
+    # Literal lone surrogate inside Python `str` passed to loads().
+    literal_surr = (
+        _META_EVENTS.decode("utf-8")
+        + '{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-ls",'
+        + '"timestamp":"2026-10-30T10:00:01Z","step":{"source":"user",'
+        + '"content":[{"text":"x\udc00y"}]}}}\n'
+    )
+    ls_findings: list[atif.Finding] = []
+    ls_doc = atif.loads(literal_surr, on_finding=ls_findings.append)
+    assert isinstance(ls_doc, v2.AtifEventsDocument)
+    assert ls_doc.events[0].event.step is not None
+    assert ls_doc.events[0].event.step.message_text == "x\ufffdy"
+    assert [f.rule_id for f in ls_findings] == ["reader-replaced-surrogate"]
+
+    # Invalid raw UTF-8 raises AtifDecodeError rather than corrupting data.
+    with pytest.raises(atif.AtifDecodeError):
+        atif.parse_record(b'{"type":"event","bad":"\xff"}')
+
+    # Non-JSON Python objects inside free-form dicts fail loudly on write.
+    for bad_obj in (Path("/tmp/x"), {1, 2}, (1, 2), datetime.now(tz=UTC), object(), {1: "k"}):
+        bad_rec = v2.ExtensionRecord(
+            extension=v2.ExtensionPayload(namespace="com.example.bad", data={"v": bad_obj})
+        )
+        with pytest.raises(TypeError):
+            atif.dump_record(bad_rec)
+
+
+def test_read_limits_including_gzip_bomb() -> None:
+    with pytest.raises(ValueError):
+        atif.ReadLimits(max_line_bytes=0)
+
+    # Line exceeding max_line_bytes.
+    limits = atif.ReadLimits(max_line_bytes=64)
+    with pytest.raises(atif.LimitExceededError):
+        atif.loads(_META_EVENTS + _EV1, limits=limits)
+
+    # Compressed gzip bomb (~2 MiB of 'a' compresses to ~2 KB) rejected cleanly under small limit.
+    bomb_line = (
+        b'{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}\n'
+        b'{"type":"event","trajectory_id":"t1","event":{"event_id":"e",'
+        b'"timestamp":"2026-10-30T10:00:00Z","step":{"source":"user","content":[{"text":"'
+        + b"a" * (2 * 1024 * 1024)
+        + b'"}]}}}\n'
+    )
+    gz_bomb = gzip.compress(bomb_line, mtime=0)
+    assert len(gz_bomb) < 10_000
+
+    with pytest.raises(atif.LimitExceededError):
+        atif.loads(gz_bomb, limits=atif.ReadLimits(max_line_bytes=4096))
+
+    with pytest.raises(atif.LimitExceededError):
+        atif.loads(gz_bomb, limits=atif.ReadLimits(max_total_bytes=8192))
+
+    # Pretty-printed v1 exceeding max_document_bytes.
+    pretty_v1 = json.dumps(_V1_OBJ, indent=2).encode("utf-8")
+    with pytest.raises(atif.LimitExceededError):
+        atif.loads(pretty_v1, limits=atif.ReadLimits(max_document_bytes=32))
+
+
+def test_crash_tolerance_truncated_eof_and_truncated_gzip() -> None:
+    # Unparseable final line in events -> `reader-truncated-tail` WARNING.
+    findings: list[atif.Finding] = []
+    doc = atif.loads(_META_EVENTS + _EV1 + b'{"type":"event","broken', on_finding=findings.append)
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert len(doc.events) == 1
+    assert [f.rule_id for f in findings] == ["reader-truncated-tail"]
+    assert findings[0].severity == atif.Severity.WARNING
+    assert findings[0].line == 3
+
+    # Mid-stream corrupt line (NOT final) MUST raise AtifDecodeError with line=2.
+    with pytest.raises(atif.AtifDecodeError) as exc_info:
+        atif.loads(_META_EVENTS + b"{not json\n" + _EV1)
+    assert exc_info.value.line == 2
+
+    # Truncated small .gz events file (< 512 bytes decompressed, trailer chopped off).
+    full_gz = gzip.compress(_META_EVENTS + _EV1 + _EV2, mtime=0)
+    truncated_gz = full_gz[:-10]
+    gz_findings: list[atif.Finding] = []
+    gz_doc = atif.loads(truncated_gz, on_finding=gz_findings.append)
+    assert isinstance(gz_doc, v2.AtifEventsDocument)
+    assert len(gz_doc.events) >= 1
+    assert any(f.rule_id == "reader-truncated-tail" for f in gz_findings)
+
+    # Truncated .gz on trajectories document raises AtifDecodeError (not crash-tolerant).
+    traj_gz = gzip.compress(_META_TRAJ + _TRAJ_REC + _STEP_REC, mtime=0)[:-6]
+    with pytest.raises(atif.AtifDecodeError):
+        atif.loads(traj_gz)
+
+
+def test_unknown_record_policies_and_meta_rules() -> None:
+    unknown_line = b'{"type":"future_metric","score":0.99}\n'
+    payload = _META_EVENTS + _EV1 + unknown_line + _EV2
+
+    # skip (default) emits `reader-skipped-unknown-record`
+    skip_findings: list[atif.Finding] = []
+    doc_skip = atif.loads(payload, on_finding=skip_findings.append)
+    assert isinstance(doc_skip, v2.AtifEventsDocument)
+    assert doc_skip.unknown_records == []
+    assert [f.rule_id for f in skip_findings] == ["reader-skipped-unknown-record"]
+
+    # preserve keeps UnknownRecord
+    doc_keep = atif.loads(payload, unknown="preserve")
+    assert isinstance(doc_keep, v2.AtifEventsDocument)
+    assert len(doc_keep.unknown_records) == 1
+    assert doc_keep.unknown_records[0].type == "future_metric"
+    assert doc_keep.unknown_records[0].model_extra == {"score": 0.99}
+
+    # error raises AtifDecodeError with line=3
+    with pytest.raises(atif.AtifDecodeError) as exc_info:
+        atif.loads(payload, unknown="error")
+    assert exc_info.value.line == 3
+
+    with pytest.raises(ValueError):
+        atif.loads(payload, unknown="bogus")  # ty: ignore[invalid-argument-type]
+
+    # Repeated compatible meta in events -> `reader-repeated-meta`;
+    # incompatible meta -> AtifDecodeError.
+    rep_findings: list[atif.Finding] = []
+    rep_doc = atif.loads(_META_EVENTS + _EV1 + _META_EVENTS + _EV2, on_finding=rep_findings.append)
+    assert isinstance(rep_doc, v2.AtifEventsDocument)
+    assert len(rep_doc.events) == 2
+    assert [f.rule_id for f in rep_findings] == ["reader-repeated-meta"]
+
+    with pytest.raises(atif.AtifDecodeError):
+        atif.loads(_META_EVENTS + _EV1 + _META_TRAJ)
+
+    # Duplicate meta in trajectories -> AtifDecodeError.
+    with pytest.raises(atif.AtifDecodeError):
+        atif.loads(_META_TRAJ + _META_TRAJ + _TRAJ_REC)
+
+    # Headerless events -> `reader-headerless-stream`.
+    hl_findings: list[atif.Finding] = []
+    hl_doc = atif.loads(_EV1 + _EV2, on_finding=hl_findings.append)
+    assert isinstance(hl_doc, v2.AtifEventsDocument)
+    assert [f.rule_id for f in hl_findings] == ["reader-headerless-stream"]
+    assert hl_doc.meta.schema_version == "ATIF-v2.0"
+    assert hl_doc.meta.document_type == "events"
+
+    # iter_records rejects v1_trajectory.
+    with pytest.raises(atif.UnsupportedFormatError):
+        list(atif.iter_records(io.BytesIO(json.dumps(_V1_OBJ).encode("utf-8"))))
+
+
+def test_event_writer_atomic_dump_deterministic_gzip_origin_and_v1(tmp_path: Path) -> None:
+    events_path = tmp_path / "stream.atif-e.jsonl"
+    ev_a = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="e1",
+            timestamp="2026-10-30T10:00:01Z",
+            step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text="hi")]),
+        ),
+    )
+    ev_b = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="e2",
+            seq=5,
+            timestamp="2026-10-30T10:00:02Z",
+            step=v2.StepEvent(source="agent", content=[v2.ContentPartEvent(text="yo")]),
+        ),
+    )
+    ev_c = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="e3",
+            timestamp="2026-10-30T10:00:03Z",
+            step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text="next")]),
+        ),
+    )
+
+    with atif.EventWriter(events_path, create_time="2026-10-30T10:00:00Z", auto_seq=True) as w:
+        # Header flushed immediately before any write().
+        assert len(events_path.read_bytes().splitlines()) == 1
+        w.write(ev_a)
+        assert len(events_path.read_bytes().splitlines()) == 2
+        w.write(ev_b)
+        w.write(ev_c)
+        with pytest.raises(TypeError):
+            meta_rec = v2.MetaRecord(meta=v2.DocumentMeta(document_type="events"))
+            w.write(meta_rec)  # ty: ignore[invalid-argument-type]
+
+    # Caller's EventRecord was not mutated by auto_seq.
+    assert ev_a.event.seq is None
+    assert ev_c.event.seq is None
+
+    loaded = atif.load(str(events_path))
+    assert isinstance(loaded, v2.AtifEventsDocument)
+    assert loaded._origin == events_path
+    assert [e.event.seq for e in loaded.events] == [1, 5, 6]
+
+    # Writing to closed EventWriter raises ValueError.
+    with pytest.raises(ValueError, match="closed"):
+        w.write(ev_a)
+
+    # Caller-owned stream is not closed by EventWriter.
+    owned_buf = io.BytesIO()
+    with atif.EventWriter(owned_buf) as sw:
+        sw.write(ev_a)
+    assert not owned_buf.closed
+
+    # str passed to load() is ALWAYS treated as a path, never sniffed as raw JSON.
+    with pytest.raises(OSError):
+        atif.load('{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}')
+
+    # Atomic dump + deterministic gzip (mtime=0, filename="").
+    gz1 = tmp_path / "one.atif-e.jsonl.gz"
+    gz2 = tmp_path / "two.atif-e.jsonl.gz"
+    atif.dump(loaded, gz1, atomic=True)
+    atif.dump(loaded, gz2, atomic=True)
+    assert gz1.read_bytes() == gz2.read_bytes()
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # Interleaved step records across two trajectories group cleanly under owning trajectory.
+    interleaved = (
+        _META_TRAJ
+        + _TRAJ_REC
+        + b'{"type":"trajectory","trajectory_id":"t2","trajectory":{"agent":{"name":"demo2"}}}\n'
+        + b'{"type":"step","trajectory_id":"t2","step":{"step_id":1,"source":"user"}}\n'
+        + _STEP_REC
+    )
+    idoc = atif.loads(interleaved)
+    assert isinstance(idoc, v2.AtifTrajectoriesDocument)
+    assert idoc._origin is None
+    t1 = idoc.get_trajectory("t1")
+    t2 = idoc.get_trajectory("t2")
+    assert t1 is not None and len(t1.steps) == 1
+    assert t2 is not None and len(t2.steps) == 1
+
+    # v1.x load + dump round-trip.
+    v1_path = tmp_path / "legacy.json"
+    v1_path.write_text(json.dumps(_V1_OBJ), encoding="utf-8")
+    v1_doc = atif.load(v1_path)
+    assert isinstance(v1_doc, v1.Trajectory)
+    v1_out = tmp_path / "legacy_out.json"
+    atif.dump(v1_doc, v1_out)
+    assert json.loads(v1_out.read_text(encoding="utf-8"))["schema_version"] == "ATIF-v1.8"
+
+
+def test_synthetic_atif_v2_1_forward_compat_roundtrip() -> None:
+    """Unknown record types, nested unknown fields, new enums, and canonical variants survive."""
+    lines = [
+        {
+            "type": "meta",
+            "meta": {
+                "schema_version": "ATIF-v2.1",
+                "document_type": "trajectories",
+                "create_time": "2027-01-15T00:00:00Z",
+                "meta_extra": {"tier": "gold"},
+            },
+            "envelope_extra": 7,
+        },
+        {
+            "type": "session",
+            "session_id": "s1",
+            "session": {"title": "v2.1", "session_extra": True},
+            "session_env_extra": "se",
+        },
+        {
+            "type": "trajectory",
+            "session_id": "s1",
+            "trajectory_id": "t1",
+            "trajectory": {
+                "agent": {
+                    "name": "future-agent",
+                    "agent_extra": "a",
+                    "model": {"name": "m-next", "model_extra": 42},
+                },
+                "status": "paused_for_human",
+                "ancestor_trajectory_ids": [],
+                "trajectory_extra": [1, 2],
+            },
+            "traj_env_extra": "te",
+        },
+        {
+            "type": "extension",
+            "session_id": "s1",
+            "trajectory_id": "t1",
+            "extension": {"namespace": "com.example.mid", "data": {"pos": "mid"}},
+            "ext_env_extra": "ee",
+        },
+        {
+            "type": "future_checkpoint",
+            "checkpoint_id": "cp-9",
+            "nested": {"ok": True},
+        },
+        {
+            "type": "step",
+            "trajectory_id": "t1",
+            "step": {
+                "step_id": 1,
+                "source": "tool_runner",
+                "step_extra": "s",
+                "content": [
+                    {"type": "hologram", "hologram": {"depth": 3}, "part_extra": "p"},
+                ],
+                "actions": [
+                    {
+                        "action_id": "act-1",
+                        "name": "Click",
+                        "executor": "quantum",
+                        "action_extra": "ac",
+                        "canonical": {
+                            "type": "browser_click",
+                            "browser_click": {"selector": "#submit"},
+                            "canonical_extra": "c",
+                        },
+                    }
+                ],
+                "metrics": {"input_tokens": 10, "metrics_extra": "mx"},
+            },
+            "step_env_extra": "ste",
+        },
+    ]
+    raw = (
+        "\n".join(json.dumps(line, separators=(",", ":")) for line in lines).encode("utf-8") + b"\n"
+    )
+
+    doc = atif.loads(raw, unknown="preserve")
+    assert isinstance(doc, v2.AtifTrajectoriesDocument)
+    assert doc.meta.schema_version == "ATIF-v2.1"
+
+    # Full record equality: MetaRecord, SessionRecord, TrajectoryRecord, StepRecord,
+    # ExtensionRecord, and UnknownRecord envelope extras + omitted step.session_id +
+    # exact interleaved record order all survive verbatim (#3, #11).
+    reemitted = [json.loads(line) for line in atif.dumps(doc).decode("utf-8").splitlines()]
+    assert reemitted == lines
+    assert "session_id" not in reemitted[-1]
+
+
+class _ScriptedByteReader(_ByteReader):
+    """Yields caller-defined raw chunks to test member-boundary splits across reads."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+
+    def read(self, size: int = -1) -> bytes:
+        if not self._chunks:
+            return b""
+        if size < 0:
+            out = b"".join(self._chunks)
+            self._chunks.clear()
+            return out
+        head = self._chunks.pop(0)
+        if len(head) > size:
+            self._chunks.insert(0, head[size:])
+            return head[:size]
+        return head
+
+
+def test_multimember_gzip_large_shards_split_magic_and_nul_padding() -> None:
+    # (a) Two members > 64 KiB read in tiny 512-byte increments: zero loss, zero duplication (#1).
+    part1 = b"A" * 70_000 + b"END1\n"
+    part2 = b"B" * 70_000 + b"END2\n"
+    gz1 = gzip.compress(part1, mtime=0)
+    gz2 = gzip.compress(part2, mtime=0)
+    reader = _BoundedGzipReader(cast(_ByteReader, io.BytesIO(gz1 + gz2)))
+    out = bytearray()
+    while True:
+        chunk = reader.read(512)
+        if not chunk:
+            break
+        out.extend(chunk)
+    assert bytes(out) == part1 + part2
+
+    # (b) Two concatenated multi-hundred-event shards (> 64 KiB each, 600 events total) (#1).
+    def _make_shard(start: int, count: int) -> bytes:
+        pad = "x" * 200
+        lines = [_META_EVENTS]
+        for idx in range(start, start + count):
+            lines.append(
+                (
+                    f'{{"type":"event","trajectory_id":"t1","event":{{"event_id":"ev-{idx}",'
+                    f'"seq":{idx},"timestamp":"2026-10-30T10:00:01Z","step":{{"source":"user",'
+                    f'"content":[{{"text":"{pad}-{idx}"}}]}}}}}}\n'
+                ).encode()
+            )
+        raw = b"".join(lines)
+        assert len(raw) > 65_536
+        return gzip.compress(raw, mtime=0)
+
+    combined = _make_shard(1, 300) + _make_shard(301, 300)
+    findings: list[atif.Finding] = []
+    doc = atif.loads(combined, on_finding=findings.append)
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert len(doc.events) == 600
+    assert [e.event.event_id for e in doc.events] == [f"ev-{i}" for i in range(1, 601)]
+    assert [f.rule_id for f in findings] == ["reader-repeated-meta"]
+
+    # (c) Member boundary splits b"\x1f" and b"\x8b" across consecutive raw reads (#1).
+    m1 = gzip.compress(_META_EVENTS + _EV1, mtime=0)
+    m2 = gzip.compress(_EV2, mtime=0)
+    split_reader = _BoundedGzipReader(_ScriptedByteReader([m1 + m2[:1], m2[1:]]))
+    assert split_reader.read(-1) == _META_EVENTS + _EV1 + _EV2
+
+    # (d) NUL-padded gzip completes immediately without looping, incl. NULs between members (#2).
+    nul_padded = gzip.compress(_META_EVENTS, mtime=0) + b"\x00" * 8
+    nul_doc = atif.loads(nul_padded)
+    assert isinstance(nul_doc, v2.AtifEventsDocument)
+    assert nul_doc.events == []
+
+    nul_between = m1 + b"\x00" * 12 + m2 + b"\x00" * 4
+    between_doc = atif.loads(nul_between)
+    assert isinstance(between_doc, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in between_doc.events] == ["ev-1", "ev-2"]
+
+    # (e) _TextToUtf8Reader.read(-1) reads all chunks (#20).
+    big_text = "hello world! " * 10_000
+    assert _TextToUtf8Reader(io.StringIO(big_text)).read(-1) == big_text.encode("utf-8")
+
+
+def test_narrow_crash_tolerance_and_corrupt_gzip_rejection() -> None:
+    # Newline-terminated valid JSON failing schema validation (missing timestamp) MUST raise (#5).
+    bad_schema_final = b'{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-bad"}}\n'
+    with pytest.raises(atif.AtifDecodeError) as exc_info:
+        atif.loads(_META_EVENTS + _EV1 + bad_schema_final)
+    assert exc_info.value.line == 3
+
+    # Unterminated valid JSON missing timestamp (no trailing LF) IS tolerated with
+    # `reader-truncated-tail` (#5).
+    unterm_findings: list[atif.Finding] = []
+    unterm_doc = atif.loads(
+        _META_EVENTS + _EV1 + bad_schema_final.rstrip(b"\n"),
+        on_finding=unterm_findings.append,
+    )
+    assert isinstance(unterm_doc, v2.AtifEventsDocument)
+    assert len(unterm_doc.events) == 1
+    assert [f.rule_id for f in unterm_findings] == ["reader-truncated-tail"]
+
+    # Newline-terminated malformed JSON final line IS tolerated with `reader-truncated-tail` (#5).
+    malformed_findings: list[atif.Finding] = []
+    malformed_doc = atif.loads(
+        _META_EVENTS + _EV1 + b'{"type":"event","broken\n',
+        on_finding=malformed_findings.append,
+    )
+    assert isinstance(malformed_doc, v2.AtifEventsDocument)
+    assert len(malformed_doc.events) == 1
+    assert [f.rule_id for f in malformed_findings] == ["reader-truncated-tail"]
+
+    # Corrupt gzip (CRC mismatch / trailing garbage) raises AtifDecodeError,
+    # NOT `reader-truncated-tail` (#5, #20).
+    valid_gz = bytearray(gzip.compress(_META_EVENTS + _EV1, mtime=0))
+    valid_gz[-5] ^= 0xFF  # flip bit inside CRC32 trailer
+    with pytest.raises(atif.AtifDecodeError, match="gzip"):
+        atif.loads(bytes(valid_gz))
+
+    garbage_gz = gzip.compress(_META_EVENTS + _EV1, mtime=0) + b"not-gzip-data"
+    with pytest.raises(atif.AtifDecodeError, match="gzip"):
+        atif.loads(garbage_gz)
+
+    # Truncated gzip with complete lines + partial trailing line yields all complete lines (#21).
+    big_events = (
+        _META_EVENTS
+        + _EV1
+        + _EV2
+        + (
+            b'{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-3","timestamp":'
+            b'"2026-10-30T10:00:03Z","step":{"source":"user","content":[{"text":"'
+            + b"z" * 2048
+            + b'"}]}}}\n'
+        )
+    )
+    gz_partial = gzip.compress(big_events, mtime=0)[:-16]
+    partial_findings: list[atif.Finding] = []
+    partial_doc = atif.loads(gz_partial, on_finding=partial_findings.append)
+    assert isinstance(partial_doc, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in partial_doc.events][:2] == ["ev-1", "ev-2"]
+    assert [f.rule_id for f in partial_findings] == ["reader-truncated-tail"]
+
+
+def test_detect_format_edge_cases_limits_nan_and_recursion() -> None:
+    # Leading blank line before pretty-printed v1 JSON falls through to Step 4 (#6).
+    pretty_v1 = json.dumps(_V1_OBJ, indent=2).encode("utf-8")
+    assert atif.detect_format(io.BytesIO(b"\n\n" + pretty_v1)).kind == "v1_trajectory"
+    loaded_v1 = atif.loads(b"\n" + pretty_v1)
+    assert isinstance(loaded_v1, v1.Trajectory)
+
+    # Minified v1 file exceeding max_line_bytes but <= max_document_bytes succeeds (#6).
+    minified_v1 = json.dumps(_V1_OBJ, separators=(",", ":")).encode("utf-8")
+    tight_line_limits = atif.ReadLimits(
+        max_line_bytes=32,
+        max_document_bytes=len(minified_v1) + 64,
+        max_total_bytes=len(minified_v1) + 64,
+    )
+    assert atif.detect_format(io.BytesIO(minified_v1), limits=tight_line_limits).kind == (
+        "v1_trajectory"
+    )
+    assert isinstance(atif.loads(minified_v1, limits=tight_line_limits), v1.Trajectory)
+
+    # Oversized NDJSON line 1 still raises LimitExceededError (#6).
+    with pytest.raises(atif.LimitExceededError):
+        atif.detect_format(io.BytesIO(_META_EVENTS), limits=tight_line_limits)
+
+    # Pretty-printed ATIF-v2.0 single JSON object raises UnsupportedFormatError (not Version) (#6).
+    pretty_v2_meta = json.dumps(
+        {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+        indent=2,
+    ).encode("utf-8")
+    with pytest.raises(atif.UnsupportedFormatError, match="NDJSON"):
+        atif.detect_format(io.BytesIO(pretty_v2_meta))
+
+    pretty_v2_obj = json.dumps({"schema_version": "ATIF-v2.0", "steps": []}, indent=2).encode()
+    with pytest.raises(atif.UnsupportedFormatError, match="NDJSON"):
+        atif.detect_format(io.BytesIO(pretty_v2_obj))
+
+    # max_document_bytes is enforced on NDJSON even when max_total_bytes is larger (#7).
+    ndjson_doc_limits = atif.ReadLimits(
+        max_line_bytes=1024,
+        max_document_bytes=len(_META_EVENTS) + 10,
+        max_total_bytes=10_000,
+    )
+    with pytest.raises(atif.LimitExceededError, match="max_document_bytes"):
+        atif.loads(_META_EVENTS + _EV1, limits=ndjson_doc_limits)
+
+    # RFC 8259: NaN / Infinity inside JsonObject and model_extra rejected on parse (#8).
+    nan_ext = b'{"type":"extension","extension":{"namespace":"com.example.x","data":{"v":NaN}}}\n'
+    inf_extra = (
+        b'{"type":"extension","extension":{"namespace":"com.example.x","data":{}},"x":Infinity}\n'
+    )
+    for bad_line in (nan_ext, inf_extra):
+        with pytest.raises(atif.AtifDecodeError, match="RFC 8259"):
+            atif.parse_record(bad_line)
+        # Never swallowed as `reader-truncated-tail` when newline-terminated.
+        with pytest.raises(atif.AtifDecodeError, match="RFC 8259"):
+            atif.loads(_META_EVENTS + bad_line)
+
+    # Deeply nested JSON / CanonicalMultiAction wraps RecursionError as AtifDecodeError (#13).
+    depth = 1500
+    deep_multi = (
+        '{"type":"event","trajectory_id":"t1","event":{"event_id":"e1",'
+        '"timestamp":"2026-10-30T10:00:00Z","action":{"action_id":"a1","canonical":'
+        + '{"multi":{"actions":[' * depth
+        + "{}"
+        + "]}}" * depth
+        + "}}}"
+    ).encode()
+    with pytest.raises(atif.AtifDecodeError):
+        atif.parse_record(deep_multi)
+
+
+def test_atomic_dump_permissions_and_fsync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+
+    doc = atif.loads(_META_EVENTS + _EV1)
+    assert isinstance(doc, v2.AtifEventsDocument)
+
+    # New file matches standard OS creation mode (0o666 & ~umask, not mkstemp's 0o600) (#10).
+    ref_path = tmp_path / "ref.txt"
+    ref_path.write_bytes(b"")
+    new_path = tmp_path / "new.atif-e.jsonl"
+    atif.dump(doc, new_path, atomic=True)
+    assert len(fsync_calls) == 1
+    assert stat.S_IMODE(new_path.stat().st_mode) == stat.S_IMODE(ref_path.stat().st_mode)
+
+    # Overwriting an existing file preserves its mode (e.g. 0o640) (#10).
+    os.chmod(new_path, 0o640)
+    atif.dump(doc, new_path, atomic=True)
+    assert len(fsync_calls) == 2
+    assert stat.S_IMODE(new_path.stat().st_mode) == 0o640
+
+
+def test_events_interleaved_order_envelope_extras_and_late_meta() -> None:
+    # Preserves EventRecord envelope extras and interleaved extension/unknown order (#3, #11).
+    raw_lines = [
+        {
+            "type": "meta",
+            "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"},
+            "meta_env": 1,
+        },
+        {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {
+                "event_id": "e1",
+                "timestamp": "2026-10-30T10:00:01Z",
+                "trajectory": {"tags": [], "agent": {"tools": []}},
+            },
+            "ev_env": "a",
+        },
+        {
+            "type": "extension",
+            "extension": {"namespace": "com.example.mid", "data": {"k": 1}},
+        },
+        {"type": "future_ping", "seq": 99},
+        {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {
+                "event_id": "e2",
+                "timestamp": "2026-10-30T10:00:02Z",
+                "step": {"source": "user", "content": [{"text": "hi"}]},
+            },
+        },
+    ]
+    raw = (
+        "\n".join(json.dumps(line, separators=(",", ":")) for line in raw_lines).encode("utf-8")
+        + b"\n"
+    )
+    doc = atif.loads(raw, unknown="preserve")
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [json.loads(line) for line in atif.dumps(doc).decode("utf-8").splitlines()] == raw_lines
+
+    # Headerless prefix followed by a late compatible ATIF-v2.1 meta adopts that meta (#11).
+    late_meta = (
+        b'{"type":"meta","meta":{"schema_version":"ATIF-v2.1","document_type":"events",'
+        b'"create_time":"2027-02-01T00:00:00Z"},"late_env":true}\n'
+    )
+    findings: list[atif.Finding] = []
+    late_doc = atif.loads(_EV1 + late_meta + _EV2, on_finding=findings.append)
+    assert isinstance(late_doc, v2.AtifEventsDocument)
+    assert late_doc.meta.schema_version == "ATIF-v2.1"
+    assert late_doc.meta.create_time == "2027-02-01T00:00:00Z"
+    assert [f.rule_id for f in findings] == ["reader-headerless-stream", "reader-repeated-meta"]
+    first_out = json.loads(atif.dumps(late_doc).decode("utf-8").splitlines()[0])
+    assert first_out["meta"]["schema_version"] == "ATIF-v2.1"
+    assert first_out["late_env"] is True
+
+
+def test_mutated_document_lists_are_source_of_truth_in_to_records() -> None:
+    # --- AtifEventsDocument mutations ---
+    ev_lines = [
+        {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+        {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {"event_id": "e1", "timestamp": "2026-10-30T10:00:01Z"},
+        },
+        {"type": "extension", "extension": {"namespace": "com.example.a", "data": {"i": 1}}},
+        {"type": "future_x", "k": 1},
+        {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {"event_id": "e2", "timestamp": "2026-10-30T10:00:02Z"},
+        },
+        {"type": "extension", "extension": {"namespace": "com.example.b", "data": {"i": 2}}},
+    ]
+    raw_ev = (
+        "\n".join(json.dumps(line, separators=(",", ":")) for line in ev_lines).encode("utf-8")
+        + b"\n"
+    )
+
+    # Unmodified interleaved round-trip preserves exact positions.
+    unmod = atif.loads(raw_ev, unknown="preserve")
+    assert isinstance(unmod, v2.AtifEventsDocument)
+    assert [json.loads(line) for line in atif.dumps(unmod).decode().splitlines()] == ev_lines
+
+    # Deleting an unknown & appending an extension keeps remaining interleaved positions.
+    unmod.unknown_records.clear()
+    ext_c = v2.ExtensionRecord(
+        extension=v2.ExtensionPayload(namespace="com.example.c", data={"i": 3})
+    )
+    unmod.extensions.append(ext_c)
+    assert [r.type for r in unmod.to_records()] == [
+        "meta",
+        "event",
+        "extension",
+        "event",
+        "extension",
+        "extension",
+    ]
+
+    # Reversing events uses live list order (events, then extensions, then unknown_records).
+    rev_doc = atif.loads(raw_ev, unknown="preserve")
+    assert isinstance(rev_doc, v2.AtifEventsDocument)
+    rev_doc.events.reverse()
+    rev_records = rev_doc.to_records()
+    assert [r.type for r in rev_records] == [
+        "meta",
+        "event",
+        "event",
+        "extension",
+        "extension",
+        "future_x",
+    ]
+    assert [r.event.event_id for r in rev_records[1:3] if isinstance(r, v2.EventRecord)] == [
+        "e2",
+        "e1",
+    ]
+
+    # Replacing events[0] with model_copy keeps it at index 0 (not moved to EOF!).
+    rep_doc = atif.loads(raw_ev, unknown="preserve")
+    assert isinstance(rep_doc, v2.AtifEventsDocument)
+    rep_doc.events[0] = rep_doc.events[0].model_copy(
+        update={"event": rep_doc.events[0].event.model_copy(update={"event_id": "e1-new"})}
+    )
+    rep_events = [r.event.event_id for r in rep_doc.to_records() if isinstance(r, v2.EventRecord)]
+    assert rep_events == ["e1-new", "e2"]
+
+    # Inserting into events keeps inserted item at index 0.
+    ins_doc = atif.loads(raw_ev, unknown="preserve")
+    assert isinstance(ins_doc, v2.AtifEventsDocument)
+    ins_ev = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(event_id="e0", timestamp="2026-10-30T10:00:00Z"),
+    )
+    ins_doc.events.insert(0, ins_ev)
+    assert [r.event.event_id for r in ins_doc.to_records() if isinstance(r, v2.EventRecord)] == [
+        "e0",
+        "e1",
+        "e2",
+    ]
+
+    # Reversing extensions uses live extension list order.
+    ext_rev = atif.loads(raw_ev, unknown="preserve")
+    assert isinstance(ext_rev, v2.AtifEventsDocument)
+    ext_rev.extensions.reverse()
+    assert [
+        r.extension.namespace for r in ext_rev.to_records() if isinstance(r, v2.ExtensionRecord)
+    ] == ["com.example.b", "com.example.a"]
+
+    # --- AtifTrajectoriesDocument mutations ---
+    traj_lines = [
+        {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"}},
+        {
+            "type": "trajectory",
+            "session_id": "s1",
+            "trajectory_id": "t1",
+            "trajectory": {"agent": {"name": "a1"}},
+        },
+        {
+            "type": "trajectory",
+            "session_id": "s1",
+            "trajectory_id": "t2",
+            "trajectory": {"agent": {"name": "a2"}},
+        },
+        {
+            "type": "step",
+            "trajectory_id": "t1",
+            "step": {"step_id": 1, "source": "user"},
+            "step_env": "old",
+        },
+        {"type": "extension", "extension": {"namespace": "com.example.mid", "data": {}}},
+        {
+            "type": "step",
+            "session_id": "s1",
+            "trajectory_id": "t2",
+            "step": {"step_id": 1, "source": "user"},
+        },
+        {
+            "type": "step",
+            "session_id": "s1",
+            "trajectory_id": "t1",
+            "step": {"step_id": 2, "source": "agent"},
+        },
+    ]
+    raw_traj = (
+        "\n".join(json.dumps(line, separators=(",", ":")) for line in traj_lines).encode("utf-8")
+        + b"\n"
+    )
+
+    # Unmodified interleaved multi-trajectory doc round-trips verbatim.
+    tdoc_unmod = atif.loads(raw_traj)
+    assert isinstance(tdoc_unmod, v2.AtifTrajectoriesDocument)
+    assert [json.loads(line) for line in atif.dumps(tdoc_unmod).decode().splitlines()] == traj_lines
+
+    # Replacing tws.steps[0] preserves contiguous step_id order (1, 2) under t1 (not EOF!),
+    # and falls back to inheriting tws.session_id with no extra envelope keys.
+    tdoc_rep = atif.loads(raw_traj)
+    assert isinstance(tdoc_rep, v2.AtifTrajectoriesDocument)
+    t1 = tdoc_rep.get_trajectory("t1")
+    assert t1 is not None
+    t1.steps[0] = t1.steps[0].model_copy(update={"error": "edited"})
+    rep_out = [json.loads(line) for line in atif.dumps(tdoc_rep).decode().splitlines()]
+    assert [
+        (r["type"], r.get("trajectory_id"), r.get("step", {}).get("step_id")) for r in rep_out
+    ] == [
+        ("meta", None, None),
+        ("trajectory", "t1", None),
+        ("step", "t1", 1),
+        ("step", "t1", 2),
+        ("trajectory", "t2", None),
+        ("step", "t2", 1),
+        ("extension", None, None),
+    ]
+    assert rep_out[2]["session_id"] == "s1"
+    assert "step_env" not in rep_out[2]
+    assert rep_out[2]["step"]["error"] == "edited"
+
+    # Reversing tws.steps emits steps in reversed list order under t1.
+    tdoc_srev = atif.loads(raw_traj)
+    assert isinstance(tdoc_srev, v2.AtifTrajectoriesDocument)
+    t1_srev = tdoc_srev.get_trajectory("t1")
+    assert t1_srev is not None
+    t1_srev.steps.reverse()
+    srev_out = [json.loads(line) for line in atif.dumps(tdoc_srev).decode().splitlines()]
+    assert [
+        r["step"]["step_id"]
+        for r in srev_out
+        if r.get("trajectory_id") == "t1" and r["type"] == "step"
+    ] == [
+        2,
+        1,
+    ]
+
+    # Reordering doc.trajectories emits t2 + its steps before t1 + its steps.
+    tdoc_trev = atif.loads(raw_traj)
+    assert isinstance(tdoc_trev, v2.AtifTrajectoriesDocument)
+    tdoc_trev.trajectories.reverse()
+    trev_out = [json.loads(line) for line in atif.dumps(tdoc_trev).decode().splitlines()]
+    assert [r["trajectory_id"] for r in trev_out if r["type"] == "trajectory"] == ["t2", "t1"]
+    assert [(r["type"], r.get("trajectory_id")) for r in trev_out] == [
+        ("meta", None),
+        ("trajectory", "t2"),
+        ("step", "t2"),
+        ("trajectory", "t1"),
+        ("step", "t1"),
+        ("step", "t1"),
+        ("extension", None),
+    ]
+
+    # Verify precomputed WireModel._default_list_fields fast path (#2).
+    assert v2.BlobReference._default_list_fields == frozenset()
+    assert v2.ReasoningContent._default_list_fields == frozenset()
+    assert "tags" in v2.TrajectoryPatch._default_list_fields
+    assert {"content", "actions", "citations", "event_ids"} <= v2.Step._default_list_fields

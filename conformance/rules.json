@@ -1,4 +1,47 @@
 {
   "schema_version": "1.0",
-  "rules": {}
+  "rules": {
+    "reader-headerless-stream": {
+      "category": "reader",
+      "severities": [
+        "INFO"
+      ],
+      "summary": "Accepted a headerless events stream whose first record has type='event'."
+    },
+    "reader-repeated-meta": {
+      "category": "reader",
+      "severities": [
+        "INFO"
+      ],
+      "summary": "Ignored a repeated compatible type='meta' record in an events stream (concatenated shards)."
+    },
+    "reader-replaced-surrogate": {
+      "category": "reader",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "Replaced lone UTF-16 surrogate escape(s) (U+D800-U+DFFF) with U+FFFD."
+    },
+    "reader-skipped-unknown-record": {
+      "category": "reader",
+      "severities": [
+        "INFO"
+      ],
+      "summary": "Skipped a record with an unrecognized type under unknown='skip'."
+    },
+    "reader-stripped-bom": {
+      "category": "reader",
+      "severities": [
+        "INFO"
+      ],
+      "summary": "Stripped a leading UTF-8 BOM (0xEF 0xBB 0xBF) on line 1."
+    },
+    "reader-truncated-tail": {
+      "category": "reader",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "Ignored an unterminated or JSON-unparseable final line (or truncated gzip EOF tail) in an events stream."
+    }
+  }
 }

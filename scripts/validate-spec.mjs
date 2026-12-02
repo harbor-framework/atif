@@ -12,7 +12,7 @@
  * 5. Conformance suite under conformance/: rules.json registry, strict tree hygiene,
  *    optional case.json metadata, and every discovered folder-per-case fixture
  *    (v1/valid, v1/invalid, v2/events/{valid,invalid}, v2/trajectories/{valid,invalid},
- *    and v2/consolidation input + expected pairs).
+ *    v2/consolidation input + expected pairs, and v2/reader expected fixtures).
  */
 
 import fs from 'node:fs';
@@ -333,9 +333,40 @@ function checkTokenInclusivity(metrics, label, errors) {
   }
 }
 
-function validateV2Document(text, validateRecord, ajv, expectedMode = null) {
+const KNOWN_DOCUMENT_META_KEYS = new Set([
+  'schema_version',
+  'document_type',
+  'create_time',
+  'manifest',
+  'extensions',
+]);
+
+function stripUnknownMetaFields(text) {
+  const lines = text.split(/\r?\n/);
+  const firstIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstIdx === -1) return text;
+  let obj;
+  try {
+    obj = JSON.parse(lines[firstIdx]);
+  } catch {
+    return text;
+  }
+  if (isPlainObject(obj) && obj.type === 'meta' && isPlainObject(obj.meta)) {
+    const filteredMeta = {};
+    for (const [k, v] of Object.entries(obj.meta)) {
+      if (KNOWN_DOCUMENT_META_KEYS.has(k)) {
+        filteredMeta[k] = v;
+      }
+    }
+    lines[firstIdx] = JSON.stringify({ ...obj, meta: filteredMeta });
+  }
+  return lines.join('\n');
+}
+
+function validateV2Document(text, validateRecord, ajv, expectedMode = null, options = {}) {
+  const effectiveText = options.allowUnknownMetaFields ? stripUnknownMetaFields(text) : text;
   const errors = [];
-  const rawLines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const rawLines = effectiveText.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (rawLines.length === 0) {
     return ['Empty NDJSON document'];
   }
@@ -1096,6 +1127,17 @@ const CONFORMANCE_RULE_CATEGORIES = new Set([
 ]);
 const CONFORMANCE_RULE_SEVERITIES = new Set(['ERROR', 'WARNING', 'INFO']);
 const CONFORMANCE_CASE_META_KEYS = new Set(['description', 'rules']);
+const CONFORMANCE_READER_CASE_META_KEYS = new Set([
+  'description',
+  'rules',
+  'allow_unknown_meta_fields',
+]);
+const CONFORMANCE_READER_FIXTURE_FILES = new Set([
+  'input.atif-e.jsonl',
+  'expected.atif-e.jsonl',
+  'input.atif.jsonl',
+  'expected.atif.jsonl',
+]);
 const CONFORMANCE_CASE_OPTIONAL_FILES = new Set(['case.json', 'NOTES.md']);
 
 const CONFORMANCE_SUITES = [
@@ -1121,6 +1163,11 @@ const CONFORMANCE_SUITES = [
     expectValid: true,
     inputFile: 'input.atif-e.jsonl',
     expectedFile: 'expected.atif.jsonl',
+  },
+  {
+    relDir: 'v2/reader',
+    kind: 'v2_reader',
+    expectValid: true,
   },
 ];
 
@@ -1154,7 +1201,7 @@ function isRealFile(filePath) {
 function checkFixedDirectory(dirPath, relLabel, expectedFiles, expectedDirs) {
   if (!isRealDirectory(dirPath)) {
     recordFail(relLabel, 'Missing or non-directory path (symlinks are forbidden)');
-    return false;
+    return null;
   }
 
   const allowedFiles = new Set(expectedFiles);
@@ -1200,10 +1247,10 @@ function checkFixedDirectory(dirPath, relLabel, expectedFiles, expectedDirs) {
 
   if (errs.length > 0) {
     recordFail(relLabel, errs.join('; '));
-    return false;
+  } else {
+    recordPass();
   }
-  recordPass();
-  return true;
+  return seenDirs;
 }
 
 function validateConformanceRules(conformanceDir) {
@@ -1242,18 +1289,19 @@ function validateConformanceRules(conformanceDir) {
     return null;
   }
 
-  const knownRules = new Set();
+  const knownRules = new Map();
   for (const slug of Object.keys(doc.rules).sort(compareAscii)) {
-    knownRules.add(slug);
     const rp = `rules[${JSON.stringify(slug)}]`;
     if (!CONFORMANCE_RULE_SLUG_RE.test(slug)) {
       errs.push(`${rp}: rule key must match ${CONFORMANCE_RULE_SLUG_RE}`);
     }
     const def = doc.rules[slug];
     if (!isPlainObject(def)) {
+      knownRules.set(slug, null);
       errs.push(`${rp}: expected JSON object`);
       continue;
     }
+    knownRules.set(slug, typeof def.category === 'string' ? def.category : null);
     if (!hasExactKeys(def, ['category', 'severities', 'summary'])) {
       errs.push(
         `${rp}: expected exact keys ["category", "severities", "summary"], got ${JSON.stringify(Object.keys(def))}`
@@ -1290,30 +1338,39 @@ function validateConformanceRules(conformanceDir) {
   return knownRules;
 }
 
-function validateCaseMetadata(caseJsonPath, caseId, knownRules) {
+function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
+  const { allowUnknownMetaFieldsKey = false, requiredRuleCategory = null } = options;
   const label = `conformance[${caseId}]/case.json`;
   let meta;
   try {
     meta = JSON.parse(fs.readFileSync(caseJsonPath, 'utf8'));
   } catch (err) {
     recordFail(label, `Invalid JSON: ${err.message}`);
-    return;
+    return null;
   }
 
   if (!isPlainObject(meta)) {
     recordFail(label, 'Expected JSON object');
-    return;
+    return null;
   }
 
+  const allowedKeys = allowUnknownMetaFieldsKey
+    ? CONFORMANCE_READER_CASE_META_KEYS
+    : CONFORMANCE_CASE_META_KEYS;
   const errs = [];
   for (const key of Object.keys(meta)) {
-    if (!CONFORMANCE_CASE_META_KEYS.has(key)) {
+    if (!allowedKeys.has(key)) {
       errs.push(`unexpected key "${key}"`);
     }
   }
   if (Object.hasOwn(meta, 'description')) {
     if (typeof meta.description !== 'string' || meta.description.trim().length === 0) {
       errs.push('description must be a non-empty string');
+    }
+  }
+  if (allowUnknownMetaFieldsKey && Object.hasOwn(meta, 'allow_unknown_meta_fields')) {
+    if (typeof meta.allow_unknown_meta_fields !== 'boolean') {
+      errs.push('allow_unknown_meta_fields must be a boolean');
     }
   }
   if (Object.hasOwn(meta, 'rules')) {
@@ -1329,8 +1386,17 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules) {
           errs.push(`rules[${i}]: duplicate rule slug "${slug}"`);
         } else {
           seen.add(slug);
-          if (knownRules !== null && !knownRules.has(slug)) {
-            errs.push(`rules[${i}]: unknown rule slug "${slug}" (not in conformance/rules.json)`);
+          if (knownRules !== null) {
+            if (!knownRules.has(slug)) {
+              errs.push(`rules[${i}]: unknown rule slug "${slug}" (not in conformance/rules.json)`);
+            } else if (requiredRuleCategory !== null) {
+              const ruleCategory = knownRules.get(slug);
+              if (typeof ruleCategory === 'string' && ruleCategory !== requiredRuleCategory) {
+                errs.push(
+                  `rules[${i}]: rule slug "${slug}" has category "${ruleCategory}", expected "${requiredRuleCategory}"`
+                );
+              }
+            }
           }
         }
       }
@@ -1342,43 +1408,65 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules) {
   } else {
     recordPass();
   }
+  return meta;
 }
 
 function validateConformance(v2) {
   const conformanceDir = path.join(REPO_ROOT, 'conformance');
-  if (!checkFixedDirectory(conformanceDir, 'conformance/', ['README.md', 'rules.json'], ['v1', 'v2'])) {
-    if (!isRealDirectory(conformanceDir)) return;
-  }
+  const rootDirs = checkFixedDirectory(
+    conformanceDir,
+    'conformance/',
+    ['README.md', 'rules.json'],
+    ['v1', 'v2']
+  );
+  if (!rootDirs) return;
 
   const knownRules = validateConformanceRules(conformanceDir);
 
-  checkFixedDirectory(path.join(conformanceDir, 'v1'), 'conformance/v1/', [], ['valid', 'invalid']);
-  checkFixedDirectory(
-    path.join(conformanceDir, 'v2'),
-    'conformance/v2/',
-    [],
-    ['events', 'trajectories', 'consolidation']
-  );
-  checkFixedDirectory(
-    path.join(conformanceDir, 'v2', 'events'),
-    'conformance/v2/events/',
-    [],
-    ['valid', 'invalid']
-  );
-  checkFixedDirectory(
-    path.join(conformanceDir, 'v2', 'trajectories'),
-    'conformance/v2/trajectories/',
-    [],
-    ['valid', 'invalid']
-  );
+  const v1Dirs = rootDirs.has('v1')
+    ? checkFixedDirectory(path.join(conformanceDir, 'v1'), 'conformance/v1/', [], ['valid', 'invalid'])
+    : null;
+  const v2Dirs = rootDirs.has('v2')
+    ? checkFixedDirectory(
+        path.join(conformanceDir, 'v2'),
+        'conformance/v2/',
+        [],
+        ['events', 'trajectories', 'consolidation', 'reader']
+      )
+    : null;
+  const v2EventsDirs = v2Dirs?.has('events')
+    ? checkFixedDirectory(
+        path.join(conformanceDir, 'v2', 'events'),
+        'conformance/v2/events/',
+        [],
+        ['valid', 'invalid']
+      )
+    : null;
+  const v2TrajDirs = v2Dirs?.has('trajectories')
+    ? checkFixedDirectory(
+        path.join(conformanceDir, 'v2', 'trajectories'),
+        'conformance/v2/trajectories/',
+        [],
+        ['valid', 'invalid']
+      )
+    : null;
+
+  const verifiedSuiteRelDirs = new Set();
+  if (v1Dirs?.has('valid')) verifiedSuiteRelDirs.add('v1/valid');
+  if (v1Dirs?.has('invalid')) verifiedSuiteRelDirs.add('v1/invalid');
+  if (v2EventsDirs?.has('valid')) verifiedSuiteRelDirs.add('v2/events/valid');
+  if (v2EventsDirs?.has('invalid')) verifiedSuiteRelDirs.add('v2/events/invalid');
+  if (v2TrajDirs?.has('valid')) verifiedSuiteRelDirs.add('v2/trajectories/valid');
+  if (v2TrajDirs?.has('invalid')) verifiedSuiteRelDirs.add('v2/trajectories/invalid');
+  if (v2Dirs?.has('consolidation')) verifiedSuiteRelDirs.add('v2/consolidation');
+  if (v2Dirs?.has('reader')) verifiedSuiteRelDirs.add('v2/reader');
 
   for (const suite of CONFORMANCE_SUITES) {
-    const suiteDir = path.join(conformanceDir, suite.relDir);
-    const suiteLabel = `conformance/${suite.relDir}/`;
-    if (!isRealDirectory(suiteDir)) {
-      recordFail(suiteLabel, 'Missing or non-directory suite path');
+    if (!verifiedSuiteRelDirs.has(suite.relDir)) {
       continue;
     }
+    const suiteDir = path.join(conformanceDir, suite.relDir);
+    const suiteLabel = `conformance/${suite.relDir}/`;
 
     const entries = fs
       .readdirSync(suiteDir, { withFileTypes: true })
@@ -1409,10 +1497,15 @@ function validateConformance(v2) {
       continue;
     }
 
-    const requiredFiles = suite.expectedFile
-      ? [suite.inputFile, suite.expectedFile]
-      : [suite.inputFile];
-    const allowedFiles = new Set([...requiredFiles, ...CONFORMANCE_CASE_OPTIONAL_FILES]);
+    const isReaderSuite = suite.kind === 'v2_reader';
+    const requiredFiles = isReaderSuite
+      ? []
+      : suite.expectedFile
+        ? [suite.inputFile, suite.expectedFile]
+        : [suite.inputFile];
+    const allowedFiles = isReaderSuite
+      ? new Set([...CONFORMANCE_READER_FIXTURE_FILES, ...CONFORMANCE_CASE_OPTIONAL_FILES])
+      : new Set([...requiredFiles, ...CONFORMANCE_CASE_OPTIONAL_FILES]);
 
     for (const caseName of caseNames) {
       const caseId = `${suite.relDir}/${caseName}`;
@@ -1440,10 +1533,45 @@ function validateConformance(v2) {
       }
 
       let missingRequired = false;
-      for (const req of requiredFiles) {
-        if (!seenFiles.has(req)) {
-          hygieneErrs.push(`missing required file "${req}"`);
+      let readerExpectedFile = null;
+      let readerExpectedMode = null;
+      if (isReaderSuite) {
+        const hasEventsInput = seenFiles.has('input.atif-e.jsonl');
+        const hasEventsExpected = seenFiles.has('expected.atif-e.jsonl');
+        const hasTrajInput = seenFiles.has('input.atif.jsonl');
+        const hasTrajExpected = seenFiles.has('expected.atif.jsonl');
+        const hasAnyEvents = hasEventsInput || hasEventsExpected;
+        const hasAnyTraj = hasTrajInput || hasTrajExpected;
+
+        if (hasAnyEvents && hasAnyTraj) {
+          hygieneErrs.push('must not mix .atif-e.jsonl and .atif.jsonl fixture files');
           missingRequired = true;
+        } else if (hasEventsInput && hasEventsExpected) {
+          readerExpectedFile = 'expected.atif-e.jsonl';
+          readerExpectedMode = 'events';
+        } else if (hasTrajInput && hasTrajExpected) {
+          readerExpectedFile = 'expected.atif.jsonl';
+          readerExpectedMode = 'trajectories';
+        } else if (hasAnyEvents) {
+          if (!hasEventsInput) hygieneErrs.push('missing required file "input.atif-e.jsonl"');
+          if (!hasEventsExpected) hygieneErrs.push('missing required file "expected.atif-e.jsonl"');
+          missingRequired = true;
+        } else if (hasAnyTraj) {
+          if (!hasTrajInput) hygieneErrs.push('missing required file "input.atif.jsonl"');
+          if (!hasTrajExpected) hygieneErrs.push('missing required file "expected.atif.jsonl"');
+          missingRequired = true;
+        } else {
+          hygieneErrs.push(
+            'missing required fixture pair (input.atif-e.jsonl + expected.atif-e.jsonl OR input.atif.jsonl + expected.atif.jsonl)'
+          );
+          missingRequired = true;
+        }
+      } else {
+        for (const req of requiredFiles) {
+          if (!seenFiles.has(req)) {
+            hygieneErrs.push(`missing required file "${req}"`);
+            missingRequired = true;
+          }
         }
       }
 
@@ -1451,11 +1579,35 @@ function validateConformance(v2) {
         recordFail(label, hygieneErrs.join('; '));
       }
 
+      let caseMeta = null;
       if (seenFiles.has('case.json')) {
-        validateCaseMetadata(path.join(caseDir, 'case.json'), caseId, knownRules);
+        caseMeta = validateCaseMetadata(path.join(caseDir, 'case.json'), caseId, knownRules, {
+          allowUnknownMetaFieldsKey: isReaderSuite,
+          requiredRuleCategory: isReaderSuite ? 'reader' : null,
+        });
       }
 
       if (missingRequired) continue;
+
+      if (isReaderSuite) {
+        const expectedPath = path.join(caseDir, readerExpectedFile);
+        const expErrs = validateV2Document(
+          fs.readFileSync(expectedPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          readerExpectedMode,
+          { allowUnknownMetaFields: caseMeta?.allow_unknown_meta_fields === true }
+        );
+        if (expErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid reader expected (${caseId}/${readerExpectedFile}): ${expErrs.join(' | ')}`
+          );
+        } else {
+          recordPass();
+        }
+        continue;
+      }
 
       const inputPath = path.join(caseDir, suite.inputFile);
       if (suite.kind === 'v1_trajectory') {

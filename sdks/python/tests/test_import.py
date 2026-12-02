@@ -16,6 +16,7 @@ _PYPI_1_8_0_AMBIGUOUS = (
     "ContentPart",
     "ContentPartType",
     "FinalMetrics",
+    "ReasoningEffort",
     "Step",
     "StepSource",
     "Trajectory",
@@ -30,7 +31,6 @@ _PYPI_1_8_0_V1_ONLY = (
     "Metrics",
     "Observation",
     "ObservationResult",
-    "ReasoningEffort",
     "SubagentTrajectoryRef",
     "ToolCall",
 )
@@ -52,9 +52,34 @@ def test_version_matches_package_metadata() -> None:
     assert atif.SCHEMA_VERSION == "ATIF-v2.0"
 
 
+_EXPECTED_PR2_LAZY_EXPORTS = {
+    "AtifDecodeError",
+    "AtifError",
+    "BlobStore",
+    "DetectedFormat",
+    "EventWriter",
+    "Finding",
+    "LimitExceededError",
+    "MigrationError",
+    "ReadLimits",
+    "Severity",
+    "UnsupportedFormatError",
+    "UnsupportedVersionError",
+    "detect_format",
+    "dump",
+    "dump_record",
+    "dumps",
+    "iter_records",
+    "load",
+    "loads",
+    "parse_record",
+    "write_records",
+}
+
+
 def test_top_level_exports_and_dir_exclude_models() -> None:
     """Model classes live under ``atif.v1`` / ``atif.v2``, never eagerly on ``atif``."""
-    assert set(atif.__all__) == {"SCHEMA_VERSION", "__version__"}
+    assert set(atif.__all__) == {"SCHEMA_VERSION", "__version__"} | _EXPECTED_PR2_LAZY_EXPORTS
 
     visible = set(dir(atif))
     assert {
@@ -65,14 +90,54 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "__file__",
         "__path__",
         "v1",
+        "v2",
+        *_EXPECTED_PR2_LAZY_EXPORTS,
     } <= visible
-    assert "_AMBIGUOUS" not in visible
-    assert "_V1_ONLY" not in visible
-    assert "_LAZY" not in visible
+    for internal in (
+        "_AMBIGUOUS",
+        "_V1_ONLY",
+        "_LAZY",
+        "_LAZY_SUBPACKAGES",
+        "_INTERNAL_SUBMODULES",
+        "Any",
+        "TYPE_CHECKING",
+        "import_module",
+        "warnings",
+        "blobs",
+        "codec",
+        "errors",
+        "findings",
+    ):
+        assert internal not in visible
 
     for name in (*_PYPI_1_8_0_AMBIGUOUS, *_PYPI_1_8_0_V1_ONLY):
         assert name not in atif.__dict__
         assert name not in visible
+
+
+def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
+    """``atif.v1``, ``atif.v2``, and every ``_LAZY`` symbol resolve lazily and cache cleanly."""
+    names = sorted(_EXPECTED_PR2_LAZY_EXPORTS)
+    proc = _run_python(
+        "import atif\n"
+        "assert atif.v1.__name__ == 'atif.v1'\n"
+        "assert atif.v2.__name__ == 'atif.v2'\n"
+        f"for n in {names!r}:\n"
+        "    assert getattr(atif, n) is not None and n in atif.__dict__\n"
+        "visible = set(dir(atif))\n"
+        "assert {'v1', 'v2'} <= visible\n"
+        "assert {'blobs', 'codec', 'errors', 'findings'}.isdisjoint(visible), visible\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("name", _PYPI_1_8_0_AMBIGUOUS)
+def test_ambiguous_names_exist_on_both_v1_and_v2(name: str) -> None:
+    """Every ``ImportError`` pointer emitted by ``atif.__getattr__`` resolves on v1 and v2."""
+    import atif.v2
+
+    assert hasattr(atif.v1, name)
+    assert hasattr(atif.v2, name)
 
 
 def test_all_17_pypi_1_8_0_exports_are_classified() -> None:
