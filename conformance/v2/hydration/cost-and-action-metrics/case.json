@@ -1,0 +1,3 @@
+{
+  "description": "Exercises tool-internal Action.metrics, all-or-nothing total_cost_usd, uniform vs mixed cost_source, plain left-fold IEEE-754 float summation, total_llm_calls, and per-(model_name, modality) GranularTokenUsage rollups."
+}

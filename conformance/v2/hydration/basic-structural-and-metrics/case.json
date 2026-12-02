@@ -1,0 +1,3 @@
+{
+  "description": "Derives step_count, first_step_id, root ancestor_trajectory_ids ([]), trajectory_depth (0), status, start_time, verbatim .500Z end_time, final_metrics, and pinned lightweight meta.manifest projection."
+}

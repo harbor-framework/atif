@@ -1,0 +1,3 @@
+{
+  "description": "Three-level lineage tree (root -> self-contained fork child -> subagent grandchild) resolving parent_step_id via action.event_ids and parent_action_id, ordered ancestor_trajectory_ids, meta.manifest projection, and native-only Session.final_metrics."
+}

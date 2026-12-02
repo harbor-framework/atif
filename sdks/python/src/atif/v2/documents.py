@@ -107,6 +107,31 @@ class TrajectoryWithSteps(BaseModel):
             step=step,
         )
 
+    def _logical_step_envelopes(self) -> list[tuple[str | None, dict[str, Any]]]:
+        """Return per-step ``(session_id, extra)`` pairs independent of ``id(step)`` addresses."""
+        envelopes: list[tuple[str | None, dict[str, Any]]] = []
+        for step in self.steps:
+            entry = self._step_envelopes.get(id(step))
+            if entry is not None and entry[0] is step:
+                envelopes.append((entry[1], entry[2]))
+            else:
+                envelopes.append((self.session_id, {}))
+        return envelopes
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        assert isinstance(other, TrajectoryWithSteps)
+        return (
+            self.type == other.type
+            and self.session_id == other.session_id
+            and self.trajectory_id == other.trajectory_id
+            and self.trajectory == other.trajectory
+            and self.steps == other.steps
+            and self._record_extra == other._record_extra
+            and self._logical_step_envelopes() == other._logical_step_envelopes()
+        )
+
     def to_records(self) -> list[TrajectoryRecord | StepRecord]:
         """Expand into wire :class:`TrajectoryRecord` followed by its :class:`StepRecord` lines."""
         records: list[TrajectoryRecord | StepRecord] = [self._build_trajectory_record()]
@@ -334,6 +359,49 @@ class AtifTrajectoriesDocument(BaseModel):
             return False
         recorded_unks = [obj for kind, obj in self._record_order if kind == "unknown"]
         return _is_subseq_plus_tail(self.unknown_records, recorded_unks)
+
+    def _logical_record_order(self) -> list[tuple[str, Any]]:
+        """Encode replayable ``_record_order`` via positional indices (``O(N)``, address-free)."""
+        if not self._can_replay_order():
+            return []
+        sess_idx = {id(s): i for i, s in enumerate(self.sessions)}
+        traj_idx = {id(t): i for i, t in enumerate(self.trajectories)}
+        step_idx = {
+            (id(t), id(s)): (ti, si)
+            for ti, t in enumerate(self.trajectories)
+            for si, s in enumerate(t.steps)
+        }
+        ext_idx = {id(e): i for i, e in enumerate(self.extensions)}
+        unk_idx = {id(u): i for i, u in enumerate(self.unknown_records)}
+        out: list[tuple[str, Any]] = []
+        for kind, obj in self._record_order:
+            if kind == "session":
+                out.append(("session", sess_idx[id(obj)]))
+            elif kind == "trajectory":
+                out.append(("trajectory", traj_idx[id(obj)]))
+            elif kind == "step":
+                tws, step = obj
+                out.append(("step", step_idx[(id(tws), id(step))]))
+            elif kind == "extension" and id(obj) in ext_idx:
+                out.append(("extension", ext_idx[id(obj)]))
+            elif kind == "unknown" and id(obj) in unk_idx:
+                out.append(("unknown", unk_idx[id(obj)]))
+        return out
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        assert isinstance(other, AtifTrajectoriesDocument)
+        return (
+            self.meta == other.meta
+            and self.sessions == other.sessions
+            and self.trajectories == other.trajectories
+            and self.extensions == other.extensions
+            and self.unknown_records == other.unknown_records
+            and self._origin == other._origin
+            and self._meta_extra == other._meta_extra
+            and self._logical_record_order() == other._logical_record_order()
+        )
 
     def to_records(self) -> list[AtifRecord]:
         """Flatten this document into wire :data:`~atif.v2.records.AtifRecord` lines."""
