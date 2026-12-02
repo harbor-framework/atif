@@ -906,17 +906,30 @@ def _is_empty_agent_step_event(step_ev: StepEvent) -> bool:
 
 
 def _should_coalesce_system_compaction(prev_step: _StepDraft, incoming: StepEvent) -> bool:
-    """Coalesce consecutive ``system`` compaction boundary + summary events per ``R3``."""
+    """Coalesce a ``system`` compaction boundary with an immediate summary-only follow-up.
+
+    Two consecutive boundary events (e.g. ``truncate`` covering ``e1..e1`` followed by
+    ``truncate`` covering ``e2..e2``) are never merged so neither compaction range is lost.
+    """
     if prev_step.source != "system" or prev_step.compaction is None:
         return False
     if incoming.source != "system" or incoming.compaction is None:
         return False
-    if prev_step.compaction.summary is not None:
+    prev_comp = prev_step.compaction
+    inc_comp = incoming.compaction
+    if prev_comp.summary is not None or inc_comp.summary is None:
+        return False
+    if (
+        inc_comp.event_id_start is not None
+        or inc_comp.event_id_end is not None
+        or inc_comp.step_id_start is not None
+        or inc_comp.step_id_end is not None
+    ):
         return False
     return not (
-        incoming.compaction.boundary is not None
-        and prev_step.compaction.boundary is not None
-        and incoming.compaction.boundary != prev_step.compaction.boundary
+        inc_comp.boundary is not None
+        and prev_comp.boundary is not None
+        and inc_comp.boundary != prev_comp.boundary
     )
 
 
@@ -1077,8 +1090,15 @@ def _fold_event_path(
     path: Sequence[_NormalizedEvent],
     *,
     suffix_start_index: int = 0,
+    reset_fork_summary_fields: bool = False,
 ) -> _FoldResult:
-    """Purely fold a linear root-to-leaf event path with the 3-state turn FSM (``R1``–``R10``)."""
+    """Purely fold a linear root-to-leaf event path with the 3-state turn FSM (``R1``–``R10``).
+
+    When ``reset_fork_summary_fields`` is ``True`` and ``suffix_start_index > 0``, pre-fork
+    ``status`` and ``final_metrics`` patches are cleared right before folding the off-trunk
+    suffix so a displaced child does not inherit the parent's pre-fork status or summary
+    metrics unless explicitly set again after the fork.
+    """
     state: _TurnState = "IDLE"
     steps: list[_StepDraft] = []
     current_step: _StepDraft | None = None
@@ -1089,6 +1109,11 @@ def _fold_event_path(
     event_timestamps: list[str] = []
 
     for idx, norm in enumerate(path):
+        if reset_fork_summary_fields and idx == suffix_start_index and suffix_start_index > 0:
+            traj_patch.status = None
+            traj_patch.model_fields_set.discard("status")
+            traj_patch.final_metrics = None
+            traj_patch.model_fields_set.discard("final_metrics")
         in_suffix = idx >= suffix_start_index
         ev = norm.record.event
         event_id = ev.event_id
@@ -1301,11 +1326,16 @@ def _fold_event_path(
 def _build_action(draft: _ActionDraft) -> tuple[Action, bool]:
     """Convert ``_ActionDraft`` to a consolidated ``Action`` and report whether ``name`` is set."""
     src = draft.data
-    kwargs: dict[str, Any] = {"action_id": draft.action_id}
+    kwargs: dict[str, Any] = {
+        "action_id": draft.action_id,
+        # Supply all default_factory=list fields explicitly so Pydantic's model_construct()
+        # skips inspect.signature(list) on every constructed Action.
+        "event_ids": list(draft.event_ids) if draft.event_ids else [],
+        "output": [],
+    }
     fields_set: set[str] = {"action_id"}
 
     if draft.event_ids:
-        kwargs["event_ids"] = list(draft.event_ids)
         fields_set.add("event_ids")
 
     for name in (
@@ -1359,11 +1389,15 @@ def _build_step(draft: _StepDraft, *, step_id: int) -> tuple[Step, list[str]]:
     kwargs: dict[str, Any] = {
         "step_id": step_id,
         "source": draft.source,
+        # Supply all default_factory=list fields explicitly to avoid inspect.signature(list).
+        "event_ids": list(draft.event_ids) if draft.event_ids else [],
+        "content": [],
+        "actions": [],
+        "citations": [],
     }
     fields_set: set[str] = {"step_id", "source"}
 
     if draft.event_ids:
-        kwargs["event_ids"] = list(draft.event_ids)
         fields_set.add("event_ids")
 
     for name in (
@@ -1428,7 +1462,12 @@ def _build_agent(patch: AgentMetadataPatch | None) -> tuple[AgentMetadata | None
     if patch is None:
         return None, False, "trajectory.agent"
 
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {
+        "skills": [],
+        "mcp_servers": [],
+        "subagents": [],
+        "tools": [],
+    }
     fields_set: set[str] = set()
     for name in (
         "version",
@@ -1469,12 +1508,17 @@ def _build_trajectory(
     parent_trajectory_id: str | None = None,
     parent_reason: str | None = None,
     parent_event_id: str | None = None,
+    parent_step_id: int | None = None,
     parent_steps_excluded: bool | None = None,
     fallback_start_time: str | None = None,
     fallback_end_time: str | None = None,
 ) -> tuple[Trajectory, bool, str]:
     """Convert ``TrajectoryPatch`` into a consolidated ``Trajectory`` without fabricating names."""
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {
+        "child_trajectory_ids": [],
+        "environments": [],
+        "tags": [],
+    }
     fields_set: set[str] = set()
 
     if is_displaced_child:
@@ -1487,6 +1531,9 @@ def _build_trajectory(
         if parent_event_id is not None:
             kwargs["parent_event_id"] = parent_event_id
             fields_set.add("parent_event_id")
+        if parent_step_id is not None:
+            kwargs["parent_step_id"] = parent_step_id
+            fields_set.add("parent_step_id")
         if parent_steps_excluded is not None:
             kwargs["parent_steps_excluded"] = parent_steps_excluded
             fields_set.add("parent_steps_excluded")
@@ -1651,11 +1698,18 @@ class StreamConsolidator:
     caller mutations cannot corrupt internal state. Calling :meth:`finalize` never mutates
     accumulated events and replaces :attr:`findings` cleanly so repeated or incremental calls
     produce identical, non-duplicated diagnostics.
+
+    Note:
+        ``Finding.line`` values emitted during consolidation represent the **1-based fed-record
+        sequence index** (counting every record passed to :meth:`feed` / :meth:`feed_all`),
+        which may differ from physical NDJSON file line numbers on headerless streams or streams
+        where repeated ``meta`` lines or unknown records were dropped prior to consolidation.
     """
 
     def __init__(self) -> None:
         self._meta: DocumentMeta | None = None
         self._meta_extra: dict[str, Any] = {}
+        self._conflicting_metas: list[tuple[int, str]] = []
         self._events: list[tuple[int, EventRecord]] = []
         self._extensions: list[ExtensionRecord] = []
         self._unknown_records: list[UnknownRecord] = []
@@ -1664,7 +1718,10 @@ class StreamConsolidator:
 
     @property
     def findings(self) -> list[Finding]:
-        """Deterministic diagnostics produced by the most recent :meth:`finalize` call."""
+        """Deterministic diagnostics from the latest :meth:`finalize` call.
+
+        ``Finding.line`` (when set) is the 1-based fed-record sequence index.
+        """
         return list(self._findings)
 
     def feed(self, record: AtifRecord) -> None:
@@ -1681,6 +1738,8 @@ class StreamConsolidator:
                 self._meta_extra = (
                     _deep_copy_value(dict(record.model_extra)) if record.model_extra else {}
                 )
+            elif record.meta.schema_version != self._meta.schema_version:
+                self._conflicting_metas.append((self._record_count, record.meta.schema_version))
             return
         if isinstance(record, EventRecord):
             self._record_count += 1
@@ -1728,6 +1787,19 @@ class StreamConsolidator:
 
         findings: list[Finding] = []
         schema_version = self._meta.schema_version if self._meta is not None else "ATIF-v2.0"
+        for meta_line, conflict_version in self._conflicting_metas:
+            findings.append(
+                Finding(
+                    rule_id="consolidation-invalid-event-payload",
+                    severity=Severity.ERROR,
+                    message=(
+                        f"Repeated meta record declares conflicting schema_version "
+                        f"{conflict_version!r} (expected {schema_version!r}); keeping initial meta."
+                    ),
+                    line=meta_line,
+                    field_path="meta.schema_version",
+                )
+            )
         is_newer_minor = bool(_NEWER_V2_MINOR_RE.match(schema_version))
         effective_create_time = (
             create_time
@@ -2023,7 +2095,7 @@ class StreamConsolidator:
                         dag.nodes[ev.event_id] = norm
                         dag.head = ev.event_id
                 else:
-                    if dag.head is not None:
+                    if dag.head is not None and target_node != dag.head:
                         dag.displaced_tips.append((dag.head, ev.branch.reason))
                     dag.head = target_node
                     if payload_kind == "branch_only":
@@ -2145,7 +2217,11 @@ class StreamConsolidator:
                 full_path = [*prefix, *suffix]
 
                 parent_tid = owner_of_event[fork_event_id] if fork_event_id is not None else tid
-                child_fold = _fold_event_path(full_path, suffix_start_index=len(prefix))
+                child_fold = _fold_event_path(
+                    full_path,
+                    suffix_start_index=len(prefix),
+                    reset_fork_summary_fields=fork_event_id is not None,
+                )
 
                 touched_steps = [s for s in child_fold.steps if s.touched_by_suffix]
                 if branch_reason is not None:
@@ -2169,9 +2245,11 @@ class StreamConsolidator:
 
                 # Stamp steps opened at or before fork_event_id with their originating trajectory.
                 has_pre_fork_steps = False
-                for step_draft in child_fold.steps:
+                last_pre_fork_step_id: int | None = None
+                for step_idx, step_draft in enumerate(child_fold.steps, start=1):
                     if step_draft.opening_event_id in prefix_event_ids:
                         has_pre_fork_steps = True
+                        last_pre_fork_step_id = step_idx
                         if step_draft.original_trajectory_id is None:
                             step_draft.original_trajectory_id = owner_of_event[
                                 step_draft.opening_event_id
@@ -2204,8 +2282,12 @@ class StreamConsolidator:
 
                 child_fallback_start: str | None = None
                 child_fallback_end: str | None = None
-                if not emitted_steps and child_fold.event_timestamps:
-                    for ts in child_fold.event_timestamps:
+                if not emitted_steps:
+                    suffix_timestamps = [item.record.event.timestamp for item in suffix]
+                    fallback_pool = (
+                        suffix_timestamps if suffix_timestamps else child_fold.event_timestamps
+                    )
+                    for ts in fallback_pool:
                         child_fallback_start = _min_ts(child_fallback_start, ts)
                         child_fallback_end = _max_ts(child_fallback_end, ts)
 
@@ -2215,6 +2297,7 @@ class StreamConsolidator:
                     parent_trajectory_id=parent_tid,
                     parent_reason=parent_reason,
                     parent_event_id=fork_event_id,
+                    parent_step_id=last_pre_fork_step_id if fork_event_id is not None else None,
                     parent_steps_excluded=parent_steps_excluded,
                     fallback_start_time=child_fallback_start,
                     fallback_end_time=child_fallback_end,
@@ -2303,7 +2386,9 @@ def consolidate(
         create_time: Optional RFC 3339 timestamp override for ``meta.create_time``.
         truncation: Reserved for Wave 2; any non-``None`` value raises :class:`NotImplementedError`.
         on_finding: Optional callback invoked once per emitted :class:`Finding` in deterministic
-            order.
+            order. ``Finding.line`` (when populated) is the 1-based fed-record sequence index
+            within ``records``, which may differ from physical file lines on headerless streams
+            or streams with dropped repeated ``meta`` records.
     """
     if truncation is not None:
         raise NotImplementedError("Phase 3 truncation is reserved for Wave 2")

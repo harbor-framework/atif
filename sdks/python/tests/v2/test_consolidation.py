@@ -26,11 +26,14 @@ from atif.v2.models import (
     AgentMetadata,
     AgentMetadataPatch,
     ApprovalInfo,
+    Citation,
+    CompactionInfo,
     ContentPartEvent,
     DocumentMeta,
     EnvironmentDefinition,
     EventBranch,
     ExtensionPayload,
+    FinalMetrics,
     McpServerDefinition,
     ModelMetadata,
     ReasoningContent,
@@ -40,6 +43,7 @@ from atif.v2.models import (
     SkillDefinition,
     Step,
     StepEvent,
+    StepMetrics,
     SubagentDefinition,
     ToolDefinition,
     Trajectory,
@@ -1193,3 +1197,429 @@ def test_headerless_origin_rejection_and_truncation_not_implemented() -> None:
     )
     ev_doc._origin = Path("/tmp/synthetic.atif-e.jsonl")
     assert consolidate(ev_doc)._origin == Path("/tmp/synthetic.atif-e.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# Round 1 Adversarial Review Regression Tests (B1, N1, N5, & Nits)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_consecutive_compaction_boundaries_do_not_coalesce() -> None:
+    """Two consecutive ``system`` compaction boundary events preserve both steps and ranges."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "e1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="turn 1")]),
+        ),
+        _ev(
+            "e2",
+            "2026-10-30T10:00:02Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="reply 1")],
+                stop_reason="completed",
+            ),
+        ),
+        # First truncate boundary: e1..e1 (no summary).
+        _ev(
+            "e3",
+            "2026-10-30T10:00:03Z",
+            step=StepEvent(
+                source="system",
+                compaction=CompactionInfo(
+                    boundary="truncate",
+                    event_id_start="e1",
+                    event_id_end="e1",
+                ),
+            ),
+        ),
+        # Second truncate boundary: e2..e2 (no summary) -> MUST NOT coalesce into e3!
+        _ev(
+            "e4",
+            "2026-10-30T10:00:04Z",
+            step=StepEvent(
+                source="system",
+                compaction=CompactionInfo(
+                    boundary="truncate",
+                    event_id_start="e2",
+                    event_id_end="e2",
+                ),
+            ),
+        ),
+        # Distinct boundary carrying its own range AND summary -> MUST NOT coalesce into e4!
+        _ev(
+            "e5",
+            "2026-10-30T10:00:05Z",
+            step=StepEvent(
+                source="system",
+                compaction=CompactionInfo(
+                    boundary="replace",
+                    event_id_start="e1",
+                    event_id_end="e2",
+                    summary="new range summary",
+                ),
+            ),
+        ),
+        # Boundary without summary followed immediately by summary-only follow-up -> coalesces!
+        _ev(
+            "e6",
+            "2026-10-30T10:00:06Z",
+            step=StepEvent(
+                source="system",
+                compaction=CompactionInfo(
+                    boundary="replace",
+                    event_id_start="e1",
+                    event_id_end="e2",
+                ),
+            ),
+        ),
+        _ev(
+            "e7",
+            "2026-10-30T10:00:07Z",
+            step=StepEvent(
+                source="system",
+                compaction=CompactionInfo(summary="follow-up summary", tokens_after=120),
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    steps = out.trajectories[0].steps
+    assert len(steps) == 6
+    assert steps[2].event_ids == ["e3"]
+    assert steps[2].compaction is not None
+    assert (steps[2].compaction.event_id_start, steps[2].compaction.event_id_end) == ("e1", "e1")
+    assert (steps[2].compaction.step_id_start, steps[2].compaction.step_id_end) == (1, 1)
+
+    assert steps[3].event_ids == ["e4"]
+    assert steps[3].compaction is not None
+    assert (steps[3].compaction.event_id_start, steps[3].compaction.event_id_end) == ("e2", "e2")
+    assert (steps[3].compaction.step_id_start, steps[3].compaction.step_id_end) == (2, 2)
+
+    assert steps[4].event_ids == ["e5"]
+    assert steps[4].compaction is not None
+    assert steps[4].compaction.summary == "new range summary"
+
+    assert steps[5].event_ids == ["e6", "e7"]
+    assert steps[5].compaction is not None
+    assert (steps[5].compaction.step_id_start, steps[5].compaction.step_id_end) == (1, 2)
+    assert steps[5].compaction.summary == "follow-up summary"
+    assert steps[5].compaction.tokens_after == 120
+
+
+def test_delta_splice_when_branch_targets_non_step_trajectory_event() -> None:
+    """Forking at a post-Step-2 ``{trajectory}`` event sets ``parent_step_id=2`` for splicing."""
+    # Case A: Displaced child produces 0 emitted steps (no-op R9 on user-only prefix).
+    records_zero: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="u1")]),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="u2")]),
+        ),
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            trajectory=TrajectoryPatch(tags=["checkpoint"]),
+        ),
+        # No-op R9 (no prior agent step) -> suffix has a step event so branch is kept, 0 new steps.
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            step=StepEvent(source="agent", metrics=StepMetrics(input_tokens=1, output_tokens=1)),
+        ),
+        _ev(
+            "ev-5",
+            "2026-10-30T10:00:05Z",
+            branch=EventBranch(after_event_id="ev-3", reason="rewind"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="trunk reply")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    delta_zero = consolidate(records_zero, self_contained=False)
+    sc_zero = consolidate(records_zero, self_contained=True)
+    child_zero = delta_zero.get_trajectory("traj-1#rewind-1")
+    assert child_zero is not None
+    assert child_zero.trajectory.parent_event_id == "ev-3"
+    assert child_zero.trajectory.parent_step_id == 2
+    assert child_zero.trajectory.parent_steps_excluded is True
+    assert child_zero.trajectory.step_count == 0
+    # Zero-step child fallback timestamps come from suffix event `ev-4`, not prefix `ev-0..ev-3`.
+    assert child_zero.trajectory.start_time == "2026-10-30T10:00:04Z"
+    assert child_zero.trajectory.end_time == "2026-10-30T10:00:04Z"
+
+    spliced_zero = TreeIndex.from_document(delta_zero).resolve_delta_steps("traj-1#rewind-1")
+    sc_child_zero = sc_zero.get_trajectory("traj-1#rewind-1")
+    assert sc_child_zero is not None
+    assert len(spliced_zero) == 2
+    assert [_strip_step_provenance(s) for s in spliced_zero] == [
+        _strip_step_provenance(s) for s in sc_child_zero.steps
+    ]
+
+    # Case B: Displaced child produces a non-empty step after the `{trajectory}` fork anchor.
+    records_nonempty: list[AtifRecord] = [
+        *records_zero[:4],
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="branch reply")],
+                stop_reason="cancelled",
+            ),
+        ),
+        records_zero[5],
+    ]
+    delta_ne = consolidate(records_nonempty, self_contained=False)
+    sc_ne = consolidate(records_nonempty, self_contained=True)
+    child_ne = delta_ne.get_trajectory("traj-1#rewind-1")
+    assert child_ne is not None
+    assert child_ne.trajectory.parent_step_id == 2
+    assert child_ne.trajectory.first_step_id == 3
+    spliced_ne = TreeIndex.from_document(delta_ne).resolve_delta_steps("traj-1#rewind-1")
+    sc_child_ne = sc_ne.get_trajectory("traj-1#rewind-1")
+    assert sc_child_ne is not None
+    assert [_strip_step_provenance(s) for s in spliced_ne] == [
+        _strip_step_provenance(s) for s in sc_child_ne.steps
+    ]
+
+
+def test_noop_branch_targeting_current_head_creates_no_spurious_split() -> None:
+    """``after_event_id == head`` records no displaced tip, avoiding spurious nested branches."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="u1")]),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="a1")],
+                stop_reason="completed",
+            ),
+        ),
+        # No-op branch: `after_event_id` is already the active head (`ev-2`).
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            branch=EventBranch(after_event_id="ev-2", reason="retry"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="a2")],
+                stop_reason="completed",
+            ),
+        ),
+        # Later rewind back to `ev-1` should displace `[ev-2, ev-3]` as ONE branch, not two!
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            branch=EventBranch(after_event_id="ev-1", reason="rewind"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="winner")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    assert [t.trajectory_id for t in out.trajectories] == ["traj-1", "traj-1#rewind-1"]
+    rewind = out.get_trajectory("traj-1#rewind-1")
+    assert rewind is not None
+    assert [s.message_text for s in rewind.steps] == ["a1", "a2"]
+
+
+def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
+    """Displaced children do not inherit pre-fork ``status`` or ``final_metrics``."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(
+                agent=AgentMetadataPatch(name="a"),
+                status="running",
+                final_metrics=FinalMetrics(total_steps=99, total_input_tokens=9999),
+            ),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="go")]),
+        ),
+        # Retry 1: no post-fork status/final_metrics -> derived from step (`cancelled`, 1 step).
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="cancelled try")],
+                stop_reason="cancelled",
+                metrics=StepMetrics(input_tokens=50, output_tokens=5),
+            ),
+        ),
+        # Retry 2: explicit post-fork status & final_metrics on suffix ARE honored.
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            branch=EventBranch(after_event_id="ev-1"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="failed try")],
+                stop_reason="cancelled",
+            ),
+        ),
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            trajectory=TrajectoryPatch(
+                status="failed",
+                final_metrics=FinalMetrics(total_steps=1, total_input_tokens=77),
+            ),
+        ),
+        _ev(
+            "ev-5",
+            "2026-10-30T10:00:05Z",
+            branch=EventBranch(after_event_id="ev-1"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="done")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    retry1 = out.get_trajectory("traj-1#retry-1")
+    assert retry1 is not None
+    assert retry1.trajectory.status == "cancelled"
+    assert retry1.trajectory.final_metrics is not None
+    assert retry1.trajectory.final_metrics.total_steps == 1
+    assert retry1.trajectory.final_metrics.total_input_tokens == 50
+
+    retry2 = out.get_trajectory("traj-1#retry-2")
+    assert retry2 is not None
+    assert retry2.trajectory.status == "failed"
+    assert retry2.trajectory.final_metrics is not None
+    assert retry2.trajectory.final_metrics.total_input_tokens == 77
+
+
+def test_r9_new_response_id_and_observed_citations_or_error_open_new_step() -> None:
+    """Verify ``R9`` new ``response_id`` registration and ``R10`` for ``citations``/``error``."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(action_id="c1")],
+                actions=[ActionEvent(action_id="c1", name="Bash")],
+            ),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            action=ActionEvent(action_id="c1", output=[ContentPartEvent(text="ok")]),
+        ),
+        # R9 with a new response_id attaches to Step 1 and adopts response_id.
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            response_id="late-resp",
+            step=StepEvent(
+                source="agent",
+                metrics=StepMetrics(input_tokens=10, output_tokens=2),
+            ),
+        ),
+        # OBSERVED event carrying citations only -> not R9; opens Step 2 via R10.
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            step=StepEvent(
+                source="agent",
+                citations=[Citation(uri="https://example.com")],
+                stop_reason="completed",
+            ),
+        ),
+        # Subsequent R5 referencing `late-resp` routes back to Step 1.
+        _ev(
+            "ev-5",
+            "2026-10-30T10:00:05Z",
+            response_id="late-resp",
+            step=StepEvent(source="agent", stop_reason="tools"),
+        ),
+    ]
+    out = consolidate(records)
+    steps = out.trajectories[0].steps
+    assert len(steps) == 2
+    assert steps[0].event_ids == ["ev-1", "ev-3", "ev-5"]
+    assert steps[0].metrics is not None and steps[0].metrics.response_id == "late-resp"
+    assert steps[0].stop_reason == "tools"
+    assert steps[1].event_ids == ["ev-4"]
+    assert len(steps[1].citations) == 1
+
+
+def test_repeated_meta_compatible_silent_and_conflicting_schema_version_emits_finding() -> None:
+    """Repeated compatible ``meta`` stays silent; conflicting ``schema_version`` reports ERROR."""
+    base_records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="events")),
+        MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="events")),
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+    ]
+    compat_findings: list[Finding] = []
+    consolidate(base_records, on_finding=compat_findings.append)
+    assert compat_findings == []
+
+    conflict_sc = StreamConsolidator()
+    conflict_sc.feed_all(
+        [
+            MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="events")),
+            MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.1", document_type="events")),
+            _ev(
+                "ev-0",
+                "2026-10-30T10:00:00Z",
+                trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+            ),
+        ]
+    )
+    out = conflict_sc.finalize()
+    assert out.meta.schema_version == "ATIF-v2.0"
+    assert len(conflict_sc.findings) == 1
+    assert conflict_sc.findings[0].rule_id == "consolidation-invalid-event-payload"
+    assert conflict_sc.findings[0].severity == Severity.ERROR
+    assert conflict_sc.findings[0].line == 2
+    assert conflict_sc.findings[0].field_path == "meta.schema_version"
+    # Repeatable finalize() does not duplicate the conflicting-meta finding.
+    conflict_sc.finalize()
+    assert len(conflict_sc.findings) == 1
