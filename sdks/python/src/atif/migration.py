@@ -57,7 +57,7 @@ from atif.v2.models import (
     Trajectory,
     VcsInfo,
 )
-from atif.v2.primitives import ts_key
+from atif.v2.primitives import WireModel, ts_key
 from atif.v2.records import SessionRecord
 
 if TYPE_CHECKING:
@@ -65,6 +65,10 @@ if TYPE_CHECKING:
 
 FindingCallback = Callable[[Finding], None]
 TrajectoryResolver = Callable[[str], "V1Trajectory | None"]
+
+MAX_SUBAGENT_DEPTH = 64
+MAX_CONTINUATION_SEGMENTS = 1024
+MAX_MEDIA_BYTES = 64 * 1024 * 1024
 
 _INT64_MAX = 2**63 - 1
 _HASH_CHUNK_BYTES = 65_536
@@ -130,7 +134,7 @@ _TOTAL_REASONING_TOKEN_ALIASES: tuple[str, ...] = (
 _DATE_ONLY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\Z", re.ASCII)
 _ISO_DATETIME_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
-    r"(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?\Z",
+    r"(?:[.,](\d+))?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?\Z",
     re.ASCII,
 )
 
@@ -177,11 +181,22 @@ def _has_non_v1_extensions(extensions: dict[str, dict[str, Any]] | None) -> bool
     return any(k != V1_EXTENSION_NAMESPACE for k in extensions)
 
 
+def _format_utc_dt(utc_dt: datetime, frac_suffix: str) -> str:
+    return (
+        f"{utc_dt.year:04d}-{utc_dt.month:02d}-{utc_dt.day:02d}"
+        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}{frac_suffix}Z"
+    )
+
+
 def _normalize_timestamp_to_utc(raw: str) -> tuple[str, bool]:
     """Normalize an archival ATIF v1.x ISO 8601 timestamp to strict RFC 3339 UTC ``Z``.
 
-    Returns ``(normalized_utc_z, was_naive)``. Preserves up to 9 fractional digits without
-    floating-point rounding. Raises :class:`MigrationError` on invalid dates/timestamps.
+    Returns ``(normalized_utc_z, was_naive)``. Preserves up to 9 fractional digits on the
+    fast path without floating-point rounding, and falls back to
+    :meth:`datetime.datetime.fromisoformat` for valid archival ISO 8601 forms accepted by
+    :class:`atif.v1.Step` (e.g. minute/hour precision, basic compact dates, hour-only offsets,
+    comma decimals, or whitespace before offsets). Raises :class:`MigrationError` on invalid
+    or out-of-range dates/timestamps (including UTC conversion ``OverflowError``).
     """
     if type(raw) is not str:
         raise MigrationError(f"Step.timestamp must be a str, got {type(raw).__name__}")
@@ -191,13 +206,35 @@ def _normalize_timestamp_to_utc(raw: str) -> tuple[str, bool]:
         year, month, day = (int(g) for g in date_match.groups())
         try:
             datetime(year, month, day, tzinfo=UTC)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise MigrationError(f"Invalid v1 date timestamp {raw!r}: {exc}") from exc
         return f"{year:04d}-{month:02d}-{day:02d}T00:00:00Z", True
 
     dt_match = _ISO_DATETIME_RE.match(raw)
     if dt_match is None:
-        raise MigrationError(f"Invalid v1 ISO 8601 timestamp {raw!r}")
+        iso_input = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            parsed = datetime.fromisoformat(iso_input)
+        except (ValueError, OverflowError) as exc:
+            raise MigrationError(f"Invalid v1 ISO 8601 timestamp {raw!r}: {exc}") from exc
+        if parsed.tzinfo is None:
+            utc_dt = parsed.replace(tzinfo=UTC)
+            was_naive = True
+        else:
+            try:
+                utc_dt = parsed.astimezone(UTC)
+            except (ValueError, OverflowError) as exc:
+                raise MigrationError(
+                    f"v1 ISO 8601 timestamp {raw!r} overflows UTC range: {exc}"
+                ) from exc
+            was_naive = False
+        frac_suffix = f".{utc_dt.microsecond:06d}".rstrip("0") if utc_dt.microsecond else ""
+        result = _format_utc_dt(utc_dt, frac_suffix)
+        try:
+            ts_key(result)
+        except (ValueError, OverflowError) as exc:
+            raise MigrationError(f"Invalid v1 ISO 8601 timestamp {raw!r}: {exc}") from exc
+        return result, was_naive
 
     year_s, month_s, day_s, hh_s, mm_s, ss_s, frac, z_flag, off_sign, off_hh_s, off_mm_s = (
         dt_match.groups()
@@ -225,22 +262,24 @@ def _normalize_timestamp_to_utc(raw: str) -> tuple[str, bool]:
     if second == 60:
         try:
             base_59 = datetime(year, month, day, hour, minute, 59, tzinfo=tz).astimezone(UTC)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise MigrationError(f"Invalid v1 leap-second timestamp {raw!r}: {exc}") from exc
         if base_59.hour != 23 or base_59.minute != 59:
             raise MigrationError(f"Invalid non-UTC-23:59 leap-second timestamp {raw!r}")
-        candidate = f"{base_59:%Y-%m-%d}T23:59:60{frac_suffix}Z"
+        candidate = (
+            f"{base_59.year:04d}-{base_59.month:02d}-{base_59.day:02d}T23:59:60{frac_suffix}Z"
+        )
         try:
             ts_key(candidate)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise MigrationError(f"Invalid v1 timestamp {raw!r}: {exc}") from exc
         return candidate, was_naive
 
     try:
         utc_dt = datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(UTC)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise MigrationError(f"Invalid v1 ISO 8601 timestamp {raw!r}: {exc}") from exc
-    return f"{utc_dt:%Y-%m-%dT%H:%M:%S}{frac_suffix}Z", was_naive
+    return _format_utc_dt(utc_dt, frac_suffix), was_naive
 
 
 def _safe_v2_timestamp_to_utc_z(ts: str) -> str:
@@ -292,14 +331,22 @@ def _ensure_v1_valid_timestamp(
         return None
 
 
-def _resolve_sandboxed_media(media_path: str, media_root: Path) -> tuple[str | None, int | None]:
+def _resolve_sandboxed_media(
+    media_path: str,
+    media_root: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[str | None, int | None]:
     """Resolve a local relative media path strictly beneath ``media_root`` and compute SHA-256.
 
     Leaves remote/inline URIs (``https://``, ``http://``, ``gs://``, ``s3://``, ``data:``)
     untouched. Rejects ``file:`` URIs, NUL bytes, absolute paths, Windows drive letters,
-    ``..`` traversal segments, and symlinks escaping ``media_root`` with
-    :class:`MigrationError`. Returns ``(None, None)`` when a safe relative path does not exist.
+    ``..`` traversal segments, symlinks (via TOCTOU-free ``dir_fd`` + ``O_NOFOLLOW``
+    traversal), and files exceeding ``MAX_MEDIA_BYTES`` with :class:`MigrationError`. Opens
+    leaf paths with ``O_NONBLOCK`` before checking ``stat.S_ISREG`` so FIFOs never block.
+    Returns ``(None, None)`` when a safe relative path does not exist or is not a regular file.
     """
+    byte_cap = MAX_MEDIA_BYTES if max_bytes is None else max_bytes
     lower = media_path.lower()
     if lower.startswith(_REMOTE_URI_PREFIXES):
         return None, None
@@ -330,51 +377,89 @@ def _resolve_sandboxed_media(media_path: str, media_root: Path) -> tuple[str | N
             f"Media path {media_path!r} does not identify a file beneath media_root."
         )
 
-    root_resolved = Path(media_root).resolve(strict=False)
-    current = root_resolved
-    for part in rel_parts:
-        current = current / part
-        resolved_step = current.resolve(strict=False)
-        if not resolved_step.is_relative_to(root_resolved) or resolved_step == root_resolved:
-            raise MigrationError(
-                f"Media path {media_path!r} escapes sandboxed media_root {str(root_resolved)!r}."
-            )
+    dir_base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_step_flags = dir_base_flags | getattr(os, "O_NOFOLLOW", 0)
+    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
-    candidate = current.resolve(strict=False)
-    if not candidate.is_relative_to(root_resolved) or candidate == root_resolved:
-        raise MigrationError(
-            f"Media path {media_path!r} escapes sandboxed media_root {str(root_resolved)!r}."
-        )
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(candidate, flags)
+        cur_fd = os.open(media_root, dir_base_flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise MigrationError(
-                f"Symlink loop or escape while opening media path {media_path!r}."
-            ) from exc
-        if not candidate.exists():
-            return None, None
-        raise MigrationError(f"Failed to read media path {media_path!r}: {exc}") from exc
+        raise MigrationError(f"Failed to open media_root {str(media_root)!r}: {exc}") from exc
 
+    file_fd: int | None = None
     try:
-        st = os.fstat(fd)
+        for part in rel_parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_step_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None, None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+                    raise MigrationError(
+                        f"Symlink component {part!r} in media path {media_path!r} "
+                        "is rejected under sandboxed media_root."
+                    ) from exc
+                if exc.errno == errno.ENOTDIR:
+                    try:
+                        lst = os.lstat(part, dir_fd=cur_fd)
+                    except OSError:
+                        return None, None
+                    if stat.S_ISLNK(lst.st_mode):
+                        raise MigrationError(
+                            f"Symlink component {part!r} in media path {media_path!r} "
+                            "is rejected under sandboxed media_root."
+                        ) from exc
+                    return None, None
+                raise MigrationError(
+                    f"Failed to traverse media path {media_path!r}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        leaf = rel_parts[-1]
+        try:
+            file_fd = os.open(leaf, leaf_flags, dir_fd=cur_fd)
+        except (FileNotFoundError, IsADirectoryError):
+            return None, None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+                raise MigrationError(
+                    f"Symlink leaf {leaf!r} in media path {media_path!r} "
+                    "is rejected under sandboxed media_root."
+                ) from exc
+            if exc.errno == errno.ENXIO:
+                return None, None
+            raise MigrationError(f"Failed to read media path {media_path!r}: {exc}") from exc
+
+        st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
             return None, None
+        if st.st_size > byte_cap:
+            raise MigrationError(
+                f"Media file {media_path!r} ({st.st_size} bytes) exceeds "
+                f"MAX_MEDIA_BYTES ({byte_cap})."
+            )
+
         hasher = hashlib.sha256()
         total_bytes = 0
         while True:
-            chunk = os.read(fd, _HASH_CHUNK_BYTES)
+            read_size = min(_HASH_CHUNK_BYTES, byte_cap - total_bytes + 1)
+            chunk = os.read(file_fd, read_size)
             if not chunk:
                 break
-            hasher.update(chunk)
             total_bytes += len(chunk)
+            if total_bytes > byte_cap:
+                raise MigrationError(
+                    f"Media file {media_path!r} exceeds MAX_MEDIA_BYTES ({byte_cap})."
+                )
+            hasher.update(chunk)
         return f"urn:sha256:{hasher.hexdigest()}", total_bytes
     finally:
-        os.close(fd)
+        if file_fd is not None:
+            os.close(file_fd)
+        os.close(cur_fd)
 
 
 def _upgrade_content_part(
@@ -886,8 +971,23 @@ class _UpgradeContext:
         while current.continued_trajectory_ref is not None:
             ref = current.continued_trajectory_ref
             if not ref:
+                _emit(
+                    self.on_finding,
+                    Finding(
+                        rule_id="migration-unresolved-external-ref",
+                        severity=Severity.WARNING,
+                        message="Encountered empty continued_trajectory_ref string ('').",
+                        trajectory_id=owner_tid,
+                        field_path="continued_trajectory_ref",
+                    ),
+                )
                 unresolved_tail_ref = ref
                 break
+            if len(segments) >= MAX_CONTINUATION_SEGMENTS:
+                raise MigrationError(
+                    f"Continuation chain for trajectory {owner_tid!r} exceeds "
+                    f"MAX_CONTINUATION_SEGMENTS ({MAX_CONTINUATION_SEGMENTS})."
+                )
             if ref in visited_refs:
                 _emit(
                     self.on_finding,
@@ -994,7 +1094,13 @@ class _UpgradeContext:
         external_trajectory_path: str | None,
         active_ext_refs: frozenset[str],
         active_obj_ids: frozenset[int],
+        depth: int = 0,
     ) -> TrajectoryWithSteps:
+        if depth > MAX_SUBAGENT_DEPTH:
+            raise MigrationError(
+                f"Subagent nesting depth exceeds MAX_SUBAGENT_DEPTH ({MAX_SUBAGENT_DEPTH}) "
+                f"at trajectory {tid!r}."
+            )
         self.register_session(session_id)
         segments, unresolved_tail_ref, chain_ext_refs, chain_obj_ids = (
             self.collect_continuation_chain(
@@ -1775,7 +1881,7 @@ class _UpgradeContext:
         self.trajectories.append(bundle)
 
         for child_v1, child_kwargs in spawned_children:
-            self.upgrade_trajectory(child_v1, **child_kwargs)
+            self.upgrade_trajectory(child_v1, depth=depth + 1, **child_kwargs)
 
         return bundle
 
@@ -2063,6 +2169,151 @@ def _downgrade_content_part(
     return None
 
 
+_OPAQUE_EXTRA_SKIP_FIELDS: frozenset[str] = frozenset(
+    {
+        "annotations",
+        "arguments",
+        "data",
+        "extensions",
+        "headers",
+        "input_schema",
+        "manifest",
+        "output_schema",
+        "parameters",
+        "requested_schema",
+    }
+)
+
+
+def _warn_wire_model_extras(
+    root: WireModel,
+    *,
+    base_path: str,
+    trajectory_id: str | None = None,
+    step_id: int | None = None,
+    action_id: str | None = None,
+    on_finding: FindingCallback | None,
+) -> None:
+    """Iteratively emit ``migration-lossy-downgrade`` for any ``ATIF-v2.x`` ``model_extra``."""
+    if on_finding is None:
+        return
+    stack: list[tuple[WireModel, str, int | None, str | None]] = [
+        (root, base_path, step_id, action_id)
+    ]
+    visited: set[int] = set()
+    while stack:
+        current, cur_path, cur_step_id, cur_action_id = stack.pop()
+        cur_id = id(current)
+        if cur_id in visited:
+            continue
+        visited.add(cur_id)
+        if current.model_extra:
+            keys = ", ".join(repr(k) for k in sorted(current.model_extra))
+            _emit_lossy(
+                on_finding,
+                f"Dropped ATIF-v2.x unknown field(s) ({keys}) at {cur_path}.",
+                trajectory_id=trajectory_id,
+                step_id=cur_step_id,
+                action_id=cur_action_id,
+                field_path=cur_path,
+            )
+        for fname in reversed(tuple(type(current).model_fields)):
+            if fname in _OPAQUE_EXTRA_SKIP_FIELDS:
+                continue
+            val = getattr(current, fname)
+            if val is None:
+                continue
+            next_path = f"{cur_path}.{fname}"
+            if isinstance(val, WireModel):
+                stack.append((val, next_path, cur_step_id, cur_action_id))
+            elif type(val) is list:
+                for idx in range(len(val) - 1, -1, -1):
+                    item = val[idx]
+                    if isinstance(item, WireModel):
+                        item_action_id = (
+                            item.action_id if isinstance(item, Action) else cur_action_id
+                        )
+                        stack.append((item, f"{next_path}[{idx}]", cur_step_id, item_action_id))
+            elif type(val) is dict:
+                for dk, dv in reversed(list(val.items())):
+                    if isinstance(dv, WireModel):
+                        stack.append((dv, f"{next_path}.{dk}", cur_step_id, cur_action_id))
+
+
+def _collect_v1_subagent_ids(subagents: list[V1Trajectory] | None) -> frozenset[str]:
+    """Iteratively collect all embedded ``trajectory_id`` values inside ``subagents``."""
+    if not subagents:
+        return frozenset()
+    found: set[str] = set()
+    stack: list[tuple[V1Trajectory, int]] = [(sub, 1) for sub in subagents]
+    while stack:
+        cur, cur_depth = stack.pop()
+        if cur_depth > MAX_SUBAGENT_DEPTH:
+            continue
+        if isinstance(cur.trajectory_id, str) and cur.trajectory_id:
+            found.add(cur.trajectory_id)
+        if cur.subagent_trajectories:
+            for child in cur.subagent_trajectories:
+                stack.append((child, cur_depth + 1))
+    return frozenset(found)
+
+
+def _compute_min_v1_minor(traj: V1Trajectory) -> int:
+    """Return the minimum ATIF v1.x minor version required by features emitted in ``traj``."""
+    min_minor = 0
+    if not traj.session_id:
+        min_minor = max(min_minor, 7)
+    if traj.trajectory_id is not None or traj.subagent_trajectories:
+        min_minor = max(min_minor, 7)
+    if traj.agent.tool_definitions is not None:
+        min_minor = max(min_minor, 6)
+
+    for step in traj.steps:
+        if isinstance(step.message, list):
+            min_minor = max(min_minor, 6)
+            if any(part.type == "audio" for part in step.message):
+                min_minor = max(min_minor, 8)
+        if step.llm_call_count is not None:
+            min_minor = max(min_minor, 7)
+        if step.tool_calls and any(tc.extra is not None for tc in step.tool_calls):
+            min_minor = max(min_minor, 7)
+        if step.observation is not None:
+            for res in step.observation.results:
+                if isinstance(res.content, list):
+                    min_minor = max(min_minor, 6)
+                    if any(part.type == "audio" for part in res.content):
+                        min_minor = max(min_minor, 8)
+                if res.extra is not None:
+                    min_minor = max(min_minor, 7)
+                if res.subagent_trajectory_ref and any(
+                    ref.trajectory_id is not None for ref in res.subagent_trajectory_ref
+                ):
+                    min_minor = max(min_minor, 7)
+    return min_minor
+
+
+def _bump_v1_schema_version(
+    traj: V1Trajectory,
+    *,
+    trajectory_id: str,
+    on_finding: FindingCallback | None,
+) -> V1Trajectory:
+    """Ensure ``traj.schema_version`` is high enough for every emitted v1.x construct."""
+    min_minor = _compute_min_v1_minor(traj)
+    cur_minor = int(traj.schema_version.split(".")[1])
+    if cur_minor < min_minor:
+        new_sv = cast(V1SchemaVersion, f"ATIF-v1.{min_minor}")
+        _emit_lossy(
+            on_finding,
+            f"Bumped schema_version from {traj.schema_version!r} to {new_sv!r} "
+            f"to satisfy ATIF-v1.{min_minor} feature version gates.",
+            trajectory_id=trajectory_id,
+            field_path="schema_version",
+        )
+        return traj.model_copy(update={"schema_version": new_sv})
+    return traj
+
+
 def _downgrade_subagent_refs(
     raw_refs: list[dict[str, Any]] | None,
     canonical: CanonicalAction | None,
@@ -2071,6 +2322,7 @@ def _downgrade_subagent_refs(
     step_id: int,
     action_id: str | None,
     on_finding: FindingCallback | None,
+    known_embedded_ids: frozenset[str] | None = None,
 ) -> tuple[list[Any] | None, bool]:
     """Restore ``SubagentTrajectoryRef`` entries and report whether ``canonical`` was lossless."""
     from atif.v1.subagent_trajectory_ref import SubagentTrajectoryRef as V1SubagentTrajectoryRef
@@ -2127,6 +2379,21 @@ def _downgrade_subagent_refs(
     for sub in sub_items:
         if sub.trajectory_id is None and sub.uri is None:
             continue
+        if sub.uri is None and (
+            not sub.trajectory_id
+            or (known_embedded_ids is not None and sub.trajectory_id not in known_embedded_ids)
+        ):
+            _emit_lossy(
+                on_finding,
+                f"Dropped dangling native CanonicalSubagent reference "
+                f"(trajectory_id={sub.trajectory_id!r}) with no embedded child trajectory "
+                "or trajectory_path.",
+                trajectory_id=trajectory_id,
+                step_id=step_id,
+                action_id=action_id,
+                field_path="canonical.subagent",
+            )
+            continue
         extra = {"agent_name": sub.agent_name} if sub.agent_name is not None else None
         converted.append(
             V1SubagentTrajectoryRef(
@@ -2152,18 +2419,25 @@ def _downgrade_agent(
         _deep_copy_value(agent_v1["extra"]) if isinstance(agent_v1.get("extra"), dict) else None
     )
 
-    name = (
-        agent_v1["original_agent_name"]
-        if isinstance(agent_v1.get("original_agent_name"), str)
-        else v2_agent.name
-    )
-    if v2_agent.version is not None:
+    if isinstance(agent_v1.get("original_agent_name"), str):
+        name = agent_v1["original_agent_name"]
+    elif v2_agent.name:
+        name = v2_agent.name
+    else:
+        name = "unknown"
+        _emit_lossy(
+            on_finding,
+            "v2 AgentMetadata.name was empty; substituted 'unknown' for required v1 Agent.name.",
+            trajectory_id=trajectory_id,
+            field_path="agent.name",
+        )
+    if v2_agent.version is not None and (v2_agent.version or bool(agent_v1)):
         version = v2_agent.version
     else:
         version = "unknown"
         _emit_lossy(
             on_finding,
-            "v2 AgentMetadata.version was absent; substituted 'unknown' "
+            "v2 AgentMetadata.version was absent or empty; substituted 'unknown' "
             "for required v1 Agent.version.",
             trajectory_id=trajectory_id,
             field_path="agent.version",
@@ -2406,11 +2680,20 @@ def _downgrade_step(
     has_v1_origin: bool,
     trajectory_id: str,
     on_finding: FindingCallback | None,
+    known_embedded_ids: frozenset[str] | None = None,
 ) -> Any:
     from atif.v1.observation import Observation as V1Observation
     from atif.v1.observation_result import ObservationResult as V1ObservationResult
     from atif.v1.step import Step as V1Step
     from atif.v1.tool_call import ToolCall as V1ToolCall
+
+    _warn_wire_model_extras(
+        v2_step,
+        base_path="step",
+        trajectory_id=trajectory_id,
+        step_id=target_step_id,
+        on_finding=on_finding,
+    )
 
     step_v1 = _get_v1_dict(v2_step.extensions)
     step_extra = (
@@ -2684,6 +2967,7 @@ def _downgrade_step(
                 step_id=target_step_id,
                 action_id=act.action_id,
                 on_finding=on_finding,
+                known_embedded_ids=known_embedded_ids,
             )
             if act.canonical is not None and not canon_lossless:
                 _emit_lossy(
@@ -2750,6 +3034,7 @@ def _downgrade_step(
                 step_id=target_step_id,
                 action_id=act.action_id,
                 on_finding=on_finding,
+                known_embedded_ids=known_embedded_ids,
             )
             obs_content = _convert_output_slice(
                 act.output,
@@ -2883,6 +3168,7 @@ def _downgrade_step(
                 step_id=target_step_id,
                 action_id=act.action_id,
                 on_finding=on_finding,
+                known_embedded_ids=known_embedded_ids,
             )
             if act.canonical is not None and not canon_lossless:
                 _emit_lossy(
@@ -3076,6 +3362,7 @@ def _downgrade_entry(
     is_embedded_child: bool,
     on_finding: FindingCallback | None,
     visiting: frozenset[str],
+    depth: int = 0,
 ) -> list[V1Trajectory]:
     from atif.v1.agent import Agent as V1Agent
     from atif.v1.final_metrics import FinalMetrics as V1FinalMetrics
@@ -3083,9 +3370,39 @@ def _downgrade_entry(
     from atif.v1.trajectory import Trajectory as V1TrajectoryCls
 
     tid = entry.trajectory_id
+    if depth > MAX_SUBAGENT_DEPTH:
+        raise MigrationError(
+            f"Subagent nesting depth exceeds MAX_SUBAGENT_DEPTH ({MAX_SUBAGENT_DEPTH}) "
+            f"at trajectory {tid!r}."
+        )
     traj = entry.trajectory
     traj_v1 = _get_v1_dict(traj.extensions)
     has_v1_origin = bool(traj_v1)
+
+    if entry._record_extra:
+        keys = ", ".join(repr(k) for k in sorted(entry._record_extra))
+        _emit_lossy(
+            on_finding,
+            f"Dropped ATIF-v2.x unknown trajectory envelope field(s) ({keys}).",
+            trajectory_id=tid,
+            field_path="trajectory",
+        )
+    for step_idx, (_, step_env_extra) in enumerate(entry._logical_step_envelopes(), 1):
+        if step_env_extra:
+            keys = ", ".join(repr(k) for k in sorted(step_env_extra))
+            _emit_lossy(
+                on_finding,
+                f"Dropped ATIF-v2.x unknown step envelope field(s) ({keys}).",
+                trajectory_id=tid,
+                step_id=step_idx,
+                field_path="step",
+            )
+    _warn_wire_model_extras(
+        traj,
+        base_path="trajectory",
+        trajectory_id=tid,
+        on_finding=on_finding,
+    )
 
     # Check v2-only trajectory fields.
     if any(
@@ -3190,6 +3507,7 @@ def _downgrade_entry(
                 is_embedded_child=True,
                 on_finding=on_finding,
                 visiting=visiting | {child.trajectory_id},
+                depth=depth + 1,
             )
             for sub_t in downgraded_list:
                 sub_tid = sub_t.trajectory_id or child.trajectory_id
@@ -3249,6 +3567,8 @@ def _downgrade_entry(
                 ):
                     dropped_map[d_entry["index"]] = d_entry["step"]
 
+            seg_subs = _build_subagents_for_segment(seg_idx)
+            seg_embedded_ids = _collect_v1_subagent_ids(seg_subs)
             total_seg_steps = len(kept_v2_steps) + len(dropped_map)
             seg_v1_steps: list[Any] = []
             kept_idx = 0
@@ -3268,6 +3588,7 @@ def _downgrade_entry(
                             has_v1_origin=True,
                             trajectory_id=tid,
                             on_finding=on_finding,
+                            known_embedded_ids=seg_embedded_ids,
                         )
                     )
             for leftover_pos in sorted(dropped_map):
@@ -3282,6 +3603,7 @@ def _downgrade_entry(
                         has_v1_origin=True,
                         trajectory_id=tid,
                         on_finding=on_finding,
+                        known_embedded_ids=seg_embedded_ids,
                     )
                 )
                 kept_idx += 1
@@ -3328,32 +3650,34 @@ def _downgrade_entry(
                 if isinstance(seg_desc.get("continued_trajectory_ref"), str)
                 else None
             )
+            restored_seg = V1TrajectoryCls(
+                schema_version=seg_sv,
+                session_id=(
+                    seg_desc["session_id"] if isinstance(seg_desc.get("session_id"), str) else None
+                ),
+                trajectory_id=(
+                    seg_desc["trajectory_id"]
+                    if isinstance(seg_desc.get("trajectory_id"), str)
+                    else None
+                ),
+                agent=seg_agent,
+                steps=seg_v1_steps,
+                notes=seg_notes,
+                final_metrics=seg_fm,
+                continued_trajectory_ref=seg_cont_ref,
+                extra=seg_extra,
+                subagent_trajectories=seg_subs,
+            )
             restored_chain.append(
-                V1TrajectoryCls(
-                    schema_version=seg_sv,
-                    session_id=(
-                        seg_desc["session_id"]
-                        if isinstance(seg_desc.get("session_id"), str)
-                        else None
-                    ),
-                    trajectory_id=(
-                        seg_desc["trajectory_id"]
-                        if isinstance(seg_desc.get("trajectory_id"), str)
-                        else None
-                    ),
-                    agent=seg_agent,
-                    steps=seg_v1_steps,
-                    notes=seg_notes,
-                    final_metrics=seg_fm,
-                    continued_trajectory_ref=seg_cont_ref,
-                    extra=seg_extra,
-                    subagent_trajectories=_build_subagents_for_segment(seg_idx),
-                )
+                _bump_v1_schema_version(restored_seg, trajectory_id=tid, on_finding=on_finding)
             )
         if restored_chain:
             return restored_chain
 
-    # Single-trajectory downgrade.
+    # Single-trajectory downgrade: build embedded subagents first so native refs can validate IDs.
+    out_subs = _build_subagents_for_segment(0)
+    known_embedded_ids = _collect_v1_subagent_ids(out_subs)
+
     v1_steps: list[Any] = []
     renumbered_non_v1 = False
     for idx, v2_step in enumerate(effective_v2_steps):
@@ -3367,6 +3691,7 @@ def _downgrade_entry(
                 has_v1_origin=has_v1_origin,
                 trajectory_id=tid,
                 on_finding=on_finding,
+                known_embedded_ids=known_embedded_ids,
             )
         )
     if renumbered_non_v1:
@@ -3386,7 +3711,8 @@ def _downgrade_entry(
         )
         v1_steps.append(V1Step(step_id=1, source="system", message=""))
 
-    out_session_id = None if traj_v1.get("omitted_session_id") is True else entry.session_id
+    raw_out_sid = None if traj_v1.get("omitted_session_id") is True else entry.session_id
+    out_session_id = None if (raw_out_sid == "" and not has_v1_origin) else raw_out_sid
     if is_embedded_child:
         out_trajectory_id: str | None = (
             traj_v1["original_trajectory_id"]
@@ -3417,20 +3743,19 @@ def _downgrade_entry(
         _deep_copy_value(traj_v1["extra"]) if isinstance(traj_v1.get("extra"), dict) else None
     )
 
-    return [
-        V1TrajectoryCls(
-            schema_version=schema_version,
-            session_id=out_session_id,
-            trajectory_id=out_trajectory_id,
-            agent=head_agent,
-            steps=v1_steps,
-            notes=traj.notes,
-            final_metrics=out_final_metrics,
-            continued_trajectory_ref=out_cont_ref,
-            extra=out_extra,
-            subagent_trajectories=_build_subagents_for_segment(0),
-        )
-    ]
+    out_traj = V1TrajectoryCls(
+        schema_version=schema_version,
+        session_id=out_session_id,
+        trajectory_id=out_trajectory_id,
+        agent=head_agent,
+        steps=v1_steps,
+        notes=traj.notes,
+        final_metrics=out_final_metrics,
+        continued_trajectory_ref=out_cont_ref,
+        extra=out_extra,
+        subagent_trajectories=out_subs,
+    )
+    return [_bump_v1_schema_version(out_traj, trajectory_id=tid, on_finding=on_finding)]
 
 
 def downgrade_to_v1(
@@ -3464,6 +3789,28 @@ def downgrade_to_v1(
         pid = item.trajectory.parent_trajectory_id
         if pid is not None and pid in by_id:
             children_by_parent.setdefault(pid, []).append(item)
+
+    if doc.unknown_records:
+        _emit_lossy(
+            on_finding,
+            f"Dropped {len(doc.unknown_records)} unrecognized ATIF-v2.x record(s) "
+            "during v1 downgrade.",
+            field_path="unknown_records",
+        )
+    if doc._meta_extra:
+        keys = ", ".join(repr(k) for k in sorted(doc._meta_extra))
+        _emit_lossy(
+            on_finding,
+            f"Dropped ATIF-v2.x unknown meta envelope field(s) ({keys}).",
+            field_path="meta",
+        )
+    _warn_wire_model_extras(doc.meta, base_path="meta", on_finding=on_finding)
+    if doc.meta.extensions:
+        _emit_lossy(
+            on_finding,
+            "Dropped v2-only DocumentMeta.extensions during v1 downgrade.",
+            field_path="meta.extensions",
+        )
 
     if trajectory_id is not None:
         target = by_id.get(trajectory_id)
@@ -3503,6 +3850,15 @@ def downgrade_to_v1(
                     f"on session {sess_rec.session_id!r}.",
                     field_path="session",
                 )
+            if sess_rec.model_extra:
+                keys = ", ".join(repr(k) for k in sorted(sess_rec.model_extra))
+                _emit_lossy(
+                    on_finding,
+                    f"Dropped ATIF-v2.x unknown session envelope field(s) ({keys}) "
+                    f"on session {sess_rec.session_id!r}.",
+                    field_path="session",
+                )
+            _warn_wire_model_extras(sess, base_path="session", on_finding=on_finding)
 
     results: list[V1Trajectory] = []
     for entry in targets:
@@ -3514,12 +3870,16 @@ def downgrade_to_v1(
                 is_embedded_child=False,
                 on_finding=on_finding,
                 visiting=frozenset({entry.trajectory_id}),
+                depth=0,
             )
         )
     return results
 
 
 __all__ = [
+    "MAX_CONTINUATION_SEGMENTS",
+    "MAX_MEDIA_BYTES",
+    "MAX_SUBAGENT_DEPTH",
     "downgrade_to_v1",
     "upgrade_v1",
 ]

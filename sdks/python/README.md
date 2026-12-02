@@ -23,6 +23,8 @@ import atif
 raw = atif.load(Path("trajectory.atif.jsonl"))
 
 # Or always obtain a consolidated v2.AtifTrajectoriesDocument (auto-upgrades v1, consolidates events)
+# Note: `load_trajectories()` invokes `upgrade_v1()` with default options; call `load()` +
+# `upgrade_v1(traj, trajectory_id=..., resolver=..., media_root=...)` for custom migration args.
 doc = atif.load_trajectories(Path("session.atif-e.jsonl.gz"))
 for entry in doc.trajectories:
     print(entry.trajectory_id, entry.trajectory.status, len(entry.steps))
@@ -50,24 +52,28 @@ import atif
 from atif import v2
 
 with atif.EventWriter("run.atif-e.jsonl", auto_seq=True) as writer:
-    writer.write_event(
-        trajectory_id="traj-1",
-        event=v2.TrajectoryEvent(
-            event_id="e1",
-            timestamp="2026-10-30T12:00:00Z",
-            trajectory=v2.TrajectoryPatch(agent=v2.AgentMetadataPatch(name="demo-agent")),
-        ),
-    )
-    writer.write_event(
-        trajectory_id="traj-1",
-        event=v2.TrajectoryEvent(
-            event_id="e2",
-            timestamp="2026-10-30T12:00:01Z",
-            step=v2.StepEvent(
-                source="user",
-                content=[v2.ContentPartEvent(text="Hello!")],
+    writer.write(
+        v2.EventRecord(
+            trajectory_id="traj-1",
+            event=v2.TrajectoryEvent(
+                event_id="e1",
+                timestamp="2026-10-30T12:00:00Z",
+                trajectory=v2.TrajectoryPatch(agent=v2.AgentMetadataPatch(name="demo-agent")),
             ),
-        ),
+        )
+    )
+    writer.write(
+        v2.EventRecord(
+            trajectory_id="traj-1",
+            event=v2.TrajectoryEvent(
+                event_id="e2",
+                timestamp="2026-10-30T12:00:01Z",
+                step=v2.StepEvent(
+                    source="user",
+                    content=[v2.ContentPartEvent(text="Hello!")],
+                ),
+            ),
+        )
     )
 
 events_doc = atif.load("run.atif-e.jsonl")

@@ -52,7 +52,7 @@ from atif.v1 import (
 from atif.v1 import (
     Trajectory as V1Trajectory,
 )
-from atif.v2.canonical_actions import CanonicalAction, CanonicalShellCommand
+from atif.v2.canonical_actions import CanonicalAction, CanonicalShellCommand, CanonicalSubagent
 from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 from atif.v2.models import (
     Action,
@@ -73,7 +73,7 @@ from atif.v2.models import (
     ToolDefinition,
     Trajectory,
 )
-from atif.v2.records import ExtensionRecord, SessionRecord
+from atif.v2.records import ExtensionRecord, SessionRecord, UnknownRecord
 
 _V1_OPAQUE_KEYS: frozenset[str] = frozenset({"extra", "arguments", "tool_definitions"})
 
@@ -629,6 +629,7 @@ def test_downgrade_to_v1_native_v2_lossy_constructs_and_errors() -> None:
 
     for t in downgraded:
         V1Trajectory.model_validate(t.model_dump(mode="python"))
+        assert not has_errors(atif.validate_bytes(atif.dumps(t), format="v1_trajectory"))
 
     root_v1 = downgraded[0]
     assert root_v1.agent.version == "unknown"
@@ -706,6 +707,385 @@ def test_load_trajectories_across_v1_v2_events_v2_trajectories_and_gzip(tmp_path
     doc_stream = atif.load_trajectories(io.BytesIO(v1_bytes))
     assert doc_stream._origin is None
     assert doc_stream.trajectories[0].trajectory_id == "s-load"
+
+
+@pytest.mark.parametrize(
+    ("raw_ts", "expected_utc", "expect_naive"),
+    [
+        ("2026-10-30T12:00", "2026-10-30T12:00:00Z", True),
+        ("2026-10-30T12", "2026-10-30T12:00:00Z", True),
+        ("20261030T120000", "2026-10-30T12:00:00Z", True),
+        ("2026-10-30T12:00:00+05", "2026-10-30T07:00:00Z", False),
+        ("2026-10-30T12:00:00,5Z", "2026-10-30T12:00:00.5Z", False),
+        ("2026-10-30T12:00:00 +05:00", "2026-10-30T07:00:00Z", False),
+    ],
+)
+def test_archival_v1_iso8601_timestamps_and_roundtrip(
+    raw_ts: str, expected_utc: str, expect_naive: bool
+) -> None:
+    """All archival ISO 8601 forms accepted by ``atif.v1.Step`` upgrade and round-trip cleanly."""
+    v1_t = _minimal_v1(
+        steps=[V1Step(step_id=1, timestamp=raw_ts, source="user", message="ts probe")]
+    )
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(v1_t, on_finding=findings.append)
+    assert not has_errors(atif.validate_document(doc))
+    step = doc.trajectories[0].steps[0]
+    assert step.start_time == expected_utc
+    assert step.end_time == expected_utc
+    if expect_naive:
+        assert [f.rule_id for f in findings] == ["migration-naive-timestamp"]
+    else:
+        assert findings == []
+    assert step.extensions is not None
+    assert step.extensions["com.harborframework.v1"]["original_timestamp"] == raw_ts
+
+    rt = atif.downgrade_to_v1(doc)
+    assert rt[0].steps[0].timestamp == raw_ts
+
+
+@pytest.mark.parametrize(
+    "overflow_ts",
+    [
+        "0001-01-01T00:30:00+01:00",
+        "9999-12-31T23:30:00-01:00",
+    ],
+)
+def test_timestamp_utc_overflow_raises_migration_error(overflow_ts: str) -> None:
+    """Boundary dates that overflow ``datetime.astimezone(UTC)`` raise ``MigrationError``."""
+    v1_t = _minimal_v1(
+        steps=[V1Step(step_id=1, timestamp=overflow_ts, source="user", message="edge")]
+    )
+    with pytest.raises(MigrationError, match="timestamp"):
+        atif.upgrade_v1(v1_t)
+
+
+def test_depth_and_continuation_segment_bounds_raise_migration_error() -> None:
+    """Deep subagent chains and unbounded continuation resolvers fail with ``MigrationError``."""
+    # 1. 1,100-deep v2 subagent lineage in downgrade_to_v1()
+    deep_trajs: list[TrajectoryWithSteps] = []
+    for idx in range(1100):
+        deep_trajs.append(
+            TrajectoryWithSteps(
+                session_id="s-deep",
+                trajectory_id=f"t-{idx}",
+                trajectory=Trajectory(
+                    parent_trajectory_id=f"t-{idx - 1}" if idx > 0 else None,
+                    parent_reason="subagent" if idx > 0 else None,
+                    agent=AgentMetadata(name="deep", version="1.0"),
+                ),
+                steps=[
+                    Step(step_id=1, source="user", content=[ContentPart(type="text", text="hi")])
+                ],
+            )
+        )
+    deep_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        trajectories=deep_trajs,
+    )
+    with pytest.raises(MigrationError, match="MAX_SUBAGENT_DEPTH"):
+        atif.downgrade_to_v1(deep_doc)
+
+    # 2. 1,500-deep non-cyclic external subagent chain via resolver in upgrade_v1()
+    def _deep_sub_node(level: int) -> V1Trajectory:
+        if level >= 1500:
+            return _minimal_v1(trajectory_id=f"sub-{level}", session_id="s-sub")
+        return _minimal_v1(
+            trajectory_id=f"sub-{level}",
+            session_id="s-sub",
+            steps=[
+                V1Step(
+                    step_id=1,
+                    source="agent",
+                    message="spawn",
+                    tool_calls=[V1ToolCall(tool_call_id="c1", function_name="sub", arguments={})],
+                    observation=V1Observation(
+                        results=[
+                            V1ObservationResult(
+                                source_call_id="c1",
+                                subagent_trajectory_ref=[
+                                    V1SubagentTrajectoryRef(trajectory_path=f"sub-{level + 1}.json")
+                                ],
+                            )
+                        ]
+                    ),
+                )
+            ],
+        )
+
+    def _deep_sub_resolver(ref: str) -> V1Trajectory | None:
+        num = int(ref.removeprefix("sub-").removesuffix(".json"))
+        return _deep_sub_node(num)
+
+    with pytest.raises(MigrationError, match="MAX_SUBAGENT_DEPTH"):
+        atif.upgrade_v1(_deep_sub_node(0), resolver=_deep_sub_resolver)
+
+    # 3. Infinite fresh-ref continuation chain resolver
+    counter = 0
+
+    def _infinite_cont_resolver(_ref: str) -> V1Trajectory:
+        nonlocal counter
+        counter += 1
+        return _minimal_v1(
+            trajectory_id=f"cont-{counter}",
+            session_id="s-cont",
+            continued_trajectory_ref=f"cont-{counter + 1}.json",
+        )
+
+    head = _minimal_v1(
+        trajectory_id="cont-0",
+        session_id="s-cont",
+        continued_trajectory_ref="cont-1.json",
+    )
+    with pytest.raises(MigrationError, match="MAX_CONTINUATION_SEGMENTS"):
+        atif.upgrade_v1(head, resolver=_infinite_cont_resolver)
+
+
+def test_downgrade_bumps_schema_version_and_drops_dangling_native_subagent_refs() -> None:
+    """Downgraded v1 docs bump ``schema_version`` for newer features and drop dangling refs."""
+    # v1.0 origin mutated in v2 to carry an audio part -> must bump to ATIF-v1.8.
+    base_v1 = _minimal_v1(schema_version="ATIF-v1.0", session_id="s-bump")
+    upgraded = atif.upgrade_v1(base_v1)
+    upgraded.trajectories[0].steps[0].content.append(
+        ContentPart(
+            type="audio",
+            source=MediaSource(media_type="audio/mpeg", uri="clip.mp3", duration_sec=1.0),
+        )
+    )
+    bump_findings: list[Finding] = []
+    rt_audio = atif.downgrade_to_v1(upgraded, on_finding=bump_findings.append)
+    assert rt_audio[0].schema_version == "ATIF-v1.8"
+    assert any(
+        f.rule_id == "migration-lossy-downgrade" and f.field_path == "schema_version"
+        for f in bump_findings
+    )
+    assert not has_errors(atif.validate_bytes(atif.dumps(rt_audio[0]), format="v1_trajectory"))
+
+    # v1.0 origin with omitted session_id -> bumps to ATIF-v1.7 and passes strict v1 validation.
+    no_sid_doc = atif.upgrade_v1(_minimal_v1(schema_version="ATIF-v1.0", session_id="s-temp"))
+    no_sid_doc.trajectories[0].session_id = None
+    rt_v17 = atif.downgrade_to_v1(no_sid_doc)
+    assert rt_v17[0].schema_version == "ATIF-v1.7"
+    assert not has_errors(atif.validate_bytes(atif.dumps(rt_v17[0]), format="v1_trajectory"))
+
+    # Native v2 doc with both a dangling CanonicalSubagent and a real embedded child subagent.
+    native_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="s-native",
+                trajectory_id="root",
+                trajectory=Trajectory(agent=AgentMetadata(name="orch", version="1.0")),
+                steps=[
+                    Step(
+                        step_id=1,
+                        source="agent",
+                        content=[
+                            ContentPart(type="action", action_id="a-dangling"),
+                            ContentPart(type="action", action_id="a-real"),
+                        ],
+                        actions=[
+                            Action(
+                                action_id="a-dangling",
+                                name="spawn_missing",
+                                canonical=CanonicalAction(
+                                    type="subagent",
+                                    subagent=CanonicalSubagent(trajectory_id="does-not-exist"),
+                                ),
+                            ),
+                            Action(
+                                action_id="a-real",
+                                name="spawn_real",
+                                canonical=CanonicalAction(
+                                    type="subagent",
+                                    subagent=CanonicalSubagent(trajectory_id="child-ok"),
+                                ),
+                            ),
+                        ],
+                    )
+                ],
+            ),
+            TrajectoryWithSteps(
+                session_id="s-native",
+                trajectory_id="child-ok",
+                trajectory=Trajectory(
+                    parent_trajectory_id="root",
+                    parent_reason="subagent",
+                    parent_action_id="a-real",
+                    agent=AgentMetadata(name="worker", version="1.0"),
+                ),
+                steps=[
+                    Step(
+                        step_id=1,
+                        source="agent",
+                        content=[ContentPart(type="text", text="done")],
+                    )
+                ],
+            ),
+        ],
+    )
+    native_findings: list[Finding] = []
+    rt_native = atif.downgrade_to_v1(native_doc, on_finding=native_findings.append)
+    assert len(rt_native) == 1
+    assert any("dangling" in f.message for f in native_findings)
+    # Only the valid embedded child ref survives; strict v1 validation reports 0 errors!
+    obs = rt_native[0].steps[0].observation
+    assert obs is not None and len(obs.results) == 1
+    assert obs.results[0].source_call_id == "a-real"
+    assert not has_errors(atif.validate_bytes(atif.dumps(rt_native[0]), format="v1_trajectory"))
+
+
+def test_downgrade_emits_lossy_warning_for_v2x_unknown_records_and_model_extras() -> None:
+    """Dropping ``ATIF-v2.x`` ``unknown_records`` and ``model_extra`` emits warnings."""
+    step = Step(
+        step_id=1,
+        source="agent",
+        content=[
+            ContentPart(type="text", text="hi", future_part="p"),  # type: ignore[call-arg]
+            ContentPart(type="action", action_id="a1"),
+        ],
+        actions=[Action(action_id="a1", name="fn", future_action="a")],  # type: ignore[call-arg]
+        metrics=StepMetrics(input_tokens=1, output_tokens=1, future_metrics=1),  # type: ignore[call-arg]
+        future_step="s",  # type: ignore[call-arg]
+    )
+    entry = TrajectoryWithSteps(
+        session_id="s1",
+        trajectory_id="t1",
+        trajectory=Trajectory(
+            agent=AgentMetadata(name="ag", version="1.0", future_agent="ag"),  # type: ignore[call-arg]
+            future_traj="t",  # type: ignore[call-arg]
+        ),
+        steps=[step],
+    )
+    entry._record_extra = {"traj_env_extra": 1}
+    entry._register_step_envelope(step, session_id="s1", extra={"step_env_extra": 2})
+    doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(
+            schema_version="ATIF-v2.1",
+            document_type="trajectories",
+            future_meta="m",  # type: ignore[call-arg]
+        ),
+        sessions=[
+            SessionRecord(
+                session_id="s1",
+                session=Session(future_session="sess"),  # type: ignore[call-arg]
+                sess_env_extra=True,  # type: ignore[call-arg]
+            )
+        ],
+        trajectories=[entry],
+        unknown_records=[UnknownRecord(type="future_checkpoint", x=1)],  # type: ignore[call-arg]
+    )
+    doc._meta_extra = {"meta_env_extra": 3}
+
+    findings: list[Finding] = []
+    rt = atif.downgrade_to_v1(doc, on_finding=findings.append)
+    assert len(rt) == 1
+    assert all(f.rule_id == "migration-lossy-downgrade" for f in findings)
+    joined = "\n".join(f.message for f in findings)
+    for token in (
+        "unrecognized ATIF-v2.x record",
+        "meta_env_extra",
+        "future_meta",
+        "sess_env_extra",
+        "future_session",
+        "traj_env_extra",
+        "step_env_extra",
+        "future_traj",
+        "future_agent",
+        "future_step",
+        "future_part",
+        "future_action",
+        "future_metrics",
+    ):
+        assert token in joined, f"Missing lossy warning for {token!r} in:\n{joined}"
+
+
+def test_media_root_fifo_intermediate_symlink_and_size_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sandboxed ``media_root`` skips FIFOs without blocking, blocks symlinks, and caps bytes."""
+    import atif.migration as migration_mod
+
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.png").write_bytes(b"SECRET")
+
+    # 1. FIFO must not block and produces (digest=None, size_bytes=None).
+    fifo_path = media_root / "pipe.png"
+    os.mkfifo(fifo_path)
+    v1_fifo = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="pipe.png"),
+                    )
+                ],
+            )
+        ]
+    )
+    doc_fifo = atif.upgrade_v1(v1_fifo, media_root=media_root)
+    fifo_src = doc_fifo.trajectories[0].steps[0].content[0].source
+    assert fifo_src is not None
+    assert fifo_src.digest is None
+    assert fifo_src.size_bytes is None
+
+    # 2. Intermediate symlink directory is rejected via dir_fd + O_NOFOLLOW.
+    (media_root / "link_dir").symlink_to(outside)
+    v1_link_dir = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="link_dir/secret.png"),
+                    )
+                ],
+            )
+        ]
+    )
+    with pytest.raises(MigrationError, match="Symlink component"):
+        atif.upgrade_v1(v1_link_dir, media_root=media_root)
+
+    # 3. File exceeding MAX_MEDIA_BYTES raises MigrationError.
+    big_file = media_root / "big.png"
+    big_file.write_bytes(b"x" * 64)
+    monkeypatch.setattr(migration_mod, "MAX_MEDIA_BYTES", 16)
+    v1_big = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="big.png"),
+                    )
+                ],
+            )
+        ]
+    )
+    with pytest.raises(MigrationError, match="MAX_MEDIA_BYTES"):
+        atif.upgrade_v1(v1_big, media_root=media_root)
+
+
+def test_empty_continued_trajectory_ref_emits_unresolved_warning() -> None:
+    """Empty ``continued_trajectory_ref=''`` emits ``migration-unresolved-external-ref``."""
+    v1_t = _minimal_v1(continued_trajectory_ref="")
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(v1_t, on_finding=findings.append)
+    assert not has_errors(atif.validate_document(doc))
+    assert [f.rule_id for f in findings] == ["migration-unresolved-external-ref"]
+    assert findings[0].severity == Severity.WARNING
+    rt = atif.downgrade_to_v1(doc)
+    assert rt[0].continued_trajectory_ref == ""
 
 
 _HARBOR_CORPUS_ENV = os.environ.get("ATIF_HARBOR_CORPUS_DIR")
