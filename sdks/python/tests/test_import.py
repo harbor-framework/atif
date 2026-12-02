@@ -64,6 +64,7 @@ _EXPECTED_LAZY_EXPORTS = {
     "ReadLimits",
     "Rule",
     "Severity",
+    "TreeIndex",
     "UnsupportedFormatError",
     "UnsupportedVersionError",
     "ValidationContext",
@@ -73,6 +74,8 @@ _EXPECTED_LAZY_EXPORTS = {
     "dump",
     "dump_record",
     "dumps",
+    "hydrate",
+    "hydrate_trajectory",
     "iter_records",
     "load",
     "loads",
@@ -114,6 +117,7 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "codec",
         "errors",
         "findings",
+        "hydration",
         "validation",
     ):
         assert internal not in visible
@@ -134,7 +138,7 @@ def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
         "    assert getattr(atif, n) is not None and n in atif.__dict__\n"
         "visible = set(dir(atif))\n"
         "assert {'v1', 'v2'} <= visible\n"
-        "assert {'blobs', 'codec', 'errors', 'findings', 'validation'}"
+        "assert {'blobs', 'codec', 'errors', 'findings', 'hydration', 'validation'}"
         ".isdisjoint(visible), visible\n"
     )
     assert proc.returncode == 0, proc.stderr
@@ -178,6 +182,14 @@ def test_lazy_import_isolation_in_fresh_subprocesses() -> None:
             "assert loaded <= allowed, loaded"
         )
         assert proc.returncode == 0, proc.stderr
+
+    proc_hydrate = _run_python(
+        "import sys; from atif import TreeIndex, hydrate, hydrate_trajectory; "
+        "assert 'atif.hydration' in sys.modules; "
+        "assert not any(m == 'atif.v1' or m.startswith('atif.v1.') for m in sys.modules), "
+        "[m for m in sys.modules if m.startswith('atif')]"
+    )
+    assert proc_hydrate.returncode == 0, proc_hydrate.stderr
 
 
 @pytest.mark.parametrize("name", _PYPI_1_8_0_V1_ONLY)

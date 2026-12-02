@@ -1,0 +1,3 @@
+{
+  "description": "Preserves pre-existing parent_step_id, ancestor_trajectory_ids, and trajectory_depth verbatim when parent_trajectory_id (or an ancestor) is absent from the file, while still resolving in-file parent_step_id and child_trajectory_ids."
+}

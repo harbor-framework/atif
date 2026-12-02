@@ -1,0 +1,3 @@
+{
+  "description": "With recompute=false, populates structural fields (parent_step_id, ancestry, step_count, first_step_id=3) without renumbering non-1-based step_ids while preserving pre-set status, start_time, end_time, and final_metrics."
+}
