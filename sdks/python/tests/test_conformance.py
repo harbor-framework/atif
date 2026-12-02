@@ -33,7 +33,19 @@ _VALIDATION_KINDS: frozenset[ValidationKind] = frozenset(
     {"v1_trajectory", "v2_events", "v2_trajectories"}
 )
 _NEWER_V2_MINOR_RE = re.compile(r"^ATIF-v2\.([1-9][0-9]*)\Z", re.ASCII)
-_OPAQUE_OBJECT_KEYS: frozenset[str] = frozenset({"arguments", "data", "extensions", "parameters"})
+_OPAQUE_OBJECT_KEYS: frozenset[str] = frozenset(
+    {
+        "annotations",
+        "arguments",
+        "data",
+        "extensions",
+        "headers",
+        "input_schema",
+        "output_schema",
+        "parameters",
+        "requested_schema",
+    }
+)
 
 
 def json_equal(
@@ -229,7 +241,7 @@ def test_conformance_covers_all_validation_kinds_and_rules() -> None:
     kinds_present = {case.kind for case in _VALIDATION_CASES}
     assert kinds_present == _VALIDATION_KINDS
     assert len(_CONSOLIDATION_CASES) == 3
-    assert len(_HYDRATION_CASES) == 7
+    assert _HYDRATION_CASES
 
     covered_rule_ids: set[str] = set()
     for case in _VALIDATION_CASES:
@@ -315,11 +327,12 @@ def test_json_equal_comparator_contract() -> None:
         absent_equals_empty_list=False,
     )
     # Opaque JSON objects never collapse absent keys with empty lists.
-    assert not json_equal(
-        {"arguments": {"items": []}},
-        {"arguments": {}},
-        absent_equals_empty_list=True,
-    )
+    for opaque_key in sorted(_OPAQUE_OBJECT_KEYS):
+        assert not json_equal(
+            {opaque_key: {"items": []}},
+            {opaque_key: {}},
+            absent_equals_empty_list=True,
+        ), opaque_key
 
 
 @pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")

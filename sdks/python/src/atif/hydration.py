@@ -3,20 +3,30 @@
 Hydration populates purely derived structural fields (``step_count``, ``first_step_id``,
 in-file lineage indices, ``ContentPart.type``, ``CanonicalAction.type`` including nested
 ``multi.actions``, compaction step ranges, and ``meta.manifest``) and fills summary/rollup
-fields (``status``, ``start_time``, ``end_time``, ``final_metrics``) when absent — or
-overwrites them when ``recompute=True``.
+fields on both ``Trajectory`` (``status``, ``start_time``, ``end_time``, ``final_metrics``)
+and ``Session`` (``start_time``, ``end_time``, ``final_metrics``) when absent — or
+overwrites them when ``recompute=True`` (preserving existing explicit ``start_time``,
+``end_time``, and ``final_metrics`` when no timestamps or metric-bearing steps/actions exist
+to derive replacements from).
 
 Key invariants:
 
 - **Purity & zero aliasing**: Every returned document, trajectory, manifest entry, list,
   dict, and ``model_extra`` payload is a fresh unaliased copy. Caller inputs are never
-  mutated, and deep graphs (such as 500-level nested ``CanonicalMultiAction`` trees) are
-  cloned iteratively without hitting Python's recursion limit.
+  mutated. ``hydrate()``'s iterative deep cloner and depth-capped canonical walker
+  (:data:`MAX_CANONICAL_DEPTH` = 64, matching the valid wire nesting cap) handle deep
+  ``CanonicalMultiAction`` graphs (e.g. 500 levels) without ``RecursionError``; Pydantic
+  serialization (``dumps()``) and recursive ``BaseModel.__eq__`` remain bounded by
+  Python/Pydantic's recursion limit.
 - **Non-renumbering**: Existing ``Step.step_id`` values are never modified, preserving
   ``parent_step_id``, compaction ranges, and external extension step references.
 - **External-parent & cycle preservation**: When a trajectory's ``parent_trajectory_id``
-  chain leaves the file or enters a cycle, its existing ``parent_step_id``,
-  ``ancestor_trajectory_ids``, and ``trajectory_depth`` are preserved verbatim.
+  is absent from the file, its own ``parent_step_id``, ``ancestor_trajectory_ids``, and
+  ``trajectory_depth`` are preserved verbatim; in-file descendants extend the anchor's
+  ``ancestor_trajectory_ids`` when populated (and preserve their existing values verbatim
+  when the anchor's ``ancestor_trajectory_ids`` is ``None``). Cyclic lineage chains preserve
+  existing lineage fields verbatim. Existing ``child_trajectory_ids`` absent from the file
+  are preserved (deduplicated, in original order) after sorted in-file children.
 - **Cross-language arithmetic**: Float rollups (``total_cost_usd``, granular ``cost_usd``)
   use plain left-fold IEEE-754 addition (``total += x``), never Python 3.12's compensated
   ``sum()``. Timestamps are ordered via :func:`~atif.v2.primitives.ts_key` and original
@@ -26,6 +36,7 @@ Key invariants:
 from __future__ import annotations
 
 import copy
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +48,7 @@ from atif.v2.documents import (
     DEFAULT_MAX_DELTA_DEPTH,
     AtifTrajectoriesDocument,
     TrajectoryWithSteps,
+    _resolve_delta_steps_shallow,
 )
 from atif.v2.extensions import V1_EXTENSION_NAMESPACE
 from atif.v2.models import (
@@ -66,6 +78,9 @@ _CONTENT_PART_PAYLOAD_KEYS: tuple[str, ...] = (
     "data",
     "source",
     "action_id",
+)
+_KNOWN_CONTENT_PART_TYPES: frozenset[str] = frozenset(
+    {"text", "reasoning", "data", "image", "audio", "video", "document", "action"}
 )
 
 _CANONICAL_SEMANTIC_KEYS: tuple[str, ...] = (
@@ -97,6 +112,7 @@ _CANONICAL_SEMANTIC_KEYS: tuple[str, ...] = (
     "extension",
     "resource_discovery",
 )
+_KNOWN_CANONICAL_ACTION_TYPES: frozenset[str] = frozenset({*_CANONICAL_SEMANTIC_KEYS, "mcp_tool"})
 
 _TOKEN_FIELDS: tuple[tuple[str, str], ...] = (
     ("input_tokens", "total_input_tokens"),
@@ -295,7 +311,15 @@ def _clear_default_list(model: BaseModel, field_name: str) -> None:
 
 
 def _infer_content_part_type(part: ContentPart) -> str | None:
-    """Infer ``ContentPart.type`` when exactly one known payload field is populated."""
+    """Infer ``ContentPart.type`` when missing or when a known v2.0 enum contradicts payload.
+
+    Preserves unknown forward-compatible ``type`` values (including parts carrying ``model_extra``
+    or future media ``source`` types) and preserves explicit ``type="document"`` regardless of
+    ``source.media_type`` (``document`` is valid with any MIME type).
+    """
+    cur_type = part.type
+    if cur_type and cur_type not in _KNOWN_CONTENT_PART_TYPES:
+        return None
     present = [key for key in _CONTENT_PART_PAYLOAD_KEYS if getattr(part, key) is not None]
     if len(present) != 1:
         return None
@@ -305,6 +329,8 @@ def _infer_content_part_type(part: ContentPart) -> str | None:
     if key == "source":
         source = part.source
         if source is None:
+            return None
+        if cur_type == "document":
             return None
         media_type = source.media_type.lower()
         if media_type.startswith("image/"):
@@ -325,7 +351,12 @@ def _hydrate_content_parts(parts: list[ContentPart]) -> None:
 
 
 def _hydrate_canonical_action(root: CanonicalAction) -> None:
-    """Iteratively infer ``CanonicalAction.type`` including nested ``multi.actions``."""
+    """Iteratively infer ``CanonicalAction.type`` including nested ``multi.actions``.
+
+    Only updates ``type`` when missing (``None``/empty) or when it is a known v2.0 enum value
+    that contradicts the populated variant payload, preserving unknown forward-compatible
+    ``ATIF-v2.x`` discriminators untouched.
+    """
     stack: list[tuple[CanonicalAction, int]] = [(root, 0)]
     visited: set[int] = set()
 
@@ -338,12 +369,14 @@ def _hydrate_canonical_action(root: CanonicalAction) -> None:
             continue
         visited.add(cur_id)
 
-        present = [key for key in _CANONICAL_SEMANTIC_KEYS if getattr(current, key) is not None]
-        if len(present) == 1:
-            current.type = present[0]
-        elif len(present) == 0 and current.mcp is not None and not current.model_extra:
-            # Leave `type` untouched when `model_extra` carries unknown ATIF-v2.x variant keys.
-            current.type = "mcp_tool"
+        cur_type = current.type
+        if not cur_type or cur_type in _KNOWN_CANONICAL_ACTION_TYPES:
+            present = [key for key in _CANONICAL_SEMANTIC_KEYS if getattr(current, key) is not None]
+            if len(present) == 1:
+                current.type = present[0]
+            elif len(present) == 0 and current.mcp is not None and not current.model_extra:
+                # Leave `type` untouched when `model_extra` carries unknown ATIF-v2.x variant keys.
+                current.type = "mcp_tool"
 
         if depth < MAX_CANONICAL_DEPTH and current.multi is not None and current.multi.actions:
             for child in reversed(current.multi.actions):
@@ -551,6 +584,83 @@ class TreeIndex:
 
         self._entries: tuple[TrajectoryWithSteps, ...] = tuple(unique_entries)
         self._step_indices: dict[str, tuple[dict[str, int], dict[str, int]]] = {}
+        self._has_cycle: dict[str, bool] = {}
+        self._depth: dict[str, int | None] = {}
+        self._ancestors: dict[str, tuple[str, ...] | None] = {}
+        self._precompute_lineage()
+
+    def _precompute_lineage(self) -> None:
+        """Compute ``_has_cycle`` and ``_depth`` in ``O(N)`` via iterative 3-color walks."""
+        # 0 = unvisited, 1 = active path, 2 = finalized
+        state: dict[str, int] = {}
+        for start_entry in self._entries:
+            start_id = start_entry.trajectory_id
+            if state.get(start_id, 0) == 2:
+                continue
+
+            path: list[str] = []
+            curr_id: str | None = start_id
+            while curr_id is not None and state.get(curr_id, 0) == 0:
+                state[curr_id] = 1
+                path.append(curr_id)
+                parent_id = self._by_id[curr_id].trajectory.parent_trajectory_id
+                curr_id = parent_id if parent_id is not None and parent_id in self._by_id else None
+
+            if curr_id is not None and (state.get(curr_id) == 1 or self._has_cycle[curr_id]):
+                for node_id in path:
+                    self._has_cycle[node_id] = True
+                    self._depth[node_id] = None
+                    self._ancestors[node_id] = None
+                    state[node_id] = 2
+                continue
+
+            base_depth: int | None
+            if curr_id is not None:
+                base_depth = self._depth[curr_id]
+            else:
+                top_traj = self._by_id[path[-1]].trajectory
+                if top_traj.parent_trajectory_id is None:
+                    base_depth = -1
+                elif top_traj.ancestor_trajectory_ids is not None:
+                    base_depth = len(top_traj.ancestor_trajectory_ids) - 1
+                else:
+                    base_depth = None
+
+            running_depth = base_depth
+            for node_id in reversed(path):
+                self._has_cycle[node_id] = False
+                if running_depth is not None:
+                    running_depth += 1
+                self._depth[node_id] = running_depth
+                state[node_id] = 2
+
+    def _topological_order(self) -> list[TrajectoryWithSteps]:
+        """Return indexed entries parents-first (BFS), with cyclic entries last in doc order."""
+        queue: deque[TrajectoryWithSteps] = deque(
+            entry
+            for entry in self._entries
+            if (
+                entry.trajectory.parent_trajectory_id is None
+                or entry.trajectory.parent_trajectory_id not in self._by_id
+            )
+        )
+        ordered: list[TrajectoryWithSteps] = []
+        seen: set[str] = set()
+        while queue:
+            current = queue.popleft()
+            tid = current.trajectory_id
+            if tid in seen:
+                continue
+            seen.add(tid)
+            ordered.append(current)
+            for child in self._children.get(tid, ()):
+                if child.trajectory_id not in seen:
+                    queue.append(child)
+        if len(ordered) < len(self._entries):
+            for entry in self._entries:
+                if entry.trajectory_id not in seen:
+                    ordered.append(entry)
+        return ordered
 
     @classmethod
     def from_document(cls, doc: AtifTrajectoriesDocument) -> TreeIndex:
@@ -595,48 +705,65 @@ class TreeIndex:
         """Return direct in-file child trajectories whose ``parent_trajectory_id`` matches."""
         return list(self._children.get(trajectory_id, ()))
 
-    def _walk_ancestry(self, trajectory_id: str) -> tuple[list[str] | None, bool]:
-        """Return ``(root_to_parent_ids_or_none, hit_cycle)`` in ``O(depth)`` time."""
-        entry = self._by_id.get(trajectory_id)
-        if entry is None:
-            return None, False
-
-        visited: set[str] = {trajectory_id}
-        reversed_ancestors: list[str] = []
-        parent_id = entry.trajectory.parent_trajectory_id
-
-        while parent_id is not None:
-            if parent_id in visited:
-                return None, True
-            parent_entry = self._by_id.get(parent_id)
-            if parent_entry is None:
-                return None, False
-            visited.add(parent_id)
-            reversed_ancestors.append(parent_id)
-            parent_id = parent_entry.trajectory.parent_trajectory_id
-
-        reversed_ancestors.reverse()
-        return reversed_ancestors, False
-
     def has_cycle(self, trajectory_id: str) -> bool:
         """Return ``True`` if walking ``parent_trajectory_id`` from ``trajectory_id`` cycles."""
-        _, hit_cycle = self._walk_ancestry(trajectory_id)
-        return hit_cycle
+        return self._has_cycle.get(trajectory_id, False)
 
     def ancestors_of(self, trajectory_id: str) -> list[str] | None:
         """Return ``[root_id, ..., parent_id]``, ``[]`` for roots, or ``None`` if incomplete/cyclic.
 
-        Returns ``None`` when ``trajectory_id`` is absent from the index, when any ancestor
-        along its ``parent_trajectory_id`` chain is missing from the file, or when a cycle
-        is encountered.
+        When the ``parent_trajectory_id`` chain leaves the file at an in-file anchor whose
+        ``ancestor_trajectory_ids`` is populated, extends that anchor prefix for descendants.
+        Returns ``None`` when ``trajectory_id`` is absent from the index, when the external-parent
+        anchor has ``ancestor_trajectory_ids is None``, or when a cycle is encountered.
         """
-        ancestors, _ = self._walk_ancestry(trajectory_id)
-        return ancestors
+        if trajectory_id not in self._by_id:
+            return None
+        if trajectory_id in self._ancestors:
+            cached = self._ancestors[trajectory_id]
+            return list(cached) if cached is not None else None
+        if self._depth.get(trajectory_id) is None:
+            self._ancestors[trajectory_id] = None
+            return None
+
+        chain: list[str] = []
+        curr_id: str | None = trajectory_id
+        base_ancestors: tuple[str, ...] = ()
+        while curr_id is not None:
+            if curr_id in self._ancestors:
+                cached_curr = self._ancestors[curr_id]
+                if cached_curr is None:
+                    for nid in chain:
+                        self._ancestors[nid] = None
+                    return None
+                base_ancestors = (*cached_curr, curr_id)
+                break
+            chain.append(curr_id)
+            traj = self._by_id[curr_id].trajectory
+            parent_id = traj.parent_trajectory_id
+            if parent_id is None:
+                base_ancestors = ()
+                break
+            if parent_id not in self._by_id:
+                anchor = traj.ancestor_trajectory_ids
+                if anchor is None:
+                    for nid in chain:
+                        self._ancestors[nid] = None
+                    return None
+                base_ancestors = tuple(anchor)
+                break
+            curr_id = parent_id
+
+        running = base_ancestors
+        for nid in reversed(chain):
+            self._ancestors[nid] = running
+            running = (*running, nid)
+        result = self._ancestors[trajectory_id]
+        return list(result) if result is not None else None
 
     def depth_of(self, trajectory_id: str) -> int | None:
-        """Return 0-based tree depth, or ``None`` if ancestry leaves the file or hits a cycle."""
-        ancestors = self.ancestors_of(trajectory_id)
-        return len(ancestors) if ancestors is not None else None
+        """Return 0-based tree depth, or ``None`` if ancestry is incomplete or hits a cycle."""
+        return self._depth.get(trajectory_id)
 
     def _effective_step_maps(
         self, trajectory_id: str, *, max_depth: int = DEFAULT_MAX_DELTA_DEPTH
@@ -674,52 +801,7 @@ class TreeIndex:
     def _resolve_delta_steps_shallow(
         self, trajectory_id: str, *, max_depth: int = DEFAULT_MAX_DELTA_DEPTH
     ) -> list[Step]:
-        if max_depth <= 0:
-            raise ValueError("max_depth must be positive")
-        if trajectory_id not in self._by_id:
-            raise KeyError(f"Trajectory not found: {trajectory_id!r}")
-
-        chain: list[tuple[TrajectoryWithSteps, int | None]] = []
-        visited: set[str] = set()
-        current_id = trajectory_id
-
-        while True:
-            if current_id in visited:
-                raise ValueError(
-                    f"Cycle detected in parent_trajectory_id chain involving {current_id!r}"
-                )
-            if len(chain) >= max_depth:
-                raise ValueError(f"Delta parent chain depth exceeds max_depth ({max_depth})")
-            visited.add(current_id)
-
-            current = self._by_id[current_id]
-            traj = current.trajectory
-            if traj.parent_steps_excluded is not True:
-                chain.append((current, None))
-                break
-
-            parent_id = traj.parent_trajectory_id
-            if parent_id is None or parent_id not in self._by_id:
-                raise KeyError(
-                    f"Delta parent trajectory {parent_id!r} required by {current_id!r} not found"
-                )
-            if current.steps:
-                prefix_end = current.steps[0].step_id - 1
-            elif traj.first_step_id is not None:
-                prefix_end = traj.first_step_id - 1
-            else:
-                prefix_end = traj.parent_step_id or 0
-            chain.append((current, prefix_end))
-            current_id = parent_id
-
-        resolved: list[Step] = []
-        for bundle, prefix_end in reversed(chain):
-            if prefix_end is None:
-                resolved = list(bundle.steps)
-            else:
-                resolved = [step for step in resolved if step.step_id <= prefix_end]
-                resolved.extend(bundle.steps)
-        return resolved
+        return _resolve_delta_steps_shallow(self._by_id, trajectory_id, max_depth=max_depth)
 
     def resolve_delta_steps(
         self,
@@ -818,10 +900,8 @@ def _hydrate_entry_in_place(
     traj.step_count = len(steps)
     traj.first_step_id = steps[0].step_id if steps else None
 
-    # 3. Purely derived compaction step_id_start / step_id_end from event_id_* when resolvable.
-    _resolve_compaction_ranges(entry, tree=tree)
-
-    # 4. In-file lineage indices (cycle-safe; preserves uncomputable external-parent fields).
+    # 3. In-file lineage indices (cycle-safe; preserves uncomputable external-parent fields and
+    #    external child_trajectory_ids; runs before compaction so parent_step_id is finalized).
     tid = entry.trajectory_id
     parent_id = traj.parent_trajectory_id
     if tree is None:
@@ -846,7 +926,7 @@ def _hydrate_entry_in_place(
             else:
                 ancestors = None
 
-            if ancestors is not None:
+            if ancestors is not None and (parent_id is None or parent_id in tree):
                 traj.ancestor_trajectory_ids = list(ancestors)
                 traj.trajectory_depth = len(ancestors)
 
@@ -865,6 +945,7 @@ def _hydrate_entry_in_place(
                 for child in tree.children_of(tid)
                 if child.trajectory_id != tid and not tree.has_cycle(child.trajectory_id)
             ]
+            in_file_child_ids: list[str] = []
             if direct_children:
 
                 def _child_sort_key(child: TrajectoryWithSteps) -> tuple[int, int, int]:
@@ -877,9 +958,27 @@ def _hydrate_entry_in_place(
                     return (1, 0, order_idx)
 
                 sorted_children = sorted(direct_children, key=_child_sort_key)
-                traj.child_trajectory_ids = [child.trajectory_id for child in sorted_children]
+                in_file_child_ids = [child.trajectory_id for child in sorted_children]
+
+            external_child_ids: list[str] = []
+            seen_external: set[str] = set()
+            for existing_cid in traj.child_trajectory_ids:
+                if (
+                    existing_cid != tid
+                    and existing_cid not in tree
+                    and existing_cid not in seen_external
+                ):
+                    seen_external.add(existing_cid)
+                    external_child_ids.append(existing_cid)
+
+            combined_children = [*in_file_child_ids, *external_child_ids]
+            if combined_children:
+                traj.child_trajectory_ids = combined_children
             else:
                 _clear_default_list(traj, "child_trajectory_ids")
+
+    # 4. Purely derived compaction step_id_start / step_id_end from event_id_* when resolvable.
+    _resolve_compaction_ranges(entry, tree=tree)
 
     # 5. Fill-if-absent (recompute=False) vs overwrite (recompute=True): status, times, metrics.
     if recompute or traj.status is None:
@@ -894,11 +993,13 @@ def _hydrate_entry_in_place(
         traj.end_time = derived_end
 
     if recompute or traj.final_metrics is None:
-        traj.final_metrics = _compute_final_metrics(
+        derived_metrics = _compute_final_metrics(
             steps,
             start_time=traj.start_time,
             end_time=traj.end_time,
         )
+        if derived_metrics is not None:
+            traj.final_metrics = derived_metrics
 
 
 def _project_manifest_trajectory(entry: TrajectoryWithSteps) -> ManifestTrajectoryRecord:
@@ -973,7 +1074,8 @@ def hydrate_trajectory(
             while non-root lineage fields and ``child_trajectory_ids`` are preserved verbatim.
         recompute: When ``False`` (default), fill ``status``, ``start_time``, ``end_time``, and
             ``final_metrics`` only when absent. When ``True``, overwrite those fields from the
-            trajectory's steps (still preserving timestamps when no step/action timestamps exist).
+            trajectory's steps while preserving existing explicit ``start_time``, ``end_time``,
+            and ``final_metrics`` when no timestamps or metric-bearing steps/actions exist.
     """
     if not isinstance(entry, TrajectoryWithSteps):
         raise TypeError(f"Expected TrajectoryWithSteps, got {type(entry).__name__}")
@@ -994,6 +1096,15 @@ def hydrate(
     presence, interleaved ``_record_order``, ``extensions``, and ``unknown_records``.
     Never mutates ``doc`` or shares mutable sub-objects between input and output, across
     trajectories, or between body records and ``meta.manifest``.
+
+    Args:
+        doc: Source consolidated trajectories document. Never mutated.
+        recompute: When ``False`` (default), fills ``Trajectory.{status, start_time, end_time,
+            final_metrics}`` and ``Session.{start_time, end_time, final_metrics}`` only when
+            absent. When ``True``, overwrites those fields from serialized steps/actions (native
+            steps only for ``Session``) while preserving existing explicit ``start_time``,
+            ``end_time``, and ``final_metrics`` when no timestamps or metric-bearing
+            steps/actions exist to derive replacements from.
     """
     if not isinstance(doc, AtifTrajectoriesDocument):
         raise TypeError(f"Expected AtifTrajectoriesDocument, got {type(doc).__name__}")
@@ -1031,10 +1142,16 @@ def hydrate(
         new_unknown.append(new_unk)
         unk_map[id(old_unk)] = (old_unk, new_unk)
 
-    # Build the lineage index over the cloned trajectories and hydrate each trajectory.
+    # Build the lineage index over the cloned trajectories and hydrate parents-first so zero-step
+    # Delta parents finalize `parent_step_id` before any descendant caches `_effective_step_maps`.
     tree = TreeIndex(new_trajectories)
-    for entry in new_trajectories:
+    hydrated_entry_ids: set[int] = set()
+    for entry in tree._topological_order():
         _hydrate_entry_in_place(entry, tree=tree, recompute=recompute)
+        hydrated_entry_ids.add(id(entry))
+    for entry in new_trajectories:
+        if id(entry) not in hydrated_entry_ids:
+            _hydrate_entry_in_place(entry, tree=tree, recompute=recompute)
 
     # Hydrate existing SessionRecords over native steps (`original_trajectory_id is None`) only.
     trajs_by_session: dict[str, list[TrajectoryWithSteps]] = {}
@@ -1083,11 +1200,13 @@ def hydrate(
             session.end_time = best_end
 
         if recompute or session.final_metrics is None:
-            session.final_metrics = _compute_final_metrics(
+            derived_session_metrics = _compute_final_metrics(
                 native_steps,
                 start_time=session.start_time,
                 end_time=session.end_time,
             )
+            if derived_session_metrics is not None:
+                session.final_metrics = derived_session_metrics
 
     # Always rebuild meta.manifest from the hydrated body records (unaliased copies).
     new_meta.manifest = _build_manifest(new_sessions, new_trajectories)

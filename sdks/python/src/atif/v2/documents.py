@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -27,6 +27,78 @@ DEFAULT_MAX_DELTA_DEPTH = 256
 def _copy_step(step: Step) -> Step:
     """Return a deep, unaliased copy of ``step`` preserving ``model_fields_set`` and extras."""
     return step.model_copy(deep=True)
+
+
+def _resolve_delta_steps_shallow(
+    by_id: Mapping[str, TrajectoryWithSteps],
+    trajectory_id: str,
+    *,
+    max_depth: int = DEFAULT_MAX_DELTA_DEPTH,
+) -> list[Step]:
+    """Iteratively assemble uncopied effective ``Step`` references for ``trajectory_id``."""
+    if max_depth <= 0:
+        raise ValueError("max_depth must be positive")
+    if trajectory_id not in by_id:
+        raise KeyError(f"Trajectory not found: {trajectory_id!r}")
+
+    chain: list[tuple[TrajectoryWithSteps, int | None]] = []
+    visited: set[str] = set()
+    current_id = trajectory_id
+
+    while True:
+        if current_id in visited:
+            raise ValueError(
+                f"Cycle detected in parent_trajectory_id chain involving {current_id!r}"
+            )
+        if len(chain) >= max_depth:
+            raise ValueError(f"Delta parent chain depth exceeds max_depth ({max_depth})")
+        visited.add(current_id)
+
+        current = by_id[current_id]
+        traj = current.trajectory
+        if traj.parent_steps_excluded is not True:
+            chain.append((current, None))
+            break
+
+        parent_id = traj.parent_trajectory_id
+        if parent_id is None or parent_id not in by_id:
+            raise KeyError(
+                f"Delta parent trajectory {parent_id!r} required by {current_id!r} not found"
+            )
+        if current.steps:
+            prefix_end = current.steps[0].step_id - 1
+        elif traj.first_step_id is not None:
+            prefix_end = traj.first_step_id - 1
+        else:
+            prefix_end = traj.parent_step_id or 0
+        chain.append((current, prefix_end))
+        current_id = parent_id
+
+    resolved: list[Step] = []
+    for bundle, prefix_end in reversed(chain):
+        if prefix_end is None:
+            resolved = list(bundle.steps)
+        else:
+            if prefix_end < 0:
+                raise ValueError(
+                    f"Delta trajectory {bundle.trajectory_id!r} requires invalid negative "
+                    f"inherited prefix length ({prefix_end})."
+                )
+            prefix = [step for step in resolved if step.step_id <= prefix_end]
+            if len(prefix) != prefix_end or any(
+                step.step_id != idx + 1 for idx, step in enumerate(prefix)
+            ):
+                actual_ids = [step.step_id for step in prefix]
+                missing = sorted(set(range(1, prefix_end + 1)) - set(actual_ids))
+                raise ValueError(
+                    f"Delta trajectory {bundle.trajectory_id!r} requires contiguous "
+                    f"inherited steps 1..{prefix_end} from parent "
+                    f"{bundle.trajectory.parent_trajectory_id!r}, but parent chain is "
+                    f"missing step_id(s) {missing} (found {actual_ids})."
+                )
+            resolved = prefix
+            resolved.extend(bundle.steps)
+    return resolved
 
 
 def _same_object_sequence(live: Sequence[Any], recorded: Sequence[Any]) -> bool:
@@ -121,7 +193,6 @@ class TrajectoryWithSteps(BaseModel):
     def __eq__(self, other: object) -> bool:
         if type(self) is not type(other):
             return NotImplemented
-        assert isinstance(other, TrajectoryWithSteps)
         return (
             self.type == other.type
             and self.session_id == other.session_id
@@ -271,70 +342,8 @@ class AtifTrajectoriesDocument(BaseModel):
             ValueError: If a cycle is detected, Delta chain depth exceeds ``max_depth``, or the
                 parent chain does not supply contiguous inherited steps ``1..prefix_end``.
         """
-        if max_depth <= 0:
-            raise ValueError("max_depth must be positive")
         by_id = {item.trajectory_id: item for item in self.trajectories}
-        if trajectory_id not in by_id:
-            raise KeyError(f"Trajectory not found: {trajectory_id!r}")
-
-        chain: list[tuple[TrajectoryWithSteps, int | None]] = []
-        visited: set[str] = set()
-        current_id = trajectory_id
-
-        while True:
-            if current_id in visited:
-                raise ValueError(
-                    f"Cycle detected in parent_trajectory_id chain involving {current_id!r}"
-                )
-            if len(chain) >= max_depth:
-                raise ValueError(f"Delta parent chain depth exceeds max_depth ({max_depth})")
-            visited.add(current_id)
-
-            current = by_id[current_id]
-            traj = current.trajectory
-            if traj.parent_steps_excluded is not True:
-                chain.append((current, None))
-                break
-
-            parent_id = traj.parent_trajectory_id
-            if parent_id is None or parent_id not in by_id:
-                raise KeyError(
-                    f"Delta parent trajectory {parent_id!r} required by {current_id!r} not found"
-                )
-            if current.steps:
-                prefix_end = current.steps[0].step_id - 1
-            elif traj.first_step_id is not None:
-                prefix_end = traj.first_step_id - 1
-            else:
-                prefix_end = traj.parent_step_id or 0
-            chain.append((current, prefix_end))
-            current_id = parent_id
-
-        resolved: list[Step] = []
-        for bundle, prefix_end in reversed(chain):
-            if prefix_end is None:
-                resolved = list(bundle.steps)
-            else:
-                if prefix_end < 0:
-                    raise ValueError(
-                        f"Delta trajectory {bundle.trajectory_id!r} requires invalid negative "
-                        f"inherited prefix length ({prefix_end})."
-                    )
-                prefix = [step for step in resolved if step.step_id <= prefix_end]
-                if len(prefix) != prefix_end or any(
-                    step.step_id != idx + 1 for idx, step in enumerate(prefix)
-                ):
-                    actual_ids = [step.step_id for step in prefix]
-                    missing = sorted(set(range(1, prefix_end + 1)) - set(actual_ids))
-                    raise ValueError(
-                        f"Delta trajectory {bundle.trajectory_id!r} requires contiguous "
-                        f"inherited steps 1..{prefix_end} from parent "
-                        f"{bundle.trajectory.parent_trajectory_id!r}, but parent chain is "
-                        f"missing step_id(s) {missing} (found {actual_ids})."
-                    )
-                resolved = prefix
-                resolved.extend(bundle.steps)
-
+        resolved = _resolve_delta_steps_shallow(by_id, trajectory_id, max_depth=max_depth)
         return [_copy_step(step) for step in resolved]
 
     def _can_replay_order(self) -> bool:
@@ -361,9 +370,17 @@ class AtifTrajectoriesDocument(BaseModel):
         return _is_subseq_plus_tail(self.unknown_records, recorded_unks)
 
     def _logical_record_order(self) -> list[tuple[str, Any]]:
-        """Encode replayable ``_record_order`` via positional indices (``O(N)``, address-free)."""
+        """Encode effective emission order via positional indices (``O(N)``, address-free)."""
         if not self._can_replay_order():
-            return []
+            out: list[tuple[str, Any]] = [("session", i) for i in range(len(self.sessions))]
+            for ti, item in enumerate(self.trajectories):
+                out.append(("trajectory", ti))
+                for si in range(len(item.steps)):
+                    out.append(("step", (ti, si)))
+            out.extend(("extension", i) for i in range(len(self.extensions)))
+            out.extend(("unknown", i) for i in range(len(self.unknown_records)))
+            return out
+
         sess_idx = {id(s): i for i, s in enumerate(self.sessions)}
         traj_idx = {id(t): i for i, t in enumerate(self.trajectories)}
         step_idx = {
@@ -373,32 +390,50 @@ class AtifTrajectoriesDocument(BaseModel):
         }
         ext_idx = {id(e): i for i, e in enumerate(self.extensions)}
         unk_idx = {id(u): i for i, u in enumerate(self.unknown_records)}
-        out: list[tuple[str, Any]] = []
+        emitted: set[int] = set()
+        out = []
         for kind, obj in self._record_order:
-            if kind == "session":
-                out.append(("session", sess_idx[id(obj)]))
-            elif kind == "trajectory":
-                out.append(("trajectory", traj_idx[id(obj)]))
-            elif kind == "step":
+            if kind == "step":
                 tws, step = obj
-                out.append(("step", step_idx[(id(tws), id(step))]))
-            elif kind == "extension" and id(obj) in ext_idx:
-                out.append(("extension", ext_idx[id(obj)]))
-            elif kind == "unknown" and id(obj) in unk_idx:
-                out.append(("unknown", unk_idx[id(obj)]))
+                sid = id(step)
+                if sid not in emitted:
+                    out.append(("step", step_idx[(id(tws), sid)]))
+                    emitted.add(sid)
+                continue
+
+            obj_id = id(obj)
+            if obj_id in emitted:
+                continue
+            if kind == "session":
+                out.append(("session", sess_idx[obj_id]))
+                emitted.add(obj_id)
+            elif kind == "trajectory":
+                out.append(("trajectory", traj_idx[obj_id]))
+                emitted.add(obj_id)
+            elif kind == "extension" and obj_id in ext_idx:
+                out.append(("extension", ext_idx[obj_id]))
+                emitted.add(obj_id)
+            elif kind == "unknown" and obj_id in unk_idx:
+                out.append(("unknown", unk_idx[obj_id]))
+                emitted.add(obj_id)
+
+        for i, ext in enumerate(self.extensions):
+            if id(ext) not in emitted:
+                out.append(("extension", i))
+        for i, unk in enumerate(self.unknown_records):
+            if id(unk) not in emitted:
+                out.append(("unknown", i))
         return out
 
     def __eq__(self, other: object) -> bool:
         if type(self) is not type(other):
             return NotImplemented
-        assert isinstance(other, AtifTrajectoriesDocument)
         return (
             self.meta == other.meta
             and self.sessions == other.sessions
             and self.trajectories == other.trajectories
             and self.extensions == other.extensions
             and self.unknown_records == other.unknown_records
-            and self._origin == other._origin
             and self._meta_extra == other._meta_extra
             and self._logical_record_order() == other._logical_record_order()
         )

@@ -317,7 +317,11 @@ def test_parent_trajectory_id_cycles_terminate_and_preserve_ancestry() -> None:
 
 
 def test_deep_canonical_multi_nesting_500_levels_no_recursion_error() -> None:
-    """500-level nested ``CanonicalMultiAction`` hydrates and copies without ``RecursionError``."""
+    """Iterative cloning and depth-64 canonical walking handle 500-level ``multi`` trees.
+
+    Valid wire files cap ``CanonicalMultiAction`` nesting at 64; Pydantic serialization
+    (``dumps()``) and recursive ``BaseModel.__eq__`` remain bounded by Pydantic's recursion limit.
+    """
     leaf = CanonicalAction(shell_command=CanonicalShellCommand(command="echo deep"))
     cur = leaf
     depth_count = 500
@@ -1121,3 +1125,373 @@ def test_tree_index_api_delta_resolution_and_type_errors() -> None:
         hydrate(cast(Any, "not-a-doc"))
     with pytest.raises(TypeError, match="TrajectoryWithSteps"):
         hydrate_trajectory(cast(Any, "not-an-entry"))
+
+
+def test_interleaved_zero_step_delta_parent_hydrates_in_one_pass_and_is_idempotent() -> None:
+    """B1 regression: child appearing before zero-step Delta parent resolves on pass 1."""
+    q_root = TrajectoryWithSteps(
+        trajectory_id="Q",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(step_id=1, event_ids=["e1"], source="user"),
+            Step(step_id=2, event_ids=["e2"], source="agent", stop_reason="completed"),
+        ],
+    )
+    # X appears BEFORE its parent P, which is a 0-step Delta child of Q.
+    x_child = TrajectoryWithSteps(
+        trajectory_id="X",
+        trajectory=Trajectory(
+            parent_trajectory_id="P",
+            parent_event_id="e1",
+            agent=AgentMetadata(name="demo"),
+        ),
+        steps=[Step(step_id=1, event_ids=["e3"], source="agent", stop_reason="completed")],
+    )
+    p_delta = TrajectoryWithSteps(
+        trajectory_id="P",
+        trajectory=Trajectory(
+            parent_trajectory_id="Q",
+            parent_steps_excluded=True,
+            parent_event_id="e2",
+            agent=AgentMetadata(name="demo"),
+        ),
+        steps=[],
+    )
+    doc = _make_doc([q_root, x_child, p_delta])
+    raw_bytes = atif.dumps(doc)
+    assert atif.validate_bytes(raw_bytes, format="v2_trajectories") == []
+
+    h1 = hydrate(doc)
+    h2 = hydrate(h1)
+
+    got_p = h1.get_trajectory("P")
+    got_x = h1.get_trajectory("X")
+    assert got_p is not None and got_p.trajectory.parent_step_id == 2
+    assert got_x is not None and got_x.trajectory.parent_step_id == 1
+    assert h1 == h2
+    assert atif.dumps(h1) == atif.dumps(h2)
+    assert atif.validate_bytes(atif.dumps(h1), format="v2_trajectories") == []
+
+    # Also verify reverse-ordered Delta compaction referencing omitted ancestor events via P.
+    x_comp = TrajectoryWithSteps(
+        trajectory_id="X-comp",
+        trajectory=Trajectory(
+            parent_trajectory_id="P",
+            parent_steps_excluded=True,
+            parent_event_id="e2",
+            agent=AgentMetadata(name="demo"),
+        ),
+        steps=[
+            Step(
+                step_id=3,
+                event_ids=["e4"],
+                source="system",
+                compaction=CompactionInfo(
+                    trigger="limit",
+                    boundary="replace",
+                    event_id_start="e1",
+                    event_id_end="e4",
+                ),
+            )
+        ],
+    )
+    comp_doc = _make_doc([q_root, x_comp, p_delta])
+    ch1 = hydrate(comp_doc)
+    ch2 = hydrate(ch1)
+    got_xc = ch1.get_trajectory("X-comp")
+    assert got_xc is not None
+    assert got_xc.trajectory.parent_step_id == 2
+    assert got_xc.steps[0].compaction is not None
+    assert got_xc.steps[0].compaction.step_id_start == 1
+    assert got_xc.steps[0].compaction.step_id_end == 3
+    assert ch1 == ch2
+    assert atif.dumps(ch1) == atif.dumps(ch2)
+
+
+def test_preserves_external_child_trajectory_ids_after_sorted_in_file_children() -> None:
+    """External ``child_trajectory_ids`` stay deduplicated in order after in-file children."""
+    root = TrajectoryWithSteps(
+        trajectory_id="root",
+        trajectory=Trajectory(
+            agent=AgentMetadata(name="demo"),
+            child_trajectory_ids=[
+                "ext-2",
+                "in-late",
+                "ext-1",
+                "ext-2",
+                "other-root",  # in-file non-child must be dropped
+                "root",  # self ID must be dropped
+            ],
+        ),
+        steps=[Step(step_id=1, source="user")],
+    )
+    other_root = TrajectoryWithSteps(
+        trajectory_id="other-root",
+        trajectory=Trajectory(
+            agent=AgentMetadata(name="demo"),
+            child_trajectory_ids=["ext-only"],
+        ),
+        steps=[Step(step_id=1, source="user")],
+    )
+    in_late = TrajectoryWithSteps(
+        trajectory_id="in-late",
+        trajectory=Trajectory(parent_trajectory_id="root", agent=AgentMetadata(name="demo")),
+        steps=[Step(step_id=1, source="agent", start_time="2026-10-30T12:00:05Z")],
+    )
+    in_early = TrajectoryWithSteps(
+        trajectory_id="in-early",
+        trajectory=Trajectory(parent_trajectory_id="root", agent=AgentMetadata(name="demo")),
+        steps=[Step(step_id=1, source="agent", start_time="2026-10-30T12:00:01Z")],
+    )
+    h1 = hydrate(_make_doc([root, other_root, in_late, in_early]))
+    got_root = h1.get_trajectory("root")
+    got_other = h1.get_trajectory("other-root")
+    assert got_root is not None
+    assert got_root.trajectory.child_trajectory_ids == ["in-early", "in-late", "ext-2", "ext-1"]
+    assert got_other is not None
+    assert got_other.trajectory.child_trajectory_ids == ["ext-only"]
+    assert hydrate(h1) == h1
+
+
+def test_extends_partial_in_file_ancestry_from_external_parent_anchor() -> None:
+    """Descendants of an external-parent anchor extend its ``ancestor_trajectory_ids``."""
+    # Place leaf before mid to verify order independence.
+    leaf = TrajectoryWithSteps(
+        trajectory_id="leaf",
+        trajectory=Trajectory(parent_trajectory_id="mid", agent=AgentMetadata(name="demo")),
+        steps=[Step(step_id=1, source="agent", stop_reason="completed")],
+    )
+    mid = TrajectoryWithSteps(
+        trajectory_id="mid",
+        trajectory=Trajectory(
+            parent_trajectory_id="ext",
+            ancestor_trajectory_ids=["ext"],
+            trajectory_depth=9,  # anchor's own pre-existing depth stays verbatim
+            agent=AgentMetadata(name="demo"),
+        ),
+        steps=[Step(step_id=1, source="agent", stop_reason="completed")],
+    )
+    grandleaf = TrajectoryWithSteps(
+        trajectory_id="grandleaf",
+        trajectory=Trajectory(parent_trajectory_id="leaf", agent=AgentMetadata(name="demo")),
+        steps=[Step(step_id=1, source="agent", stop_reason="completed")],
+    )
+    # Anchor without ancestor_trajectory_ids (None) -> descendants preserve existing values.
+    unanchored = TrajectoryWithSteps(
+        trajectory_id="unanchored",
+        trajectory=Trajectory(parent_trajectory_id="ext-none", agent=AgentMetadata(name="demo")),
+        steps=[Step(step_id=1, source="agent", stop_reason="completed")],
+    )
+    unanchored_leaf = TrajectoryWithSteps(
+        trajectory_id="unanchored-leaf",
+        trajectory=Trajectory(
+            parent_trajectory_id="unanchored",
+            ancestor_trajectory_ids=["keep-me"],
+            trajectory_depth=4,
+            agent=AgentMetadata(name="demo"),
+        ),
+        steps=[Step(step_id=1, source="agent", stop_reason="completed")],
+    )
+    hydrated = hydrate(_make_doc([leaf, mid, grandleaf, unanchored, unanchored_leaf]))
+    got_mid = hydrated.get_trajectory("mid")
+    got_leaf = hydrated.get_trajectory("leaf")
+    got_grandleaf = hydrated.get_trajectory("grandleaf")
+    got_un_leaf = hydrated.get_trajectory("unanchored-leaf")
+    assert got_mid is not None
+    assert got_mid.trajectory.ancestor_trajectory_ids == ["ext"]
+    assert got_mid.trajectory.trajectory_depth == 9
+    assert got_leaf is not None
+    assert got_leaf.trajectory.ancestor_trajectory_ids == ["ext", "mid"]
+    assert got_leaf.trajectory.trajectory_depth == 2
+    assert got_grandleaf is not None
+    assert got_grandleaf.trajectory.ancestor_trajectory_ids == ["ext", "mid", "leaf"]
+    assert got_grandleaf.trajectory.trajectory_depth == 3
+    assert got_un_leaf is not None
+    assert got_un_leaf.trajectory.ancestor_trajectory_ids == ["keep-me"]
+    assert got_un_leaf.trajectory.trajectory_depth == 4
+
+
+def test_recompute_true_preserves_explicit_final_metrics_without_step_metrics() -> None:
+    """``recompute=True`` keeps existing ``final_metrics`` when no metric-bearing steps exist."""
+    preset = FinalMetrics(total_input_tokens=500, total_output_tokens=120, total_steps=1)
+    sess = SessionRecord(
+        session_id="s1",
+        session=Session(
+            title="migrated",
+            start_time="2026-10-30T08:00:00Z",
+            end_time="2026-10-30T08:01:00Z",
+            final_metrics=preset,
+        ),
+    )
+    entry = TrajectoryWithSteps(
+        session_id="s1",
+        trajectory_id="t1",
+        trajectory=Trajectory(
+            agent=AgentMetadata(name="demo"),
+            start_time="2026-10-30T08:00:00Z",
+            end_time="2026-10-30T08:01:00Z",
+            final_metrics=preset,
+        ),
+        steps=[Step(step_id=1, source="user", content=[ContentPart(type="text", text="hi")])],
+    )
+    out = hydrate(_make_doc([entry], sessions=[sess]), recompute=True)
+    assert out.trajectories[0].trajectory.final_metrics == preset
+    assert out.sessions[0].session.final_metrics == preset
+
+
+def test_preserves_forward_compat_unknown_types_and_document_mime_types() -> None:
+    """Never overwrites unknown ``type`` discriminators or explicit ``type="document"``."""
+    parts = [
+        # Unknown type with model_extra alongside known fallback text payload.
+        ContentPart(type="hologram", text="alt", hologram={"url": "https://example.com/h"}),
+        # Unknown future media type using `source` without extra keys.
+        ContentPart(
+            type="model3d",
+            source=MediaSource(media_type="model/gltf+json", uri="mesh.glb"),
+        ),
+        # Valid explicit `document` with image/* MIME type (e.g. SVG diagram).
+        ContentPart(
+            type="document",
+            source=MediaSource(media_type="image/svg+xml", uri="diagram.svg"),
+        ),
+        # Empty string discriminator is treated as missing and inferred.
+        ContentPart.model_construct(type="", text="inferred"),
+    ]
+    actions = [
+        Action(
+            action_id="a-unknown",
+            name="click",
+            canonical=CanonicalAction(
+                type="browser_click",
+                browser_click={"selector": "#ok"},
+                file_read=CanonicalFileRead(path="fallback.py"),
+            ),
+        ),
+        Action(
+            action_id="a-empty",
+            name="sh",
+            canonical=CanonicalAction(
+                type="",
+                shell_command=CanonicalShellCommand(command="echo ok"),
+            ),
+        ),
+    ]
+    entry = TrajectoryWithSteps(
+        trajectory_id="t-compat",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[Step(step_id=1, source="agent", content=parts, actions=actions)],
+    )
+    out = hydrate_trajectory(entry)
+    assert [p.type for p in out.steps[0].content] == ["hologram", "model3d", "document", "text"]
+    assert out.steps[0].actions[0].canonical is not None
+    assert out.steps[0].actions[0].canonical.type == "browser_click"
+    assert out.steps[0].actions[1].canonical is not None
+    assert out.steps[0].actions[1].canonical.type == "shell_command"
+
+
+def test_tree_index_memoizes_1000_node_chain() -> None:
+    """1,000-node parent chain resolves ``has_cycle``, ``depth_of``, and ``ancestors_of`` fast."""
+    count = 1000
+    entries = [
+        TrajectoryWithSteps(
+            trajectory_id=f"t-{i}",
+            trajectory=Trajectory(
+                parent_trajectory_id=f"t-{i - 1}" if i > 0 else None,
+                agent=AgentMetadata(name="demo"),
+            ),
+            steps=[],
+        )
+        for i in range(count)
+    ]
+    tree = TreeIndex(list(reversed(entries)))
+    for i in range(count):
+        tid = f"t-{i}"
+        assert tree.has_cycle(tid) is False
+        assert tree.depth_of(tid) == i
+    leaf_ancestors = tree.ancestors_of(f"t-{count - 1}")
+    assert leaf_ancestors is not None
+    assert len(leaf_ancestors) == count - 1
+    assert leaf_ancestors[0] == "t-0"
+    assert leaf_ancestors[-1] == f"t-{count - 2}"
+    # Mutating returned list does not corrupt TreeIndex's internal cache.
+    leaf_ancestors.append("corrupted")
+    assert len(tree.ancestors_of(f"t-{count - 1}") or []) == count - 1
+
+
+def test_document_equality_ignores_origin_and_matches_canonical_emission_order() -> None:
+    """Loaded docs equal identically constructed in-memory docs and ignore ``_origin``."""
+    built = _make_doc(
+        [
+            TrajectoryWithSteps(
+                session_id="s1",
+                trajectory_id="t1",
+                trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+                steps=[
+                    Step(step_id=1, source="user", content=[ContentPart(type="text", text="a")])
+                ],
+            )
+        ],
+        sessions=[SessionRecord(session_id="s1", session=Session(title="S"))],
+        extensions=[
+            ExtensionRecord(extension={"namespace": "com.example.x", "data": {"k": 1}})  # type: ignore[arg-type]
+        ],
+    )
+    loaded = atif.loads(atif.dumps(built), format="v2_trajectories")
+    assert isinstance(loaded, AtifTrajectoriesDocument)
+    loaded._origin = Path("a.atif.jsonl")
+    built._origin = Path("b.atif.jsonl")
+
+    assert atif.dumps(loaded) == atif.dumps(built)
+    assert loaded == built
+    assert built == loaded
+
+    # Appended tail extension on a loaded doc matches freshly reloaded doc.
+    tail_ext = ExtensionRecord(extension={"namespace": "com.example.tail", "data": {"n": 2}})  # type: ignore[arg-type]
+    loaded.extensions.append(tail_ext)
+    reloaded = atif.loads(atif.dumps(loaded), format="v2_trajectories")
+    assert isinstance(reloaded, AtifTrajectoriesDocument)
+    assert loaded == reloaded
+
+    # Genuine interleaved emission order still compares unequal to canonical order.
+    interleaved_lines = [
+        json.dumps(
+            {
+                "type": "meta",
+                "meta": {
+                    "schema_version": "ATIF-v2.0",
+                    "document_type": "trajectories",
+                    "create_time": "2026-10-30T12:00:00Z",
+                },
+            }
+        ),
+        json.dumps({"type": "session", "session_id": "s1", "session": {"title": "S"}}),
+        json.dumps(
+            {
+                "type": "trajectory",
+                "session_id": "s1",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "demo"}},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "extension",
+                "extension": {"namespace": "com.example.x", "data": {"k": 1}},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "step",
+                "session_id": "s1",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 1,
+                    "source": "user",
+                    "content": [{"type": "text", "text": "a"}],
+                },
+            }
+        ),
+    ]
+    interleaved = atif.loads("\n".join(interleaved_lines) + "\n", format="v2_trajectories")
+    assert isinstance(interleaved, AtifTrajectoriesDocument)
+    assert interleaved != built
