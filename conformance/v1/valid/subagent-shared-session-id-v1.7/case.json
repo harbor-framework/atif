@@ -1,0 +1,3 @@
+{
+  "description": "ATIF-v1.7 trajectory where parent and sibling embedded subagents share run-scoped session_id with distinct trajectory_ids."
+}

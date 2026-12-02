@@ -34,7 +34,7 @@ Rather than inventing throwaway model stubs, the Python SDK will be populated in
    - Automatic format detection (`v1.x` JSON vs `v2.0` `events` / `trajectories`).
    - Reference implementation of the 3-phase Stream Consolidation Algorithm (`.atif-e.jsonl` → `.atif.jsonl` / `.atif.tar.zst`).
    - Lossless `upgrade_v1_to_v2` and `downgrade_v2_to_v1` converters.
-   - Automated conformance runner executing every fixture in `conformance/manifest.json`.
+   - Automated conformance runner executing every folder-per-case fixture under `conformance/`.
 
 ### Local Development Commands
 
@@ -79,16 +79,16 @@ The multi-language roadmap in [`sdks/README.md`](https://github.com/harbor-frame
 
 ## Language-Agnostic Conformance Suite
 
-Every SDK, validator, and converter — regardless of implementation language — should test against the shared suite in [`conformance/`](https://github.com/harbor-framework/atif/tree/main/conformance), indexed by `conformance/manifest.json`.
+Every SDK, validator, and converter — regardless of implementation language — should test against the shared folder-per-case suite in [`conformance/`](https://github.com/harbor-framework/atif/tree/main/conformance), backed by the canonical rule registry in `conformance/rules.json`.
 
-Each manifest entry declares `id`, `version` (`"1.x"` | `"2.0"`), `kind`, `path`, `expect_valid`, optional `expected_path`, and `description`:
+Each case lives in `<suite>/<case>/` with a canonical case ID equal to its path relative to `conformance/`, containing `input.<ext>` (plus `expected.atif.jsonl` for consolidation pairs) and optional `case.json` (`description`, `rules`) and `NOTES.md`:
 
-| Conformance Kind | Coverage |
+| Conformance Suite | Coverage |
 | :--- | :--- |
-| **`v1_trajectory`** | Valid and invalid archival ATIF v1.0–v1.8 JSON trajectories (multimodal images, v1.7 embedded subagents, v1.8 audio, missing required fields, non-sequential `step_id`s). |
-| **`v2_events`** | Valid and invalid `.atif-e.jsonl` streams: minimal sessions, `EventBranch` rewinds/root branches, parallel out-of-order tool results, multi-environment + `Action.executor`, canonical `file_write` / `file_delete` digests, `message_send` / `message_read`, blobs/truncation, compaction, plus negative cases (missing line-1 `meta`, invalid `executor`, malformed `Sha256Urn`). |
-| **`v2_trajectories`** | Valid and invalid `.atif.jsonl` documents: single-trajectory standalone runs, multi-trajectory files with `meta.manifest`, `Step.agent_name`, `Step.citations`, `StepMetrics.duration_ms`, top-level `extension` rows, and invalid row/discriminator violations. |
-| **`v2_consolidation`** | Deterministic golden `input.atif-e.jsonl` → `expected.atif.jsonl` pairs (`basic-session`, `branching-rewind`, and `parallel-tools-out-of-order`) verifying Phase 1 DAG linearization, Phase 2 turn folding, and Phase 3 derived fields. |
+| **`v1/{valid,invalid}/`** (`input.json`) | Valid and invalid archival ATIF v1.0–v1.8 JSON trajectories (multimodal images, v1.7 embedded subagents, v1.8 audio, missing required fields, non-sequential `step_id`s). |
+| **`v2/events/{valid,invalid}/`** (`input.atif-e.jsonl`) | Valid and invalid `.atif-e.jsonl` streams: minimal sessions, `EventBranch` rewinds/root branches, parallel out-of-order tool results, multi-environment + `Action.executor`, canonical `file_write` / `file_delete` digests, `message_send` / `message_read`, blobs/truncation, compaction, plus negative cases (missing line-1 `meta`, invalid `executor`, malformed `Sha256Urn`). |
+| **`v2/trajectories/{valid,invalid}/`** (`input.atif.jsonl`) | Valid and invalid `.atif.jsonl` documents: single-trajectory standalone runs, multi-trajectory files with `meta.manifest`, `Step.agent_name`, `Step.citations`, `StepMetrics.duration_ms`, top-level `extension` rows, and invalid row/discriminator violations. |
+| **`v2/consolidation/`** (`input.atif-e.jsonl` → `expected.atif.jsonl`) | Deterministic golden pairs (`basic-session`, `branching-rewind`, and `parallel-tools-out-of-order`) verifying Phase 1 DAG linearization, Phase 2 turn folding, and Phase 3 derived fields. |
 
 ### Running the Reference Validation Scripts
 

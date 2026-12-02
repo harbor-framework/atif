@@ -44,7 +44,7 @@ Describe exact updates required across all synchronized artifacts:
 
 ## 6. Conformance Test Plan
 
-List the valid, invalid, and (if applicable) consolidation golden fixtures to be added to `conformance/` and registered in `conformance/manifest.json`.
+List the valid, invalid, and (if applicable) consolidation golden folder-per-case fixtures (`<suite>/<case>/input.<ext>`, optional `case.json`) to be added to `conformance/` and any new rule slugs to register in `conformance/rules.json`.
 
 ## 7. Security, Privacy, & Operational Considerations
 

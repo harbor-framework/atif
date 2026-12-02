@@ -9,8 +9,10 @@
  * 2. Relative Markdown links inside spec/v2.0/**\/*.md resolve to existing files.
  * 3. JSON Schema Draft 2020-12 meta-validation & compilation of spec/v2.0/schema/*.schema.json.
  * 4. All spec/v2.0/examples/*.jsonl (and spec/v1.8/examples/*.json if present).
- * 5. Every entry in conformance/manifest.json (v1_trajectory, v2_events,
- *    v2_trajectories, and both input + expected of v2_consolidation).
+ * 5. Conformance suite under conformance/: rules.json registry, strict tree hygiene,
+ *    optional case.json metadata, and every discovered folder-per-case fixture
+ *    (v1/valid, v1/invalid, v2/events/{valid,invalid}, v2/trajectories/{valid,invalid},
+ *    and v2/consolidation input + expected pairs).
  */
 
 import fs from 'node:fs';
@@ -1042,7 +1044,7 @@ function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Validate Examples & Conformance Manifest
+// 6. Validate Examples & Conformance Suite
 // ---------------------------------------------------------------------------
 
 function validateExamples(v2) {
@@ -1080,102 +1082,450 @@ function validateExamples(v2) {
   }
 }
 
-function validateConformance(v2) {
-  const manifestPath = path.join(REPO_ROOT, 'conformance', 'manifest.json');
-  if (!fs.existsSync(manifestPath)) {
-    recordFail('conformance/manifest.json', 'Missing conformance manifest');
-    return;
-  }
+const CONFORMANCE_RULE_SLUG_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+const CONFORMANCE_CASE_DIR_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const CONFORMANCE_RULE_CATEGORIES = new Set([
+  'framing',
+  'identity',
+  'ordering',
+  'semantics',
+  'v1',
+  'reader',
+  'consolidation',
+  'migration',
+]);
+const CONFORMANCE_RULE_SEVERITIES = new Set(['ERROR', 'WARNING', 'INFO']);
+const CONFORMANCE_CASE_META_KEYS = new Set(['description', 'rules']);
+const CONFORMANCE_CASE_OPTIONAL_FILES = new Set(['case.json', 'NOTES.md']);
 
-  let manifest;
+const CONFORMANCE_SUITES = [
+  { relDir: 'v1/valid', kind: 'v1_trajectory', expectValid: true, inputFile: 'input.json' },
+  { relDir: 'v1/invalid', kind: 'v1_trajectory', expectValid: false, inputFile: 'input.json' },
+  { relDir: 'v2/events/valid', kind: 'v2_events', expectValid: true, inputFile: 'input.atif-e.jsonl' },
+  { relDir: 'v2/events/invalid', kind: 'v2_events', expectValid: false, inputFile: 'input.atif-e.jsonl' },
+  {
+    relDir: 'v2/trajectories/valid',
+    kind: 'v2_trajectories',
+    expectValid: true,
+    inputFile: 'input.atif.jsonl',
+  },
+  {
+    relDir: 'v2/trajectories/invalid',
+    kind: 'v2_trajectories',
+    expectValid: false,
+    inputFile: 'input.atif.jsonl',
+  },
+  {
+    relDir: 'v2/consolidation',
+    kind: 'v2_consolidation',
+    expectValid: true,
+    inputFile: 'input.atif-e.jsonl',
+    expectedFile: 'expected.atif.jsonl',
+  },
+];
+
+function compareAscii(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function hasExactKeys(obj, expectedKeys) {
+  const keys = Object.keys(obj);
+  return keys.length === expectedKeys.length && expectedKeys.every((k) => Object.hasOwn(obj, k));
+}
+
+function isRealDirectory(dirPath) {
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  } catch (err) {
-    recordFail('conformance/manifest.json', `Invalid JSON: ${err.message}`);
-    return;
+    const stat = fs.lstatSync(dirPath);
+    return !stat.isSymbolicLink() && stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    return !stat.isSymbolicLink() && stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function checkFixedDirectory(dirPath, relLabel, expectedFiles, expectedDirs) {
+  if (!isRealDirectory(dirPath)) {
+    recordFail(relLabel, 'Missing or non-directory path (symlinks are forbidden)');
+    return false;
   }
 
-  if (!Array.isArray(manifest.cases) || manifest.cases.length === 0) {
-    recordFail('conformance/manifest.json', 'manifest.cases must be a non-empty array');
-    return;
-  }
+  const allowedFiles = new Set(expectedFiles);
+  const allowedDirs = new Set(expectedDirs);
+  const seenFiles = new Set();
+  const seenDirs = new Set();
+  const errs = [];
 
-  const seenIds = new Set();
-  for (const tc of manifest.cases) {
-    const label = `conformance[${tc.id}]`;
-    if (!tc.id || seenIds.has(tc.id)) {
-      recordFail(label, 'Missing or duplicate test case id');
-      continue;
-    }
-    seenIds.add(tc.id);
+  const entries = fs
+    .readdirSync(dirPath, { withFileTypes: true })
+    .sort((a, b) => compareAscii(a.name, b.name));
 
-    const fullPath = path.join(REPO_ROOT, 'conformance', tc.path);
-    if (!fs.existsSync(fullPath)) {
-      recordFail(label, `Fixture file not found: conformance/${tc.path}`);
-      continue;
-    }
-
-    if (tc.kind === 'v1_trajectory') {
-      let errs = [];
-      try {
-        const doc = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
-        errs = validateV1Document(doc);
-      } catch (err) {
-        errs = [`Invalid JSON: ${err.message}`];
-      }
-      const isValid = errs.length === 0;
-      if (isValid !== tc.expect_valid) {
-        recordFail(
-          label,
-          tc.expect_valid
-            ? `Expected valid v1 fixture but failed: ${errs.join(' | ')}`
-            : 'Expected invalid v1 fixture to fail, but it passed!'
-        );
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      errs.push(`forbidden symlink "${entry.name}"`);
+    } else if (entry.isFile()) {
+      if (!allowedFiles.has(entry.name)) {
+        errs.push(`unexpected file "${entry.name}"`);
       } else {
-        recordPass();
+        seenFiles.add(entry.name);
       }
-    } else if (tc.kind === 'v2_events' || tc.kind === 'v2_trajectories') {
-      const mode = tc.kind === 'v2_events' ? 'events' : 'trajectories';
-      const errs = validateV2Document(fs.readFileSync(fullPath, 'utf8'), v2.validateRecord, v2.ajv, mode);
-      const isValid = errs.length === 0;
-      if (isValid !== tc.expect_valid) {
-        recordFail(
-          label,
-          tc.expect_valid
-            ? `Expected valid ${mode} fixture but failed: ${errs.join(' | ')}`
-            : `Expected invalid ${mode} fixture to fail, but it passed!`
-        );
+    } else if (entry.isDirectory()) {
+      if (!allowedDirs.has(entry.name)) {
+        errs.push(`unexpected directory "${entry.name}"`);
       } else {
-        recordPass();
-      }
-    } else if (tc.kind === 'v2_consolidation') {
-      const inputErrs = validateV2Document(fs.readFileSync(fullPath, 'utf8'), v2.validateRecord, v2.ajv, 'events');
-      if (inputErrs.length > 0) {
-        recordFail(label, `Invalid consolidation input (${tc.path}): ${inputErrs.join(' | ')}`);
-        continue;
-      }
-      if (!tc.expected_path) {
-        recordFail(label, 'v2_consolidation case missing expected_path');
-        continue;
-      }
-      const expectedFull = path.join(REPO_ROOT, 'conformance', tc.expected_path);
-      if (!fs.existsSync(expectedFull)) {
-        recordFail(label, `Missing consolidation expected_path: conformance/${tc.expected_path}`);
-        continue;
-      }
-      const expErrs = validateV2Document(
-        fs.readFileSync(expectedFull, 'utf8'),
-        v2.validateRecord,
-        v2.ajv,
-        'trajectories'
-      );
-      if (expErrs.length > 0) {
-        recordFail(label, `Invalid consolidation expected (${tc.expected_path}): ${expErrs.join(' | ')}`);
-      } else {
-        recordPass();
+        seenDirs.add(entry.name);
       }
     } else {
-      recordFail(label, `Unknown conformance kind "${tc.kind}"`);
+      errs.push(`unexpected non-regular entry "${entry.name}"`);
+    }
+  }
+
+  for (const name of expectedFiles) {
+    if (!seenFiles.has(name)) {
+      errs.push(`missing required file "${name}"`);
+    }
+  }
+  for (const name of expectedDirs) {
+    if (!seenDirs.has(name)) {
+      errs.push(`missing required directory "${name}"`);
+    }
+  }
+
+  if (errs.length > 0) {
+    recordFail(relLabel, errs.join('; '));
+    return false;
+  }
+  recordPass();
+  return true;
+}
+
+function validateConformanceRules(conformanceDir) {
+  const rulesPath = path.join(conformanceDir, 'rules.json');
+  const label = 'conformance/rules.json';
+  if (!isRealFile(rulesPath)) {
+    recordFail(label, 'Missing or non-regular file conformance/rules.json');
+    return null;
+  }
+
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(rulesPath, 'utf8'));
+  } catch (err) {
+    recordFail(label, `Invalid JSON: ${err.message}`);
+    return null;
+  }
+
+  if (!isPlainObject(doc)) {
+    recordFail(label, 'Expected top-level JSON object');
+    return null;
+  }
+
+  const errs = [];
+  if (!hasExactKeys(doc, ['schema_version', 'rules'])) {
+    errs.push(
+      `Expected exact top-level keys ["schema_version", "rules"], got ${JSON.stringify(Object.keys(doc))}`
+    );
+  }
+  if (doc.schema_version !== '1.0') {
+    errs.push(`schema_version must be "1.0", got ${JSON.stringify(doc.schema_version)}`);
+  }
+  if (!isPlainObject(doc.rules)) {
+    errs.push('rules must be a JSON object');
+    recordFail(label, errs.join('; '));
+    return null;
+  }
+
+  const knownRules = new Set();
+  for (const slug of Object.keys(doc.rules).sort(compareAscii)) {
+    knownRules.add(slug);
+    const rp = `rules[${JSON.stringify(slug)}]`;
+    if (!CONFORMANCE_RULE_SLUG_RE.test(slug)) {
+      errs.push(`${rp}: rule key must match ${CONFORMANCE_RULE_SLUG_RE}`);
+    }
+    const def = doc.rules[slug];
+    if (!isPlainObject(def)) {
+      errs.push(`${rp}: expected JSON object`);
+      continue;
+    }
+    if (!hasExactKeys(def, ['category', 'severities', 'summary'])) {
+      errs.push(
+        `${rp}: expected exact keys ["category", "severities", "summary"], got ${JSON.stringify(Object.keys(def))}`
+      );
+    }
+    if (typeof def.category !== 'string' || !CONFORMANCE_RULE_CATEGORIES.has(def.category)) {
+      errs.push(`${rp}.category: invalid category ${JSON.stringify(def.category)}`);
+    }
+    if (!Array.isArray(def.severities) || def.severities.length === 0) {
+      errs.push(`${rp}.severities: must be a non-empty array`);
+    } else {
+      const seenSev = new Set();
+      for (let i = 0; i < def.severities.length; i += 1) {
+        const sev = def.severities[i];
+        if (typeof sev !== 'string' || !CONFORMANCE_RULE_SEVERITIES.has(sev)) {
+          errs.push(`${rp}.severities[${i}]: invalid severity ${JSON.stringify(sev)}`);
+        } else if (seenSev.has(sev)) {
+          errs.push(`${rp}.severities[${i}]: duplicate severity ${JSON.stringify(sev)}`);
+        } else {
+          seenSev.add(sev);
+        }
+      }
+    }
+    if (typeof def.summary !== 'string' || def.summary.trim().length === 0) {
+      errs.push(`${rp}.summary: must be a non-empty string`);
+    }
+  }
+
+  if (errs.length > 0) {
+    recordFail(label, errs.join('; '));
+  } else {
+    recordPass();
+  }
+  return knownRules;
+}
+
+function validateCaseMetadata(caseJsonPath, caseId, knownRules) {
+  const label = `conformance[${caseId}]/case.json`;
+  let meta;
+  try {
+    meta = JSON.parse(fs.readFileSync(caseJsonPath, 'utf8'));
+  } catch (err) {
+    recordFail(label, `Invalid JSON: ${err.message}`);
+    return;
+  }
+
+  if (!isPlainObject(meta)) {
+    recordFail(label, 'Expected JSON object');
+    return;
+  }
+
+  const errs = [];
+  for (const key of Object.keys(meta)) {
+    if (!CONFORMANCE_CASE_META_KEYS.has(key)) {
+      errs.push(`unexpected key "${key}"`);
+    }
+  }
+  if (Object.hasOwn(meta, 'description')) {
+    if (typeof meta.description !== 'string' || meta.description.trim().length === 0) {
+      errs.push('description must be a non-empty string');
+    }
+  }
+  if (Object.hasOwn(meta, 'rules')) {
+    if (!Array.isArray(meta.rules)) {
+      errs.push('rules must be an array of rule slugs');
+    } else {
+      const seen = new Set();
+      for (let i = 0; i < meta.rules.length; i += 1) {
+        const slug = meta.rules[i];
+        if (typeof slug !== 'string') {
+          errs.push(`rules[${i}]: must be a string, got ${JSON.stringify(slug)}`);
+        } else if (seen.has(slug)) {
+          errs.push(`rules[${i}]: duplicate rule slug "${slug}"`);
+        } else {
+          seen.add(slug);
+          if (knownRules !== null && !knownRules.has(slug)) {
+            errs.push(`rules[${i}]: unknown rule slug "${slug}" (not in conformance/rules.json)`);
+          }
+        }
+      }
+    }
+  }
+
+  if (errs.length > 0) {
+    recordFail(label, errs.join('; '));
+  } else {
+    recordPass();
+  }
+}
+
+function validateConformance(v2) {
+  const conformanceDir = path.join(REPO_ROOT, 'conformance');
+  if (!checkFixedDirectory(conformanceDir, 'conformance/', ['README.md', 'rules.json'], ['v1', 'v2'])) {
+    if (!isRealDirectory(conformanceDir)) return;
+  }
+
+  const knownRules = validateConformanceRules(conformanceDir);
+
+  checkFixedDirectory(path.join(conformanceDir, 'v1'), 'conformance/v1/', [], ['valid', 'invalid']);
+  checkFixedDirectory(
+    path.join(conformanceDir, 'v2'),
+    'conformance/v2/',
+    [],
+    ['events', 'trajectories', 'consolidation']
+  );
+  checkFixedDirectory(
+    path.join(conformanceDir, 'v2', 'events'),
+    'conformance/v2/events/',
+    [],
+    ['valid', 'invalid']
+  );
+  checkFixedDirectory(
+    path.join(conformanceDir, 'v2', 'trajectories'),
+    'conformance/v2/trajectories/',
+    [],
+    ['valid', 'invalid']
+  );
+
+  for (const suite of CONFORMANCE_SUITES) {
+    const suiteDir = path.join(conformanceDir, suite.relDir);
+    const suiteLabel = `conformance/${suite.relDir}/`;
+    if (!isRealDirectory(suiteDir)) {
+      recordFail(suiteLabel, 'Missing or non-directory suite path');
+      continue;
+    }
+
+    const entries = fs
+      .readdirSync(suiteDir, { withFileTypes: true })
+      .sort((a, b) => compareAscii(a.name, b.name));
+
+    const caseNames = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        recordFail(suiteLabel, `Forbidden symlink "${entry.name}" in suite directory`);
+        continue;
+      }
+      if (!entry.isDirectory()) {
+        recordFail(suiteLabel, `Unexpected loose file or non-directory "${entry.name}" in suite directory`);
+        continue;
+      }
+      if (!CONFORMANCE_CASE_DIR_RE.test(entry.name)) {
+        recordFail(
+          suiteLabel,
+          `Invalid case directory name "${entry.name}" (must match ${CONFORMANCE_CASE_DIR_RE})`
+        );
+        continue;
+      }
+      caseNames.push(entry.name);
+    }
+
+    if (caseNames.length === 0) {
+      recordFail(suiteLabel, 'Suite directory must contain at least one valid case directory');
+      continue;
+    }
+
+    const requiredFiles = suite.expectedFile
+      ? [suite.inputFile, suite.expectedFile]
+      : [suite.inputFile];
+    const allowedFiles = new Set([...requiredFiles, ...CONFORMANCE_CASE_OPTIONAL_FILES]);
+
+    for (const caseName of caseNames) {
+      const caseId = `${suite.relDir}/${caseName}`;
+      const label = `conformance[${caseId}]`;
+      const caseDir = path.join(suiteDir, caseName);
+
+      const caseEntries = fs
+        .readdirSync(caseDir, { withFileTypes: true })
+        .sort((a, b) => compareAscii(a.name, b.name));
+
+      const seenFiles = new Set();
+      const hygieneErrs = [];
+      for (const entry of caseEntries) {
+        if (entry.isSymbolicLink()) {
+          hygieneErrs.push(`forbidden symlink "${entry.name}"`);
+        } else if (entry.isDirectory()) {
+          hygieneErrs.push(`unexpected subdirectory "${entry.name}"`);
+        } else if (!entry.isFile()) {
+          hygieneErrs.push(`unexpected non-regular entry "${entry.name}"`);
+        } else if (!allowedFiles.has(entry.name)) {
+          hygieneErrs.push(`unexpected file "${entry.name}"`);
+        } else {
+          seenFiles.add(entry.name);
+        }
+      }
+
+      let missingRequired = false;
+      for (const req of requiredFiles) {
+        if (!seenFiles.has(req)) {
+          hygieneErrs.push(`missing required file "${req}"`);
+          missingRequired = true;
+        }
+      }
+
+      if (hygieneErrs.length > 0) {
+        recordFail(label, hygieneErrs.join('; '));
+      }
+
+      if (seenFiles.has('case.json')) {
+        validateCaseMetadata(path.join(caseDir, 'case.json'), caseId, knownRules);
+      }
+
+      if (missingRequired) continue;
+
+      const inputPath = path.join(caseDir, suite.inputFile);
+      if (suite.kind === 'v1_trajectory') {
+        let errs = [];
+        try {
+          const doc = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+          errs = validateV1Document(doc);
+        } catch (err) {
+          errs = [`Invalid JSON: ${err.message}`];
+        }
+        const isValid = errs.length === 0;
+        if (isValid !== suite.expectValid) {
+          recordFail(
+            label,
+            suite.expectValid
+              ? `Expected valid v1 fixture but failed: ${errs.join(' | ')}`
+              : 'Expected invalid v1 fixture to fail, but it passed!'
+          );
+        } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_events' || suite.kind === 'v2_trajectories') {
+        const mode = suite.kind === 'v2_events' ? 'events' : 'trajectories';
+        const errs = validateV2Document(
+          fs.readFileSync(inputPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          mode
+        );
+        const isValid = errs.length === 0;
+        if (isValid !== suite.expectValid) {
+          recordFail(
+            label,
+            suite.expectValid
+              ? `Expected valid ${mode} fixture but failed: ${errs.join(' | ')}`
+              : `Expected invalid ${mode} fixture to fail, but it passed!`
+          );
+        } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_consolidation') {
+        const inputErrs = validateV2Document(
+          fs.readFileSync(inputPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'events'
+        );
+        if (inputErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid consolidation input (${caseId}/${suite.inputFile}): ${inputErrs.join(' | ')}`
+          );
+          continue;
+        }
+        const expectedPath = path.join(caseDir, suite.expectedFile);
+        const expErrs = validateV2Document(
+          fs.readFileSync(expectedPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'trajectories'
+        );
+        if (expErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid consolidation expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
+          );
+        } else {
+          recordPass();
+        }
+      }
     }
   }
 }

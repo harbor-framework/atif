@@ -22,8 +22,8 @@ Finalized specification versions (`status: "final"` under `spec/vX.Y/`) are **im
 
 Contributions that strengthen test coverage are always welcome:
 
-- Add valid and invalid edge-case fixtures under `conformance/v1/` or `conformance/v2/` and register them in `conformance/manifest.json`.
-- Ensure every new invalid fixture fails for the exact schema or invariant violation described in `manifest.json`.
+- Add valid and invalid edge-case fixtures in folder-per-case layout (`<suite>/<case>/input.<ext>`, with optional `case.json` and `NOTES.md`) under `conformance/v1/` or `conformance/v2/`.
+- Ensure every new invalid fixture fails for the exact schema or invariant violation described in its optional `case.json` (and register any new rule slugs in `conformance/rules.json`).
 
 ### 3. Documentation Site (`docs-mintlify/`)
 
@@ -34,7 +34,7 @@ Contributions that strengthen test coverage are always welcome:
 ### 4. SDKs & Tooling (`sdks/`)
 
 - See [`sdks/README.md`](./sdks/README.md) and [`sdks/python/README.md`](./sdks/python/README.md) for current SDK scope and conventions.
-- SDK PRs must pass language-specific linters, type checks, unit tests, and (once implemented) the shared [`conformance/manifest.json`](./conformance/manifest.json) suite.
+- SDK PRs must pass language-specific linters, type checks, unit tests, and (once implemented) the shared [`conformance/`](./conformance/README.md) suite.
 
 ## Local Verification Before Opening a PR
 

@@ -1,0 +1,3 @@
+{
+  "description": "ATIF-v1.7 trajectory covering null, user-step 0, and agent-step positive llm_call_count values (including metrics and reasoning_content when >0)."
+}

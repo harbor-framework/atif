@@ -11,7 +11,7 @@ Operational guide for AI coding agents working in `harbor-framework/atif`.
 | `spec/v1.0/` .. `spec/v1.8/` | Faithful archival snapshots of ATIF v1.x specifications (`SPEC.md`, `CHANGELOG.md`, and `v1.8/examples/`). **Immutable.** |
 | `spec/v2.0/` | ATIF v2.0 specification (`SPEC.md`, `CHANGELOG.md`), companion `references/*.md`, machine-readable `schema/` (`atif.proto`, `warehouse.sql`, `*.schema.json`, `buf.yaml`), and `examples/*.jsonl`. **Immutable once finalized.** |
 | `spec/CHANGELOG.md` | Master version timeline across all ATIF releases. |
-| `conformance/` | Language-agnostic test suite (`manifest.json`, `v1/`, `v2/events/`, `v2/trajectories/`, `v2/consolidation/`). |
+| `conformance/` | Language-agnostic folder-per-case test suite (`rules.json`, `v1/`, `v2/events/`, `v2/trajectories/`, `v2/consolidation/`). |
 | `scripts/` | Spec & schema verification and docs sync scripts (`validate-spec.mjs`, `validate-sql.py`, `sync-mintlify.mjs`). |
 | `docs-mintlify/` | Mintlify documentation site matching `docs.harborframework.com` (`luma` theme). `spec/`, `schema/`, `skill.md`, and `docs.json` are generated from `spec/` by `scripts/sync-mintlify.mjs`; authored pages live at `index.mdx` and `guides/*.mdx`. |
 | `sdks/` | Official SDK packages (`sdks/python/` minimal skeleton) and multi-language roadmap (`sdks/README.md`). |

@@ -11,7 +11,7 @@
    - Streaming NDJSON readers and writers.
    - Event-to-trajectory consolidation (`.atif-e.jsonl` → `.atif.jsonl`).
    - Automatic format/version detection and v1.x → v2.0 migration helpers.
-   - Full conformance verification against [`conformance/manifest.json`](../../conformance/manifest.json).
+   - Full conformance verification against [`conformance/`](../../conformance/README.md).
 
 ## Pre-Publish Note (PyPI Package Ownership)
 
