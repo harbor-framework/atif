@@ -14,6 +14,12 @@
     },
     {
       "step_id": 2,
+      "timestamp": "2026-10-30T12:00",
+      "source": "user",
+      "message": "Minute-precision naive timestamp."
+    },
+    {
+      "step_id": 3,
       "timestamp": "2026-10-30T12:00:00",
       "source": "agent",
       "message": "Naive timestamp with valid cache_creation_input_tokens and bool ignored.",
@@ -30,7 +36,7 @@
       }
     },
     {
-      "step_id": 3,
+      "step_id": 4,
       "timestamp": "2026-10-30T14:05:00+02:00",
       "source": "agent",
       "message": "Offset timestamp with non-inclusive cache_write_tokens alias.",
@@ -45,7 +51,7 @@
       }
     },
     {
-      "step_id": 4,
+      "step_id": 5,
       "timestamp": "2026-10-30T12:06:00+0000",
       "source": "user",
       "message": "Colon-less UTC offset."
@@ -55,7 +61,7 @@
     "total_prompt_tokens": 200,
     "total_completion_tokens": 50,
     "total_cached_tokens": 110,
-    "total_steps": 4,
+    "total_steps": 5,
     "extra": {
       "total_cache_creation_input_tokens": 50,
       "total_reasoning_tokens": 10,

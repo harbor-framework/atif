@@ -2095,7 +2095,11 @@ def load_trajectories(
     - :class:`~atif.v2.documents.AtifEventsDocument` is consolidated via
       :func:`atif.consolidation.consolidate`.
     - :class:`~atif.v1.Trajectory` is upgraded via :func:`atif.migration.upgrade_v1`
-      (imported lazily so loading ATIF v2 inputs never imports ``atif.v1``).
+      using default options (imported lazily so loading ATIF v2 inputs never imports
+      ``atif.v1``). Call :func:`load` followed by
+      ``upgrade_v1(traj, trajectory_id=..., parent_trajectory_id=..., resolver=..., ...)``
+      when custom migration options (such as ``media_root``, ``normalizer``, or ``on_finding``)
+      are required.
     """
     loaded = load(source, on_finding=on_finding, limits=limits)
     if isinstance(loaded, AtifTrajectoriesDocument):
