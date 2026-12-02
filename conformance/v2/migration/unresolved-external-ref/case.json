@@ -1,0 +1,8 @@
+{
+  "description": "Isolated continuation file with caller-supplied parent_trajectory_id, is_copied_context stamped with parent_trajectory_id, and unresolved external continued_trajectory_ref and subagent trajectory_path emitting migration-unresolved-external-ref.",
+  "roundtrip": true,
+  "parent_trajectory_id": "prev-traj-0",
+  "rules": [
+    "migration-unresolved-external-ref"
+  ]
+}

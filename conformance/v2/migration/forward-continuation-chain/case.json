@@ -1,0 +1,4 @@
+{
+  "description": "Forward continued_trajectory_ref chain concatenated into one trajectory with handoff Step.compaction, resolved external summarization subagent, dropped duplicate is_copied_context steps in segment 1, and multi-segment downgrade round-trip.",
+  "roundtrip": true
+}

@@ -53,6 +53,8 @@ def test_version_matches_package_metadata() -> None:
 
 
 _EXPECTED_LAZY_EXPORTS = {
+    "ActionNormalizer",
+    "ActionNormalizerChain",
     "AtifDecodeError",
     "AtifError",
     "BlobStore",
@@ -61,6 +63,7 @@ _EXPECTED_LAZY_EXPORTS = {
     "Finding",
     "LimitExceededError",
     "MigrationError",
+    "NoopActionNormalizer",
     "ReadLimits",
     "Rule",
     "Severity",
@@ -73,15 +76,22 @@ _EXPECTED_LAZY_EXPORTS = {
     "consolidate",
     "default_rules",
     "detect_format",
+    "downgrade_to_v1",
     "dump",
     "dump_record",
     "dumps",
+    "fold_tool_name",
     "hydrate",
     "hydrate_trajectory",
     "iter_records",
     "load",
+    "load_trajectories",
     "loads",
+    "normalize_action",
+    "normalize_document_actions",
+    "normalize_trajectory_actions",
     "parse_record",
+    "upgrade_v1",
     "validate",
     "validate_bytes",
     "validate_document",
@@ -121,6 +131,8 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "errors",
         "findings",
         "hydration",
+        "migration",
+        "normalization",
         "validation",
     ):
         assert internal not in visible
@@ -142,7 +154,7 @@ def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
         "visible = set(dir(atif))\n"
         "assert {'v1', 'v2'} <= visible\n"
         "assert {'blobs', 'codec', 'consolidation', 'errors', 'findings', 'hydration', "
-        "'validation'}.isdisjoint(visible), visible\n"
+        "'migration', 'normalization', 'validation'}.isdisjoint(visible), visible\n"
     )
     assert proc.returncode == 0, proc.stderr
 
@@ -201,6 +213,31 @@ def test_lazy_import_isolation_in_fresh_subprocesses() -> None:
         "[m for m in sys.modules if m.startswith('atif')]"
     )
     assert proc_consolidate.returncode == 0, proc_consolidate.stderr
+
+    proc_norm_and_load_traj = _run_python(
+        "import io, sys\n"
+        "from atif import ActionNormalizer, normalize_action, load_trajectories, "
+        "upgrade_v1, downgrade_to_v1\n"
+        "v2_traj = (\n"
+        '    b\'{"type":"meta","meta":{"schema_version":"ATIF-v2.0",'
+        '"document_type":"trajectories"}}\\n\'\n'
+        '    b\'{"type":"trajectory","trajectory_id":"t1",'
+        '"trajectory":{"agent":{"name":"a"}}}\\n\'\n'
+        ")\n"
+        "doc = load_trajectories(io.BytesIO(v2_traj))\n"
+        "assert doc.trajectories[0].trajectory_id == 't1'\n"
+        "v2_ev = (\n"
+        '    b\'{"type":"meta","meta":{"schema_version":"ATIF-v2.0",'
+        '"document_type":"events"}}\\n\'\n'
+        '    b\'{"type":"event","trajectory_id":"t2","event":{"event_id":"e1",'
+        '"timestamp":"2026-10-30T12:00:00Z","trajectory":{"agent":{"name":"a"}}}}\\n\'\n'
+        ")\n"
+        "ev_doc = load_trajectories(io.BytesIO(v2_ev))\n"
+        "assert ev_doc.trajectories[0].trajectory_id == 't2'\n"
+        "assert not any(m == 'atif.v1' or m.startswith('atif.v1.') for m in sys.modules), "
+        "[m for m in sys.modules if m.startswith('atif')]\n"
+    )
+    assert proc_norm_and_load_traj.returncode == 0, proc_norm_and_load_traj.stderr
 
 
 @pytest.mark.parametrize("name", _PYPI_1_8_0_V1_ONLY)

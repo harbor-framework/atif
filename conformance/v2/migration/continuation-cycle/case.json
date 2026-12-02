@@ -1,0 +1,7 @@
+{
+  "description": "Cyclic forward continued_trajectory_ref chain (input -> seg-2.json -> seg-1.json echoing root) halts cleanly and emits migration-continuation-cycle.",
+  "roundtrip": true,
+  "rules": [
+    "migration-continuation-cycle"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "description": "Naive, date-only, non-UTC, and colon-less-offset timestamps normalized to UTC RFC 3339 Z (emitting migration-naive-timestamp for naive/date-only values), valid metrics.extra alias promotion, bool rejection, and inclusive token accounting guard (migration-unpromoted-metric-alias).",
+  "roundtrip": true,
+  "rules": [
+    "migration-naive-timestamp",
+    "migration-unpromoted-metric-alias"
+  ]
+}

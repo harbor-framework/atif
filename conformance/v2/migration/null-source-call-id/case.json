@@ -1,0 +1,4 @@
+{
+  "description": "Agent step combining standard tool_calls with interleaved null source_call_id observation results synthesized as internal actions marked synthetic_observation: true.",
+  "roundtrip": true
+}

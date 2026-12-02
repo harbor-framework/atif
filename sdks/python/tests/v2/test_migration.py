@@ -1,0 +1,793 @@
+"""Unit, security-sandboxing, ``load_trajectories()``, and Harbor corpus tests for migration."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import atif
+from atif.errors import MigrationError
+from atif.findings import Finding, Severity, has_errors
+from atif.migration import _AUDIO_MEDIA_TYPE_ALIASES, _normalize_timestamp_to_utc
+from atif.v1 import (
+    Agent as V1Agent,
+)
+from atif.v1 import (
+    AudioSource as V1AudioSource,
+)
+from atif.v1 import (
+    ContentPart as V1ContentPart,
+)
+from atif.v1 import (
+    FinalMetrics as V1FinalMetrics,
+)
+from atif.v1 import (
+    ImageSource as V1ImageSource,
+)
+from atif.v1 import (
+    Metrics as V1Metrics,
+)
+from atif.v1 import (
+    Observation as V1Observation,
+)
+from atif.v1 import (
+    ObservationResult as V1ObservationResult,
+)
+from atif.v1 import (
+    Step as V1Step,
+)
+from atif.v1 import (
+    SubagentTrajectoryRef as V1SubagentTrajectoryRef,
+)
+from atif.v1 import (
+    ToolCall as V1ToolCall,
+)
+from atif.v1 import (
+    Trajectory as V1Trajectory,
+)
+from atif.v2.canonical_actions import CanonicalAction, CanonicalShellCommand
+from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
+from atif.v2.models import (
+    Action,
+    AgentMetadata,
+    Citation,
+    CompactionInfo,
+    ContentPart,
+    DocumentMeta,
+    EnvironmentDefinition,
+    ExtensionPayload,
+    FinalMetrics,
+    MediaSource,
+    ModelMetadata,
+    ReasoningContent,
+    Session,
+    Step,
+    StepMetrics,
+    ToolDefinition,
+    Trajectory,
+)
+from atif.v2.records import ExtensionRecord, SessionRecord
+
+_V1_OPAQUE_KEYS: frozenset[str] = frozenset({"extra", "arguments", "tool_definitions"})
+
+
+def _normalize_v1(node: Any, *, _opaque: bool = False) -> Any:
+    if _opaque or not isinstance(node, (dict, list)):
+        return node
+    if isinstance(node, list):
+        return [_normalize_v1(item, _opaque=False) for item in node]
+    out: dict[str, Any] = {}
+    for key, val in node.items():
+        if val is None or (key == "is_copied_context" and val is False):
+            continue
+        if key in _V1_OPAQUE_KEYS:
+            out[key] = val
+        elif key == "timestamp" and isinstance(val, str):
+            norm_ts, _ = _normalize_timestamp_to_utc(val)
+            out[key] = norm_ts
+        elif key == "media_type" and isinstance(val, str):
+            lowered = val.strip().lower()
+            out[key] = _AUDIO_MEDIA_TYPE_ALIASES.get(lowered, lowered)
+        else:
+            out[key] = _normalize_v1(val, _opaque=False)
+    return out
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if type(left) is bool or type(right) is bool:
+        return type(left) is type(right) and left is right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def _minimal_v1(
+    *,
+    schema_version: Any = "ATIF-v1.8",
+    session_id: str | None = "sess-1",
+    trajectory_id: str | None = None,
+    steps: list[V1Step] | None = None,
+    **kwargs: Any,
+) -> V1Trajectory:
+    return V1Trajectory(
+        schema_version=schema_version,
+        session_id=session_id,
+        trajectory_id=trajectory_id,
+        agent=kwargs.pop("agent", V1Agent(name="agent", version="1.0.0")),
+        steps=steps or [V1Step(step_id=1, source="user", message="hi")],
+        **kwargs,
+    )
+
+
+def test_root_identifier_resolution_and_missing_id_error() -> None:
+    """Root trajectory requires ``trajectory_id`` override, ``trajectory_id``, or ``session_id``."""
+    no_ids = _minimal_v1(session_id=None, trajectory_id=None)
+    with pytest.raises(MigrationError, match="omits both trajectory_id and session_id"):
+        atif.upgrade_v1(no_ids)
+
+    with pytest.raises(MigrationError, match="non-empty string"):
+        atif.upgrade_v1(no_ids, trajectory_id="")
+
+    with pytest.raises(MigrationError, match="non-empty string"):
+        atif.upgrade_v1(_minimal_v1(), parent_trajectory_id="")
+
+    upgraded = atif.upgrade_v1(no_ids, trajectory_id="explicit-root")
+    assert upgraded.trajectories[0].trajectory_id == "explicit-root"
+    assert upgraded.trajectories[0].session_id is None
+    assert upgraded.sessions == []
+    assert not has_errors(atif.validate_document(upgraded))
+
+    rt = atif.downgrade_to_v1(upgraded)
+    assert len(rt) == 1
+    assert rt[0].trajectory_id is None
+    assert rt[0].session_id is None
+
+    # Both session_id and trajectory_id present -> preserve both; explicit override restores orig.
+    both = _minimal_v1(session_id="s-both", trajectory_id="t-both")
+    up_both = atif.upgrade_v1(both, trajectory_id="override-id")
+    assert up_both.trajectories[0].trajectory_id == "override-id"
+    assert up_both.trajectories[0].session_id == "s-both"
+    rt_both = atif.downgrade_to_v1(up_both)
+    assert rt_both[0].trajectory_id == "t-both"
+    assert rt_both[0].session_id == "s-both"
+
+
+def test_promote_by_copy_never_mutates_caller_input() -> None:
+    """``upgrade_v1`` deep-copies all v1 dicts so mutating the result never mutates input."""
+    v1_t = _minimal_v1(
+        agent=V1Agent(
+            name="coder",
+            version="1.0",
+            extra={"instructions": "be neat", "nested": {"count": 1}},
+        ),
+        steps=[
+            V1Step(
+                step_id=1,
+                source="agent",
+                message="calling",
+                tool_calls=[
+                    V1ToolCall(
+                        tool_call_id="c1",
+                        function_name="fn",
+                        arguments={"items": [1, 2]},
+                        extra={"tc_k": {"v": 1}},
+                    )
+                ],
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(
+                            source_call_id="c1",
+                            content="ok",
+                            extra={"obs_k": {"v": 2}},
+                        )
+                    ]
+                ),
+                extra={"step_k": {"v": 3}},
+            )
+        ],
+        extra={"root_k": {"v": 4}},
+    )
+    snapshot = json.dumps(v1_t.to_json_dict(), sort_keys=True)
+    doc = atif.upgrade_v1(v1_t)
+
+    # Mutate upgraded doc payloads heavily.
+    traj_ext = doc.trajectories[0].trajectory.extensions
+    assert traj_ext is not None
+    traj_ext["com.harborframework.v1"]["extra"]["root_k"]["v"] = 999
+    act = doc.trajectories[0].steps[0].actions[0]
+    assert act.arguments is not None
+    act.arguments["items"].append(3)
+
+    assert json.dumps(v1_t.to_json_dict(), sort_keys=True) == snapshot
+
+
+def test_media_root_sandboxing_and_sha256_digests(tmp_path: Path) -> None:
+    """``media_root`` computes SHA-256 digests and blocks traversal, abs paths, and escapes."""
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    img_dir = media_root / "images"
+    img_dir.mkdir()
+    payload = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    img_file = img_dir / "shot.png"
+    img_file.write_bytes(payload)
+    expected_digest = f"urn:sha256:{hashlib.sha256(payload).hexdigest()}"
+
+    # Valid relative file + missing relative file + remote/inline URIs.
+    v1_ok = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="images/shot.png"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="images/missing.png"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(
+                            media_type="image/jpeg", path="https://example.com/a.jpg"
+                        ),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/webp", path="gs://bucket/b.webp"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/gif", path="s3://bucket/c.gif"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(
+                            media_type="image/png", path="data:image/png;base64,AA=="
+                        ),
+                    ),
+                ],
+            )
+        ]
+    )
+    doc = atif.upgrade_v1(v1_ok, media_root=media_root)
+    assert not has_errors(atif.validate_document(doc))
+    parts = doc.trajectories[0].steps[0].content
+    assert parts[0].source is not None
+    assert parts[0].source.digest == expected_digest
+    assert parts[0].source.size_bytes == len(payload)
+    assert parts[1].source is not None and parts[1].source.digest is None
+    for idx in (2, 3, 4, 5):
+        src = parts[idx].source
+        assert src is not None and src.digest is None
+
+    # Create an outside file and symlinks trying to escape media_root.
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"SECRET")
+    escape_link = media_root / "escape.png"
+    escape_link.symlink_to(outside)
+    dangling_escape = media_root / "dangling.png"
+    dangling_escape.symlink_to(tmp_path / "does-not-exist-outside.png")
+    escape_dir = media_root / "escape_dir"
+    escape_dir.symlink_to(tmp_path)
+
+    for bad_path in (
+        str(outside),
+        "/etc/passwd",
+        "../secret.png",
+        "images/../../secret.png",
+        "escape.png",
+        "dangling.png",
+        "escape_dir/secret.png",
+        f"file://{outside}",
+        "images/bad\x00.png",
+        ".",
+        "C:\\Windows\\win.ini",
+    ):
+        bad_v1 = _minimal_v1(
+            steps=[
+                V1Step(
+                    step_id=1,
+                    source="user",
+                    message=[
+                        V1ContentPart(
+                            type="image",
+                            source=V1ImageSource(media_type="image/png", path=bad_path),
+                        )
+                    ],
+                )
+            ]
+        )
+        with pytest.raises(MigrationError):
+            atif.upgrade_v1(bad_v1, media_root=media_root)
+
+
+def test_metrics_extra_precedence_bool_rejection_and_inclusive_guard() -> None:
+    """Alias precedence picks first non-negative int (never bool) and guards token inclusivity."""
+    findings: list[Finding] = []
+    v1_t = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="agent",
+                message="step 1",
+                metrics=V1Metrics(
+                    prompt_tokens=100,
+                    completion_tokens=40,
+                    cached_tokens=20,
+                    extra={
+                        "cache_write_tokens": False,  # bool rejected!
+                        "cache_write_input_tokens": -5,  # negative rejected!
+                        "cache_creation_input_tokens": 30,  # picked!
+                        "cache_creation_tokens": 10,  # lower precedence
+                        "reasoning_tokens": True,  # bool rejected!
+                        "reasoning_output_tokens": 15,  # picked!
+                        "thoughts": 5,
+                    },
+                ),
+            )
+        ],
+        final_metrics=V1FinalMetrics(
+            total_prompt_tokens=100,
+            total_completion_tokens=40,
+            total_cached_tokens=80,
+            extra={
+                "total_cache_write_tokens": 50,  # 80 + 50 > 100 -> unpromoted!
+                "total_reasoning_tokens": 60,  # 60 > 40 -> unpromoted!
+            },
+        ),
+    )
+    doc = atif.upgrade_v1(v1_t, on_finding=findings.append)
+    assert not has_errors(atif.validate_document(doc))
+    step_m = doc.trajectories[0].steps[0].metrics
+    assert step_m is not None
+    assert step_m.cache_write_tokens == 30
+    assert step_m.reasoning_tokens == 15
+
+    fm = doc.trajectories[0].trajectory.final_metrics
+    assert fm is not None
+    assert fm.total_cache_write_tokens is None
+    assert fm.total_reasoning_tokens is None
+    assert [f.rule_id for f in findings] == [
+        "migration-unpromoted-metric-alias",
+        "migration-unpromoted-metric-alias",
+    ]
+
+
+def test_upgrade_with_normalizer_and_unvalidated_audio_alias() -> None:
+    """Optional ``normalizer`` enriches upgraded actions without clobbering subagent overlays."""
+
+    class _ShellNorm:
+        def normalize(self, action: Action) -> CanonicalAction | None:
+            if action.name == "bash":
+                return CanonicalAction(
+                    shell_command=CanonicalShellCommand(
+                        command=(action.arguments or {}).get("cmd", "")
+                    )
+                )
+            return None
+
+    # Construct an AudioSource bypassing v1's field validator to test upgrade-time alias folding.
+    raw_audio = V1AudioSource.model_construct(
+        media_type="audio/x-wav",
+        path="clip.wav",
+        duration_sec=2.0,
+    )
+    raw_part = V1ContentPart.model_construct(type="audio", text=None, source=raw_audio)
+    v1_t = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[raw_part],
+            ),
+            V1Step(
+                step_id=2,
+                source="agent",
+                message="",
+                tool_calls=[
+                    V1ToolCall(tool_call_id="b1", function_name="bash", arguments={"cmd": "pwd"})
+                ],
+            ),
+        ]
+    )
+    doc = atif.upgrade_v1(v1_t, normalizer=_ShellNorm())
+    assert not has_errors(atif.validate_document(doc))
+    audio_part = doc.trajectories[0].steps[0].content[0]
+    assert audio_part.source is not None and audio_part.source.media_type == "audio/wav"
+    assert audio_part.extensions is not None
+    assert audio_part.extensions["com.harborframework.v1"]["original_media_type"] == "audio/x-wav"
+
+    act = doc.trajectories[0].steps[1].actions[0]
+    assert act.canonical is not None and act.canonical.type == "shell_command"
+
+    # Downgrading emits migration-lossy-downgrade because shell_command canonical is v2-only.
+    down_findings: list[Finding] = []
+    rt = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert any(f.rule_id == "migration-lossy-downgrade" for f in down_findings)
+    V1Trajectory.model_validate(rt[0].model_dump(mode="python"))
+
+
+def test_external_subagent_cycle_and_bad_resolver_return() -> None:
+    """External subagent cycles emit ``migration-continuation-cycle``; bad resolver raises."""
+    sub = _minimal_v1(
+        trajectory_id="ext-sub",
+        session_id="sess-sub",
+        steps=[
+            V1Step(
+                step_id=1,
+                source="agent",
+                message="recurse",
+                tool_calls=[V1ToolCall(tool_call_id="r1", function_name="sub", arguments={})],
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(
+                            source_call_id="r1",
+                            subagent_trajectory_ref=[
+                                V1SubagentTrajectoryRef(trajectory_path="self.json")
+                            ],
+                        )
+                    ]
+                ),
+            )
+        ],
+    )
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(
+        sub, resolver=lambda ref: sub if ref == "self.json" else None, on_finding=findings.append
+    )
+    assert not has_errors(atif.validate_document(doc))
+    assert {f.rule_id for f in findings} == {"migration-continuation-cycle"}
+
+    bad_resolver: Any = lambda _ref: "not-a-trajectory"  # noqa: E731
+    with pytest.raises(MigrationError, match="must return atif.v1.Trajectory or None"):
+        atif.upgrade_v1(sub, resolver=bad_resolver)
+
+
+def test_empty_collections_and_step_extra_end_time_roundtrip() -> None:
+    """Explicit empty collections and ``step.extra.end_time`` round-trip losslessly."""
+    v1_t = _minimal_v1(
+        agent=V1Agent(name="empty-agent", version="1.0", tool_definitions=[]),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T12:00:00Z",
+                source="user",
+                message=[V1ContentPart(type="text", text="array-wrapped text")],
+                extra={"end_time": "2026-10-30T12:00:05Z"},
+            ),
+            V1Step(
+                step_id=2,
+                timestamp="2026-10-30T12:00:06Z",
+                source="agent",
+                message=[],
+                tool_calls=[],
+                observation=V1Observation(results=[]),
+            ),
+            V1Step(
+                step_id=3,
+                timestamp="2026-10-30T12:00:07Z",
+                source="agent",
+                message="empty result",
+                tool_calls=[
+                    V1ToolCall(tool_call_id="e1", function_name="ping", arguments={}),
+                    V1ToolCall(tool_call_id="e2", function_name="pong", arguments={}),
+                ],
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(source_call_id="e1"),
+                        V1ObservationResult(source_call_id="e2", content=[]),
+                    ]
+                ),
+            ),
+        ],
+    )
+    doc = atif.upgrade_v1(v1_t)
+    assert doc.trajectories[0].steps[0].end_time == "2026-10-30T12:00:05Z"
+    assert not has_errors(atif.validate_document(doc))
+
+    down_findings: list[Finding] = []
+    rt = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert rt[0].to_json_dict() == v1_t.to_json_dict()
+
+
+def test_downgrade_to_v1_native_v2_lossy_constructs_and_errors() -> None:
+    """Every downgraded native v2 trajectory validates as ``v1.Trajectory`` and reports loss."""
+    doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        sessions=[SessionRecord(session_id="s1", session=Session(title="Session Title"))],
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="s1",
+                trajectory_id="root-1",
+                trajectory=Trajectory(
+                    title="Root",
+                    tags=["tag-a"],
+                    agent=AgentMetadata(
+                        name="native-agent",
+                        # version omitted intentionally -> substituted with "unknown"
+                        system_instructions="be helpful",
+                        tools=[ToolDefinition(name="search", title="Web Search")],
+                    ),
+                    environments=[
+                        EnvironmentDefinition(name="env1", cwd="/a"),
+                        EnvironmentDefinition(name="env2", cwd="/b"),
+                    ],
+                    final_metrics=FinalMetrics(
+                        total_input_tokens=10,
+                        total_output_tokens=5,
+                        total_llm_calls=1,
+                        total_duration_ms=500.0,
+                    ),
+                ),
+                steps=[
+                    Step(
+                        step_id=10,  # non-1-based step_id
+                        source="system",
+                        start_time="2026-12-31T23:59:60Z",  # RFC 3339 leap second
+                        model=ModelMetadata(name="sys-model"),
+                        metrics=StepMetrics(input_tokens=5, output_tokens=2),
+                        compaction=CompactionInfo(trigger="manual", boundary="replace"),
+                        content=[
+                            ContentPart(type="text", text="sys "),
+                            ContentPart(
+                                type="reasoning",
+                                reasoning=ReasoningContent(text="hidden", summarized=True),
+                            ),
+                            ContentPart(
+                                type="video",
+                                source=MediaSource(media_type="video/mp4", uri="clip.mp4"),
+                            ),
+                            ContentPart(
+                                type="document",
+                                source=MediaSource(media_type="application/pdf", uri="doc.pdf"),
+                            ),
+                            ContentPart(
+                                type="image",
+                                source=MediaSource(media_type="image/svg+xml", uri="vec.svg"),
+                            ),
+                            ContentPart(
+                                type="audio",
+                                source=MediaSource(media_type="audio/opus", uri="clip.opus"),
+                            ),
+                        ],
+                        actions=[
+                            Action(
+                                action_id="sys-act",
+                                name="sys_tool",
+                                output=[ContentPart(type="text", text="sys out")],
+                            )
+                        ],
+                    ),
+                    Step(
+                        step_id=11,
+                        source="agent",
+                        start_time="2026-12-31T23:59:59+02:00",
+                        model=ModelMetadata(
+                            name="m1",
+                            reasoning_effort="high",
+                            reasoning_budget=2048.0,
+                        ),
+                        citations=[Citation(uri="https://example.com", title="Ref")],
+                        stop_reason="completed",
+                        content=[ContentPart(type="text", text="answer")],
+                        metrics=StepMetrics(input_tokens=10, output_tokens=5, duration_ms=120.0),
+                        extensions={"com.harborframework.v1": {"llm_call_count": 0}},
+                    ),
+                ],
+            ),
+            TrajectoryWithSteps(
+                session_id="s1",
+                trajectory_id="root-1#retry-1",
+                trajectory=Trajectory(
+                    parent_trajectory_id="root-1",
+                    parent_reason="retry",
+                    parent_step_id=10,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="native-agent"),
+                ),
+                steps=[],
+            ),
+            TrajectoryWithSteps(
+                session_id="s1",
+                trajectory_id="empty-root",
+                trajectory=Trajectory(agent=AgentMetadata(name="empty-agent")),
+                steps=[],
+            ),
+        ],
+        extensions=[
+            ExtensionRecord(
+                trajectory_id="root-1",
+                extension=ExtensionPayload(namespace="com.example.x", data={"a": 1}),
+            )
+        ],
+    )
+
+    findings: list[Finding] = []
+    downgraded = atif.downgrade_to_v1(doc, on_finding=findings.append)
+    assert len(downgraded) == 2  # root-1 and empty-root; #retry-1 reported as dropped
+    assert all(f.rule_id == "migration-lossy-downgrade" for f in findings)
+    assert all(f.severity == Severity.WARNING for f in findings)
+    assert len(findings) >= 8
+
+    for t in downgraded:
+        V1Trajectory.model_validate(t.model_dump(mode="python"))
+
+    root_v1 = downgraded[0]
+    assert root_v1.agent.version == "unknown"
+    assert [s.step_id for s in root_v1.steps] == [1, 2]
+    assert root_v1.steps[0].timestamp == "2026-12-31T23:59:59Z"
+    assert root_v1.steps[0].metrics is None
+    assert root_v1.steps[0].tool_calls is None
+    assert root_v1.steps[0].model_name is None
+    assert root_v1.steps[0].reasoning_content is None
+    assert root_v1.steps[1].reasoning_effort == "high"
+    assert root_v1.steps[1].extra == {"reasoning_budget": 2048.0}
+    assert root_v1.steps[1].llm_call_count is None  # cleared because metrics present
+
+    # Empty root got placeholder step.
+    assert len(downgraded[1].steps) == 1
+    assert downgraded[1].steps[0].source == "system"
+
+    # Explicit downgrade of Delta child resolves prefix steps.
+    delta_findings: list[Finding] = []
+    delta_rt = atif.downgrade_to_v1(
+        doc, trajectory_id="root-1#retry-1", on_finding=delta_findings.append
+    )
+    assert len(delta_rt) == 1
+    assert len(delta_rt[0].steps) == 1
+    V1Trajectory.model_validate(delta_rt[0].model_dump(mode="python"))
+
+    # Unknown trajectory_id raises MigrationError.
+    with pytest.raises(MigrationError, match="not found"):
+        atif.downgrade_to_v1(doc, trajectory_id="does-not-exist")
+
+
+def test_load_trajectories_across_v1_v2_events_v2_trajectories_and_gzip(tmp_path: Path) -> None:
+    """``load_trajectories()`` auto-detects and returns ``AtifTrajectoriesDocument``."""
+    v1_path = tmp_path / "traj.json"
+    v1_gz_path = tmp_path / "traj.json.gz"
+    v1_obj = _minimal_v1(session_id="s-load")
+    v1_bytes = atif.dumps(v1_obj)
+    v1_path.write_bytes(v1_bytes)
+    v1_gz_path.write_bytes(gzip.compress(v1_bytes, mtime=0))
+
+    doc_from_v1 = atif.load_trajectories(v1_path)
+    assert isinstance(doc_from_v1, AtifTrajectoriesDocument)
+    assert doc_from_v1._origin == v1_path
+    assert doc_from_v1.trajectories[0].trajectory_id == "s-load"
+    assert not has_errors(atif.validate_document(doc_from_v1))
+
+    doc_from_v1_gz = atif.load_trajectories(v1_gz_path)
+    assert doc_from_v1_gz.trajectories[0].trajectory_id == "s-load"
+    assert doc_from_v1_gz._origin == v1_gz_path
+
+    # v2 trajectories path & stream
+    v2_traj_path = tmp_path / "out.atif.jsonl"
+    atif.dump(doc_from_v1, v2_traj_path)
+    doc_from_v2 = atif.load_trajectories(v2_traj_path)
+    assert isinstance(doc_from_v2, AtifTrajectoriesDocument)
+    assert doc_from_v2._origin == v2_traj_path
+
+    # v2 events .gz path
+    v2_ev_bytes = (
+        b'{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}\n'
+        b'{"type":"event","trajectory_id":"ev-1","event":{"event_id":"e1",'
+        b'"timestamp":"2026-10-30T12:00:00Z","trajectory":{"agent":{"name":"ev-agent"}}}}\n'
+        b'{"type":"event","trajectory_id":"ev-1","event":{"event_id":"e2",'
+        b'"timestamp":"2026-10-30T12:00:01Z","step":{"source":"user","content":[{"text":"yo"}]}}}\n'
+    )
+    v2_ev_gz = tmp_path / "stream.atif-e.jsonl.gz"
+    v2_ev_gz.write_bytes(gzip.compress(v2_ev_bytes, mtime=0))
+    doc_from_ev = atif.load_trajectories(v2_ev_gz)
+    assert isinstance(doc_from_ev, AtifTrajectoriesDocument)
+    assert doc_from_ev._origin == v2_ev_gz
+    assert doc_from_ev.trajectories[0].trajectory_id == "ev-1"
+    assert len(doc_from_ev.trajectories[0].steps) == 1
+
+    # In-memory BytesIO stream
+    doc_stream = atif.load_trajectories(io.BytesIO(v1_bytes))
+    assert doc_stream._origin is None
+    assert doc_stream.trajectories[0].trajectory_id == "s-load"
+
+
+_HARBOR_CORPUS_ENV = os.environ.get("ATIF_HARBOR_CORPUS_DIR")
+
+
+@pytest.mark.skipif(
+    not _HARBOR_CORPUS_ENV or not Path(_HARBOR_CORPUS_ENV).is_dir(),
+    reason="Set ATIF_HARBOR_CORPUS_DIR to a harbor-fc76b3a checkout to run corpus round-trip tests",
+)
+def test_harbor_fc76b3a_corpus_roundtrip() -> None:
+    """All 12 checked-in Harbor v1 trajectories upgrade with 0 errors and round-trip losslessly."""
+    corpus_root = Path(_HARBOR_CORPUS_ENV or "")
+    corpus_files: list[Path] = []
+    for path in sorted(corpus_root.rglob("*.json")):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(raw, dict)
+            and isinstance(raw.get("schema_version"), str)
+            and raw["schema_version"].startswith("ATIF-v1")
+        ):
+            corpus_files.append(path)
+
+    assert len(corpus_files) == 12, f"Expected 12 Harbor v1 files, found {len(corpus_files)}"
+
+    for path in corpus_files:
+        raw_input = json.loads(path.read_text(encoding="utf-8"))
+        v1_traj = atif.load(path, format="v1_trajectory")
+        assert isinstance(v1_traj, V1Trajectory)
+
+        doc = atif.upgrade_v1(v1_traj)
+        assert not has_errors(atif.validate_document(doc)), path.name
+        assert not has_errors(atif.validate_bytes(atif.dumps(doc), format="v2_trajectories")), (
+            path.name
+        )
+
+        down_findings: list[Finding] = []
+        restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+        assert down_findings == [], f"{path.name}: {down_findings}"
+        assert len(restored) == 1
+        V1Trajectory.model_validate(restored[0].model_dump(mode="python"))
+        assert _json_equal(
+            _normalize_v1(restored[0].to_json_dict()),
+            _normalize_v1(raw_input),
+        ), f"Round-trip mismatch for {path.relative_to(corpus_root)}"
+
+    # Also test the resolved forward continuation chain + external summarization subagents.
+    terminus_dir = corpus_root / "tests" / "golden" / "terminus_2"
+    seg0_path = terminus_dir / "hello-world-context-summarization-linear-history.trajectory.json"
+    seg1_path = (
+        terminus_dir / "hello-world-context-summarization-linear-history.trajectory.cont-1.json"
+    )
+    seg0 = atif.load(seg0_path, format="v1_trajectory")
+    seg1 = atif.load(seg1_path, format="v1_trajectory")
+    assert isinstance(seg0, V1Trajectory)
+    assert isinstance(seg1, V1Trajectory)
+
+    def _resolve_harbor(ref: str) -> V1Trajectory | None:
+        if ref == "trajectory.cont-1.json":
+            return seg1
+        candidate = terminus_dir / f"hello-world-context-summarization.{ref}"
+        if candidate.is_file():
+            loaded = atif.load(candidate, format="v1_trajectory")
+            return loaded if isinstance(loaded, V1Trajectory) else None
+        return None
+
+    chain_findings: list[Finding] = []
+    chain_doc = atif.upgrade_v1(seg0, resolver=_resolve_harbor, on_finding=chain_findings.append)
+    assert chain_findings == []
+    assert not has_errors(atif.validate_document(chain_doc))
+    assert len(chain_doc.trajectories) == 4
+    assert len(chain_doc.trajectories[0].steps) == 9
+
+    down_chain_findings: list[Finding] = []
+    chain_restored = atif.downgrade_to_v1(chain_doc, on_finding=down_chain_findings.append)
+    assert down_chain_findings == []
+    assert len(chain_restored) == 2
+    for seg_rt, seg_orig in zip(chain_restored, (seg0, seg1), strict=True):
+        V1Trajectory.model_validate(seg_rt.model_dump(mode="python"))
+        assert _json_equal(
+            _normalize_v1(seg_rt.to_json_dict()),
+            _normalize_v1(seg_orig.to_json_dict()),
+        )

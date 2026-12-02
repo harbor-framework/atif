@@ -1,0 +1,44 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "sess-isolated-cont",
+  "agent": {
+    "name": "terminus-2",
+    "version": "2.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": "Copied prompt.",
+      "is_copied_context": true
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:05Z",
+      "source": "agent",
+      "message": "Calling external subagent.",
+      "tool_calls": [
+        {
+          "tool_call_id": "ext-1",
+          "function_name": "sub",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "ext-1",
+            "content": "done",
+            "subagent_trajectory_ref": [
+              {
+                "trajectory_path": "missing-subagent.json"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "continued_trajectory_ref": "missing-next.json"
+}

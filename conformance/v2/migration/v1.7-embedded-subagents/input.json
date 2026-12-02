@@ -1,0 +1,181 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "trajectory_id": "root-v17",
+  "agent": {
+    "name": "orchestrator",
+    "version": "2.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": "Delegate analysis."
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:01Z",
+      "source": "agent",
+      "message": "Dispatching workers deterministically.",
+      "llm_call_count": 0,
+      "tool_calls": [
+        {
+          "tool_call_id": "tc-delegate",
+          "function_name": "spawn_workers",
+          "arguments": {
+            "count": 2
+          },
+          "extra": {
+            "timeout_sec": 30
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "tc-delegate",
+            "content": "Both workers finished.",
+            "subagent_trajectory_ref": [
+              {
+                "trajectory_id": "worker-a",
+                "extra": {
+                  "agent_name": "researcher"
+                }
+              },
+              {
+                "trajectory_id": "worker-b",
+                "extra": {
+                  "subagent_type": "verifier"
+                }
+              }
+            ],
+            "extra": {
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "step_id": 3,
+      "timestamp": "2026-10-30T12:00:05Z",
+      "source": "agent",
+      "message": "All done.",
+      "llm_call_count": 2,
+      "metrics": {
+        "prompt_tokens": 50,
+        "completion_tokens": 10
+      }
+    }
+  ],
+  "subagent_trajectories": [
+    {
+      "schema_version": "ATIF-v1.7",
+      "trajectory_id": "worker-a",
+      "agent": {
+        "name": "researcher",
+        "version": "1.0.0"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "timestamp": "2026-10-30T12:00:02Z",
+          "source": "agent",
+          "message": "Delegating leaf.",
+          "tool_calls": [
+            {
+              "tool_call_id": "wa-1",
+              "function_name": "sub",
+              "arguments": {}
+            }
+          ],
+          "observation": {
+            "results": [
+              {
+                "source_call_id": "wa-1",
+                "content": "leaf done",
+                "subagent_trajectory_ref": [
+                  {
+                    "trajectory_id": "shared-leaf"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "subagent_trajectories": [
+        {
+          "schema_version": "ATIF-v1.7",
+          "trajectory_id": "shared-leaf",
+          "agent": {
+            "name": "leaf",
+            "version": "1.0.0"
+          },
+          "steps": [
+            {
+              "step_id": 1,
+              "timestamp": "2026-10-30T12:00:02.500Z",
+              "source": "agent",
+              "message": "Leaf A result."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "schema_version": "ATIF-v1.7",
+      "trajectory_id": "worker-b",
+      "agent": {
+        "name": "verifier",
+        "version": "1.0.0"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "timestamp": "2026-10-30T12:00:03Z",
+          "source": "agent",
+          "message": "Delegating colliding leaf.",
+          "tool_calls": [
+            {
+              "tool_call_id": "wb-1",
+              "function_name": "sub",
+              "arguments": {}
+            }
+          ],
+          "observation": {
+            "results": [
+              {
+                "source_call_id": "wb-1",
+                "content": "leaf b done",
+                "subagent_trajectory_ref": [
+                  {
+                    "trajectory_id": "shared-leaf"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "subagent_trajectories": [
+        {
+          "schema_version": "ATIF-v1.7",
+          "trajectory_id": "shared-leaf",
+          "agent": {
+            "name": "leaf",
+            "version": "1.0.0"
+          },
+          "steps": [
+            {
+              "step_id": 1,
+              "timestamp": "2026-10-30T12:00:03.500Z",
+              "source": "agent",
+              "message": "Leaf B result."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

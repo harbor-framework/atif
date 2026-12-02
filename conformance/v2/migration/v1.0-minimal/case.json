@@ -1,0 +1,4 @@
+{
+  "description": "Minimal ATIF-v1.0 trajectory with session_id only (omitted_trajectory_id: true) and lossless round-trip.",
+  "roundtrip": true
+}
