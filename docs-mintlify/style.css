@@ -108,9 +108,15 @@ table td {
   vertical-align: top;
 }
 
+/* On compact tables (up to 4 columns), give narrow cells enough room so short
+   values like ISO dates (2026-11-25) and version links stay on one line. */
+table:not(:has(th:nth-child(5))) td:not(:last-child) {
+  min-width: 6.75rem !important;
+}
+
 table th:not(:last-child),
 table td:not(:last-child) {
-  padding-right: 0.75rem;
+  padding-right: 1rem;
 }
 
 table td code,
