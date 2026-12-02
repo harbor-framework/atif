@@ -1,0 +1,3 @@
+{
+  "description": "Multi-level Delta chain (traj-root -> traj-d1 -> traj-d2) resolving parent_step_id through omitted ancestor prefix steps, counting Delta child native steps once in Session.final_metrics, and ordering child_trajectory_ids chronologically with document-order tie-breaking and untimed children last."
+}

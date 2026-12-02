@@ -26,7 +26,7 @@ This directory contains the language-agnostic conformance test suite for the **A
         - `v2/reader/*`: `category: "reader"`.
         - `v2/consolidation/*`: `category: "consolidation"`.
         - Validation runners check **subset** semantics (`set(rules) <= {f.rule_id for f in findings}`) rather than exact ordered equality so cascading or secondary findings do not create brittle cross-SDK mismatches.
-      - `recompute`: Optional boolean allowed **only** on `v2/hydration/<case>/` (rejected on all other suites; defaults to `false`). When `false`, existing `status`, `start_time`, `end_time`, and `final_metrics` are preserved while structural fields are recomputed; when `true`, those summary/rollup fields are overwritten from serialized steps.
+      - `recompute`: Optional boolean allowed **only** on `v2/hydration/<case>/` (rejected on all other suites; defaults to `false`). Controls both `Trajectory.{status, start_time, end_time, final_metrics}` and `Session.{start_time, end_time, final_metrics}`. When `false`, existing values are preserved while structural fields are recomputed; when `true`, those summary/rollup fields are overwritten from serialized steps/actions (native steps only for `Session`), still preserving existing explicit `start_time`, `end_time`, and `final_metrics` when no timestamps or metric-bearing steps/actions exist to derive replacements from.
       - `allow_unknown_meta_fields`: Optional boolean allowed **only** on `v2/reader/<case>/` (rejected on all other suites), indicating that `expected.*` retains an unknown forward-compatible field on line-1 `meta`.
       - Omitting `case.json` (on valid/golden cases) uses defaults (no expected rules, `recompute: false` on `v2/hydration/` cases, and `allow_unknown_meta_fields: false` on `v2/reader/` cases).
     - `NOTES.md` — optional human-readable background notes for complex cases.
@@ -43,14 +43,16 @@ This directory contains the language-agnostic conformance test suite for the **A
   1. `basic-session`: Reference end-to-end session with a cancelled retry (`traj-1#retry-1`)
   2. `branching-rewind`: Explicit standalone `EventBranch` rollback (`reason: "rewind"`) producing Delta child lineage (`traj-rw#rewind-1`)
   3. `parallel-tools-out-of-order`: Parallel tool calls completing out of order with zero phantom branches
-- **`v2/hydration/<case>/`** (`input.atif.jsonl` → `expected.atif.jsonl`): Standalone Phase 3 hydration golden pairs (7 cases, decoupled from stream consolidation) verifying idempotent structural derivation, `recompute: false` vs. `recompute: true` semantics, non-renumbering of non-1-based `step_id`s, multi-level lineage trees & native-only `Session.final_metrics`, external-parent preservation, nested `CanonicalMultiAction` + orthogonal `mcp` + compaction step-range resolution, and all-or-nothing `total_cost_usd` / uniform `cost_source` / `Action.metrics` / `GranularTokenUsage` rollups:
+- **`v2/hydration/<case>/`** (`input.atif.jsonl` → `expected.atif.jsonl`): Standalone Phase 3 hydration golden pairs (9 cases, decoupled from stream consolidation) verifying idempotent structural derivation, `recompute: false` vs. `recompute: true` semantics on both `Trajectory` and `Session` (including preserving explicit timestamps and `final_metrics` when nothing can be derived), non-renumbering of non-1-based `step_id`s, multi-level Delta chains & chronological `child_trajectory_ids` tie-breaking, multi-level lineage trees & native-only `Session.final_metrics`, external-parent preservation, nested `CanonicalMultiAction` + orthogonal `mcp` + compaction step-range resolution, and all-or-nothing `total_cost_usd` / uniform `cost_source` / `Action.metrics` / `GranularTokenUsage` rollups:
   1. `basic-structural-and-metrics`
   2. `cost-and-action-metrics`
-  3. `missing-external-parent`
-  4. `nested-multi-and-compaction`
-  5. `preserve-existing` (`recompute: false`, default)
-  6. `recompute-overwrite` (`recompute: true`)
-  7. `tree-and-native-session-metrics`
+  3. `delta-chain-and-child-order`
+  4. `missing-external-parent`
+  5. `nested-multi-and-compaction`
+  6. `preserve-existing` (`recompute: false`, default)
+  7. `recompute-overwrite` (`recompute: true`)
+  8. `session-recompute-overwrite` (`recompute: true`)
+  9. `tree-and-native-session-metrics`
 - **`v2/reader/<case>/`** (`input.atif-e.jsonl` → `expected.atif-e.jsonl` or `input.atif.jsonl` → `expected.atif.jsonl`): Golden lenient-reader pairs (5 cases) exercising Universal Reader Requirements and crash-tolerant `events` ingestion:
   1. `headerless-events`: Headerless `events` stream whose line 1 has `type: "event"`, synthesizing a canonical `meta` header on re-emission (`reader-headerless-stream`)
   2. `protojson-ints`: `protojson` decimal-string integer fields (and token ID arrays) coerced and re-emitted as canonical JSON numbers (no findings)
@@ -66,7 +68,7 @@ Golden pair runners (`v2/consolidation/`, `v2/hydration/`, `v2/reader/`) compare
 2. **Record order** (line sequence) is significant.
 3. **Numbers** compare by numeric value (e.g., `5000.0 == 5000`), with **`bool` strictly distinct from `int`/`float`** (`true != 1`, `false != 0`).
 4. **Timestamps** (`meta.create_time` excepted for consolidation when generated dynamically) compare as exact strings (preserving fractional-second formatting such as `.500Z`, nanoseconds, and offsets).
-5. **Optional arrays** (on `v2/consolidation/` and `v2/hydration/`): absent optional array fields compare equal to `[]` so `protojson`-based SDKs (where Proto3 `repeated` fields have no presence) match canonical emitters that serialize `ancestor_trajectory_ids: []` on root trajectories.
+5. **Optional arrays** (on `v2/consolidation/` and `v2/hydration/`): absent optional array fields compare equal to `[]` so `protojson`-based SDKs (where Proto3 `repeated` fields have no presence) match canonical emitters that serialize `ancestor_trajectory_ids: []` on root trajectories. This relaxation MUST NOT apply inside opaque `JsonObject` / `Extensions` subtrees keyed by: `annotations`, `arguments`, `data`, `extensions`, `headers`, `input_schema`, `output_schema`, `parameters`, `requested_schema`.
 6. **Float rollups** (`total_cost_usd`, granular `cost_usd`): use plain left-fold IEEE-754 addition (`total += x`) in step/action encounter order (never compensated summation such as Python 3.12's `sum()`).
 7. **Pinned `meta.manifest` projection**: `manifest.sessions[]` holds full deep copies of hydrated body `SessionRecord`s; `manifest.trajectories[]` projects `parent_trajectory_id`, `parent_reason`, `parent_step_id`, `parent_steps_excluded`, `agent: { name, model: { name } }`, `status`, `step_count`, `first_step_id`, `start_time`, and `end_time`.
 

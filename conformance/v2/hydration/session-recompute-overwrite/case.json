@@ -1,0 +1,4 @@
+{
+  "description": "With recompute=true, overwrites stale Session start_time, end_time, and native-only final_metrics (excluding copied original_trajectory_id steps) and reflects updates in meta.manifest, while preserving explicit Trajectory and Session timestamps and final_metrics when no timestamps or metric-bearing steps exist.",
+  "recompute": true
+}
