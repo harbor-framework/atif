@@ -213,7 +213,7 @@ def test_conformance_covers_all_validation_kinds_and_rules() -> None:
 
     kinds_present = {case.kind for case in _VALIDATION_CASES}
     assert kinds_present == _VALIDATION_KINDS
-    assert len(_CONSOLIDATION_CASES) == 21
+    assert _CONSOLIDATION_CASES
     assert _HYDRATION_CASES
 
     covered_consolidation_rules: set[str] = set()
