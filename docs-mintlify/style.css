@@ -75,3 +75,45 @@ pre > code[language="jsonl"] > .line:last-child {
 .dark pre > code[language="jsonl"] > .line {
   border-bottom-color: rgb(255 255 255 / 8%);
 }
+
+/* Override Mintlify Luma's default `[&_td]:min-w-[150px]`, which forces narrow
+   metadata columns (Status, Date, Breaking?) to hoard 150px each and pushes the
+   final Highlights/Description column off the right edge of the hidden-scrollbar
+   scroll area. */
+[data-component-part="scroll-area-viewport"]:has(table) {
+  overflow-x: auto !important;
+}
+
+[data-component-part="scroll-area-content"]:has(table) {
+  min-width: 100% !important;
+  max-width: 100% !important;
+}
+
+[data-component-part="scroll-area-content"] > div:has(> table) {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: auto;
+}
+
+table {
+  width: 100% !important;
+  min-width: 0 !important;
+  table-layout: auto;
+}
+
+table th,
+table td {
+  min-width: 0 !important;
+  vertical-align: top;
+}
+
+table th:not(:last-child),
+table td:not(:last-child) {
+  padding-right: 0.75rem;
+}
+
+table td code,
+table td a {
+  overflow-wrap: break-word;
+}

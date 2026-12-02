@@ -495,6 +495,7 @@ function buildDocsJson(versions, latest) {
           'guides/sdks-and-tooling',
           'guides/ecosystem',
           'guides/governance',
+          'ai-agents',
         ],
       },
       {
@@ -658,9 +659,9 @@ function buildDocsJson(versions, latest) {
         {
           header: 'Machine-Readable',
           items: [
-            { label: 'Agent Skill (skill.md)', href: '/skill.md' },
-            { label: 'llms.txt', href: '/llms.txt' },
-            { label: 'llms-full.txt', href: '/llms-full.txt' },
+            { label: 'AI Agents & Skill', href: '/ai-agents' },
+            { label: 'llms.txt', href: 'https://atif.harborframework.com/llms.txt' },
+            { label: 'llms-full.txt', href: 'https://atif.harborframework.com/llms-full.txt' },
             { label: 'JSON Schema', href: '/schema/v2.0/atif-record.schema.json' },
           ],
         },
@@ -716,7 +717,7 @@ function buildDocsJson(versions, latest) {
           {
             anchor: 'Agent Skill',
             icon: 'bot',
-            href: '/skill.md',
+            href: '/ai-agents',
           },
         ],
       },

@@ -74,16 +74,16 @@
         "header": "Machine-Readable",
         "items": [
           {
-            "label": "Agent Skill (skill.md)",
-            "href": "/skill.md"
+            "label": "AI Agents & Skill",
+            "href": "/ai-agents"
           },
           {
             "label": "llms.txt",
-            "href": "/llms.txt"
+            "href": "https://atif.harborframework.com/llms.txt"
           },
           {
             "label": "llms-full.txt",
-            "href": "/llms-full.txt"
+            "href": "https://atif.harborframework.com/llms-full.txt"
           },
           {
             "label": "JSON Schema",
@@ -157,7 +157,7 @@
         {
           "anchor": "Agent Skill",
           "icon": "bot",
-          "href": "/skill.md"
+          "href": "/ai-agents"
         }
       ]
     },
@@ -178,7 +178,8 @@
                   "guides/migrating-from-v1",
                   "guides/sdks-and-tooling",
                   "guides/ecosystem",
-                  "guides/governance"
+                  "guides/governance",
+                  "ai-agents"
                 ]
               },
               {
