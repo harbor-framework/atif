@@ -1,0 +1,3 @@
+{
+  "description": "Rule R9 late metrics/stop_reason events: no-op before any agent step, attach to current agent step in OBSERVED without leaving OBSERVED, and attach to most recent agent step when IDLE."
+}

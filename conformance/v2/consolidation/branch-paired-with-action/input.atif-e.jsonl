@@ -1,0 +1,5 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T10:00:00Z"}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T10:00:00Z","trajectory":{"agent":{"name":"my-agent"}}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T10:00:01Z","step":{"source":"agent","content":[{"action_id":"c1"}],"actions":[{"action_id":"c1","name":"Bash","arguments":{"command":"ls"}}],"stop_reason":"tools"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-2","branch":{"after_event_id":"ev-0","reason":"rewind"},"timestamp":"2026-10-30T10:00:02Z","action":{"action_id":"c1","output":[{"text":"README.md"}]}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-3","timestamp":"2026-10-30T10:00:03Z","step":{"source":"agent","content":[{"text":"Done."}],"stop_reason":"completed"}}}

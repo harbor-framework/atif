@@ -1,0 +1,3 @@
+{
+  "description": "Standalone { action } event opens Step 1 (R6) with synthesized ContentPart(type='action') and contributes 0 to total_llm_calls when devoid of metrics, model content, and stop_reason (Appendix A Row 9)."
+}

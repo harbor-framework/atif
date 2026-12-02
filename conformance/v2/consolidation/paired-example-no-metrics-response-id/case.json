@@ -1,0 +1,3 @@
+{
+  "description": "SPEC.md intro Paired Example verifying event.response_id does not fabricate an empty Step.metrics object when no metrics were emitted (Appendix A Row 4)."
+}

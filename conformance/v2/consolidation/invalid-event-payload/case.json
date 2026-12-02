@@ -1,0 +1,7 @@
+{
+  "description": "Malformed event records (missing trajectory_id on non-session event, missing session_id on session event, and zero known payload keys on ATIF-v2.0) emit consolidation-invalid-event-payload ERROR findings and are skipped while valid events consolidate cleanly.",
+  "rules": [
+    "consolidation-invalid-event-payload"
+  ],
+  "allow_invalid_input": true
+}

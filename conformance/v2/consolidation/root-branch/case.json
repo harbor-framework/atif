@@ -1,0 +1,3 @@
+{
+  "description": "Root branch (event.branch omitting after_event_id): displaced tip becomes traj-1#rewind-1 with parent_trajectory_id='traj-1', omitted parent_event_id/parent_step_id/parent_steps_excluded, and native steps 1..2."
+}

@@ -1,0 +1,1195 @@
+"""Unit and property tests for pure-fold stream consolidation (``atif.consolidation``)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from pydantic import BaseModel
+
+import atif
+from atif.consolidation import StreamConsolidator, consolidate
+from atif.findings import Finding, Severity
+from atif.hydration import TreeIndex, hydrate
+from atif.v2.canonical_actions import (
+    CanonicalAction,
+    CanonicalFileRead,
+    CanonicalMcpProvenance,
+    CanonicalMultiAction,
+    CanonicalShellCommand,
+)
+from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
+from atif.v2.models import (
+    ActionEvent,
+    AgentMetadata,
+    AgentMetadataPatch,
+    ApprovalInfo,
+    ContentPartEvent,
+    DocumentMeta,
+    EnvironmentDefinition,
+    EventBranch,
+    ExtensionPayload,
+    McpServerDefinition,
+    ModelMetadata,
+    ReasoningContent,
+    SandboxConfig,
+    Session,
+    SessionPatch,
+    SkillDefinition,
+    Step,
+    StepEvent,
+    SubagentDefinition,
+    ToolDefinition,
+    Trajectory,
+    TrajectoryEvent,
+    TrajectoryPatch,
+)
+from atif.v2.records import (
+    AtifRecord,
+    EventRecord,
+    ExtensionRecord,
+    MetaRecord,
+    SessionRecord,
+    StepRecord,
+    TrajectoryRecord,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+CONFORMANCE_CONSOLIDATION_DIR = REPO_ROOT / "conformance" / "v2" / "consolidation"
+CONFORMANCE_EVENTS_VALID_DIR = REPO_ROOT / "conformance" / "v2" / "events" / "valid"
+
+_PROVENANCE_KEYS = ("original_trajectory_id", "original_trajectory_reason")
+
+
+def _all_consolidation_inputs() -> list[Path]:
+    if not CONFORMANCE_CONSOLIDATION_DIR.is_dir():
+        return []
+    return sorted(
+        entry / "input.atif-e.jsonl"
+        for entry in CONFORMANCE_CONSOLIDATION_DIR.iterdir()
+        if not entry.is_symlink() and entry.is_dir() and (entry / "input.atif-e.jsonl").is_file()
+    )
+
+
+_CONSOLIDATION_INPUTS = _all_consolidation_inputs()
+
+
+def _strip_step_provenance(step: Step) -> dict[str, Any]:
+    data = step.model_dump(mode="python", exclude_none=True)
+    for key in _PROVENANCE_KEYS:
+        data.pop(key, None)
+    return data
+
+
+def _collect_mutable_ids(root: Any) -> list[tuple[int, str]]:
+    """Iteratively collect ``(id(obj), path)`` for every mutable container/model reachable."""
+    found: list[tuple[int, str]] = []
+    seen_traversal: set[int] = set()
+    stack: list[tuple[Any, str]] = [(root, "$")]
+
+    while stack:
+        obj, path = stack.pop()
+        obj_type = type(obj)
+        if obj_type in (type(None), bool, int, float, str, bytes) or isinstance(obj, Path):
+            continue
+
+        obj_id = id(obj)
+        if isinstance(obj, (BaseModel, list, dict, set)):
+            found.append((obj_id, path))
+
+        if obj_id in seen_traversal:
+            continue
+        seen_traversal.add(obj_id)
+
+        if obj_type is list:
+            for idx, item in enumerate(obj):
+                stack.append((item, f"{path}[{idx}]"))
+        elif obj_type is tuple:
+            for idx, item in enumerate(obj):
+                stack.append((item, f"{path}({idx})"))
+        elif obj_type is set:
+            for idx, item in enumerate(obj):
+                stack.append((item, f"{path}{{{idx}}}"))
+        elif obj_type is dict:
+            for k, v in obj.items():
+                stack.append((v, f"{path}.{k}"))
+        elif isinstance(obj, BaseModel):
+            for fk, fv in obj.__dict__.items():
+                stack.append((fv, f"{path}.{fk}"))
+            if obj.__pydantic_extra__:
+                found.append((id(obj.__pydantic_extra__), f"{path}.__extra__"))
+                for ek, ev in obj.__pydantic_extra__.items():
+                    stack.append((ev, f"{path}.__extra__.{ek}"))
+            priv = obj.__pydantic_private__
+            if priv:
+                for pk, pv in priv.items():
+                    if pk == "_record_order":
+                        continue
+                    if pk == "_step_envelopes":
+                        for env_key, (_, _, env_extra) in pv.items():
+                            if env_extra:
+                                stack.append((env_extra, f"{path}._step_envelopes[{env_key}]"))
+                        continue
+                    stack.append((pv, f"{path}.{pk}"))
+    return found
+
+
+def _assert_zero_shared_mutables(doc: AtifTrajectoriesDocument) -> None:
+    seen: dict[int, str] = {}
+    for obj_id, path in _collect_mutable_ids(doc):
+        assert obj_id not in seen, f"Shared mutable object at {path} and {seen[obj_id]}"
+        seen[obj_id] = path
+
+
+def _ev(
+    event_id: str,
+    timestamp: str,
+    *,
+    trajectory_id: str | None = "traj-1",
+    session_id: str | None = None,
+    response_id: str | None = None,
+    branch: EventBranch | None = None,
+    session: SessionPatch | None = None,
+    trajectory: TrajectoryPatch | None = None,
+    step: StepEvent | None = None,
+    action: ActionEvent | None = None,
+    extra: dict[str, Any] | None = None,
+) -> EventRecord:
+    ev_kwargs: dict[str, Any] = {
+        "event_id": event_id,
+        "timestamp": timestamp,
+        "response_id": response_id,
+        "branch": branch,
+        "session": session,
+        "trajectory": trajectory,
+        "step": step,
+        "action": action,
+    }
+    if extra:
+        ev_kwargs.update(extra)
+    return EventRecord(
+        session_id=session_id,
+        trajectory_id=trajectory_id,
+        event=TrajectoryEvent(**ev_kwargs),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Property Tests Across the Entire Consolidation Conformance Corpus
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _CONSOLIDATION_INPUTS, reason="conformance/ absent outside checkout")
+@pytest.mark.parametrize("input_path", _CONSOLIDATION_INPUTS, ids=lambda p: p.parent.name)
+def test_duplicate_event_invariance(input_path: Path) -> None:
+    """Interleaving duplicate events leaves output identical modulo dedup findings."""
+    doc = atif.load(input_path, format="v2_events")
+    assert isinstance(doc, AtifEventsDocument)
+
+    base_findings: list[Finding] = []
+    base_out = consolidate(doc, on_finding=base_findings.append)
+
+    duplicated_records: list[AtifRecord] = []
+    for rec in doc.to_records():
+        duplicated_records.append(rec)
+        if isinstance(rec, EventRecord):
+            duplicated_records.append(rec.model_copy(deep=True))
+
+    dup_findings: list[Finding] = []
+    dup_out = consolidate(duplicated_records, on_finding=dup_findings.append)
+
+    assert atif.dumps(dup_out) == atif.dumps(base_out)
+    ignored_rules = ("consolidation-duplicate-event-id", "consolidation-invalid-event-payload")
+    non_dup_base = [
+        (f.rule_id, f.severity, f.trajectory_id, f.step_id, f.action_id, f.field_path)
+        for f in base_findings
+        if f.rule_id not in ignored_rules
+    ]
+    non_dup_after = [
+        (f.rule_id, f.severity, f.trajectory_id, f.step_id, f.action_id, f.field_path)
+        for f in dup_findings
+        if f.rule_id not in ignored_rules
+    ]
+    assert non_dup_after == non_dup_base
+    assert any(f.rule_id == "consolidation-duplicate-event-id" for f in dup_findings)
+
+
+@pytest.mark.skipif(not _CONSOLIDATION_INPUTS, reason="conformance/ absent outside checkout")
+@pytest.mark.parametrize("input_path", _CONSOLIDATION_INPUTS, ids=lambda p: p.parent.name)
+def test_delta_splice_matches_self_contained_across_all_fixtures(input_path: Path) -> None:
+    """``TreeIndex.resolve_delta_steps()`` on Delta output matches ``self_contained=True`` steps."""
+    doc = atif.load(input_path, format="v2_events")
+    assert isinstance(doc, AtifEventsDocument)
+
+    delta_doc = consolidate(doc, self_contained=False)
+    sc_doc = consolidate(doc, self_contained=True)
+
+    delta_tree = TreeIndex.from_document(delta_doc)
+    assert [t.trajectory_id for t in delta_doc.trajectories] == [
+        t.trajectory_id for t in sc_doc.trajectories
+    ]
+
+    for sc_entry in sc_doc.trajectories:
+        tid = sc_entry.trajectory_id
+        spliced = delta_tree.resolve_delta_steps(tid)
+        assert [_strip_step_provenance(s) for s in spliced] == [
+            _strip_step_provenance(s) for s in sc_entry.steps
+        ], f"{input_path.parent.name}: mismatch for {tid}"
+
+        delta_entry = delta_tree.get(tid)
+        assert delta_entry is not None
+        if delta_entry.trajectory.parent_steps_excluded is True:
+            assert sc_entry.trajectory.parent_steps_excluded is False
+            assert sc_entry.trajectory.first_step_id == 1
+
+    # Also verify hydrate idempotence in-memory even for invalid-output cases.
+    assert atif.dumps(hydrate(delta_doc)) == atif.dumps(delta_doc)
+    assert atif.dumps(hydrate(sc_doc)) == atif.dumps(sc_doc)
+
+    # Zero shared mutable sub-objects in both modes.
+    _assert_zero_shared_mutables(delta_doc)
+    _assert_zero_shared_mutables(sc_doc)
+
+
+# ---------------------------------------------------------------------------
+# Repeatability, Incremental Feeding & Caller Mutation Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_repeatable_and_incremental_finalize_without_duplicate_findings() -> None:
+    """``finalize()`` is repeatable, non-destructive, and supports retroactive late branches."""
+    sc = StreamConsolidator()
+    sc.feed(
+        MetaRecord(
+            meta=DocumentMeta(
+                schema_version="ATIF-v2.0",
+                document_type="events",
+                create_time="2026-10-30T10:00:00Z",
+            )
+        )
+    )
+    sc.feed_all(
+        [
+            _ev(
+                "ev-0",
+                "2026-10-30T10:00:00Z",
+                trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="agent-x")),
+            ),
+            _ev(
+                "ev-1",
+                "2026-10-30T10:00:01Z",
+                step=StepEvent(source="user", content=[ContentPartEvent(text="Hi")]),
+            ),
+            # Duplicate ev-1 to verify findings never accumulate across finalize() calls.
+            _ev(
+                "ev-1",
+                "2026-10-30T10:00:01Z",
+                step=StepEvent(source="user", content=[ContentPartEvent(text="Dup")]),
+            ),
+            _ev(
+                "ev-2",
+                "2026-10-30T10:00:02Z",
+                step=StepEvent(
+                    source="agent",
+                    content=[ContentPartEvent(text="Draft")],
+                    stop_reason="cancelled",
+                ),
+            ),
+        ]
+    )
+
+    first = sc.finalize()
+    first_findings = sc.findings
+    second = sc.finalize()
+    second_findings = sc.findings
+
+    assert len(first_findings) == 1
+    assert first_findings == second_findings
+    assert atif.dumps(first) == atif.dumps(second)
+    assert [t.trajectory_id for t in first.trajectories] == ["traj-1"]
+
+    # Mutating `first` and `first_findings` must not affect subsequent `finalize()` calls.
+    first.trajectories[0].steps[0].content[0].text = "MUTATED"
+    first_findings.clear()
+    third = sc.finalize()
+    assert third.trajectories[0].steps[0].content[0].text == "Hi"
+    assert len(sc.findings) == 1
+
+    # Zero shared mutable objects between repeated finalize() outputs.
+    ids_second = {oid for oid, _ in _collect_mutable_ids(second)}
+    ids_third = {oid for oid, _ in _collect_mutable_ids(third)}
+    assert ids_second.isdisjoint(ids_third)
+
+    # Feed a retroactive branch jump moving `ev-2` off trunk onto `traj-1#retry-1`.
+    sc.feed(
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            branch=EventBranch(after_event_id="ev-1"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="Final")],
+                stop_reason="completed",
+            ),
+        )
+    )
+    fourth = sc.finalize(create_time="2026-10-30T10:00:09Z")
+    assert fourth.meta.create_time == "2026-10-30T10:00:09Z"
+    assert [t.trajectory_id for t in fourth.trajectories] == ["traj-1", "traj-1#retry-1"]
+    assert fourth.trajectories[0].steps[1].message_text == "Final"
+    assert fourth.trajectories[1].steps[0].message_text == "Draft"
+    assert len(sc.findings) == 1
+
+
+def test_caller_mutation_after_feed_does_not_corrupt_state() -> None:
+    """Mutating fed records, nested lists, or dicts after ``feed()`` leaves consolidator intact."""
+    sc = StreamConsolidator()
+    args_dict: dict[str, Any] = {"command": "pytest"}
+    ext_data: dict[str, Any] = {"score": 1.0, "nested": ["ok"]}
+
+    meta_rec = MetaRecord(
+        meta=DocumentMeta(
+            schema_version="ATIF-v2.0",
+            document_type="events",
+            extensions={"com.example.doc": {"v": 1}},
+        )
+    )
+    ev0 = _ev(
+        "ev-0",
+        "2026-10-30T10:00:00Z",
+        trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="my-agent"), tags=["keep"]),
+    )
+    ev1 = _ev(
+        "ev-1",
+        "2026-10-30T10:00:01Z",
+        step=StepEvent(
+            source="agent",
+            content=[ContentPartEvent(action_id="c1")],
+            actions=[ActionEvent(action_id="c1", name="Bash", arguments=args_dict)],
+            stop_reason="completed",
+        ),
+    )
+    ext_rec = ExtensionRecord(
+        trajectory_id="traj-1",
+        extension=ExtensionPayload(namespace="com.example.note", data=ext_data),
+    )
+
+    sc.feed_all([meta_rec, ev0, ev1, ext_rec])
+
+    # Mutate every caller-held reference after feeding.
+    assert meta_rec.meta.extensions is not None
+    meta_rec.meta.extensions["com.example.doc"]["v"] = 999
+    assert ev0.event.trajectory is not None
+    ev0.event.trajectory.tags.append("corrupted")
+    args_dict["command"] = "rm -rf /"
+    ext_data["nested"].append("tampered")
+
+    out = sc.finalize()
+    assert out.meta.extensions == {"com.example.doc": {"v": 1}}
+    assert out.trajectories[0].trajectory.tags == ["keep"]
+    assert out.trajectories[0].steps[0].actions[0].arguments == {"command": "pytest"}
+    assert out.extensions[0].extension.data == {"score": 1.0, "nested": ["ok"]}
+
+
+# ---------------------------------------------------------------------------
+# ATIF-v2.1 Forward Compatibility & Unknown Fields / Records
+# ---------------------------------------------------------------------------
+
+
+def test_v2_1_unknown_fields_and_records_survive_consolidation() -> None:
+    """``model_extra``, ``_meta_extra``, ``UnknownRecord``, and ``ExtensionRecord`` survive."""
+    raw = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "meta",
+                    "meta_env_extra": "kept",
+                    "meta": {
+                        "schema_version": "ATIF-v2.1",
+                        "document_type": "events",
+                        "create_time": "2026-10-30T10:00:00Z",
+                        "future_meta": {"flag": True},
+                    },
+                }
+            ),
+            json.dumps({"type": "future_checkpoint", "checkpoint_id": "cp-1"}),
+            json.dumps(
+                {
+                    "type": "event",
+                    "session_id": "sess-v21",
+                    "event": {
+                        "event_id": "sev-1",
+                        "timestamp": "2026-10-30T10:00:00Z",
+                        "session": {"title": "v2.1", "sess_extra": "a"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "event",
+                    "session_id": "sess-v21",
+                    "event": {
+                        "event_id": "sev-2",
+                        "timestamp": "2026-10-30T10:00:00Z",
+                        "session": {"sess_extra": "b"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "event",
+                    "session_id": "sess-v21",
+                    "trajectory_id": "traj-v21",
+                    "event": {
+                        "event_id": "ev-future",
+                        "timestamp": "2026-10-30T10:00:00Z",
+                        "checkpoint": {"id": "cp-1"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "event",
+                    "session_id": "sess-v21",
+                    "trajectory_id": "traj-v21",
+                    "event": {
+                        "event_id": "ev-0",
+                        "timestamp": "2026-10-30T10:00:00Z",
+                        "trajectory": {
+                            "traj_extra": 42,
+                            "agent": {
+                                "name": "future-agent",
+                                "agent_extra": "yes",
+                                "model": {"name": "m-next", "model_extra_key": 7},
+                            },
+                            "environments": [{"name": "e1", "os": "linux", "env_extra": "ok"}],
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "event",
+                    "session_id": "sess-v21",
+                    "trajectory_id": "traj-v21",
+                    "event": {
+                        "event_id": "ev-1",
+                        "timestamp": "2026-10-30T10:00:01Z",
+                        "response_id": "r1",
+                        "step": {
+                            "source": "agent",
+                            "step_extra": "s1",
+                            "content": [
+                                {"text": "part1"},
+                                {"text": "part2", "part_extra": "no-fold"},
+                                {"type": "model3d", "mesh": {"uri": "a.glb"}},
+                            ],
+                            "actions": [
+                                {
+                                    "action_id": "a1",
+                                    "name": "Click",
+                                    "action_extra": "x",
+                                    "canonical": {
+                                        "type": "browser_click",
+                                        "browser_click": {"selector": "#go"},
+                                    },
+                                }
+                            ],
+                            "metrics": {"input_tokens": 10, "output_tokens": 5, "m_extra": 99},
+                            "stop_reason": "completed",
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "extension",
+                    "session_id": "sess-v21",
+                    "trajectory_id": "traj-v21",
+                    "ext_env_extra": "pass",
+                    "extension": {"namespace": "com.example.future", "data": {"ok": True}},
+                }
+            ),
+        ]
+    )
+
+    loaded = atif.loads(raw, format="v2_events", unknown="preserve")
+    assert isinstance(loaded, AtifEventsDocument)
+    findings: list[Finding] = []
+    out = consolidate(loaded, on_finding=findings.append)
+    assert findings == []
+
+    lines = [json.loads(line) for line in atif.dumps(out).decode("utf-8").splitlines() if line]
+    assert lines[0]["meta_env_extra"] == "kept"
+    assert lines[0]["meta"]["schema_version"] == "ATIF-v2.1"
+    assert lines[0]["meta"]["future_meta"] == {"flag": True}
+    assert lines[1]["session"]["sess_extra"] == "b"
+    assert lines[2]["trajectory"]["traj_extra"] == 42
+    assert lines[2]["trajectory"]["agent"]["agent_extra"] == "yes"
+    assert lines[2]["trajectory"]["agent"]["model"]["model_extra_key"] == 7
+    assert lines[2]["trajectory"]["environments"][0]["env_extra"] == "ok"
+    step_obj = lines[3]["step"]
+    assert step_obj["step_extra"] == "s1"
+    # `part_extra` prevented folding "part1" and "part2" together!
+    assert len(step_obj["content"]) == 3
+    assert step_obj["content"][0] == {"type": "text", "text": "part1"}
+    assert step_obj["content"][1] == {"type": "text", "text": "part2", "part_extra": "no-fold"}
+    assert step_obj["content"][2] == {"type": "model3d", "mesh": {"uri": "a.glb"}}
+    assert step_obj["actions"][0]["action_extra"] == "x"
+    assert step_obj["actions"][0]["canonical"] == {
+        "type": "browser_click",
+        "browser_click": {"selector": "#go"},
+    }
+    assert step_obj["metrics"]["m_extra"] == 99
+    assert lines[4]["ext_env_extra"] == "pass"
+    assert lines[5] == {"type": "future_checkpoint", "checkpoint_id": "cp-1"}
+
+
+def test_empty_event_on_v2_1_still_emits_invalid_event_payload() -> None:
+    """Even on ``ATIF-v2.1``, a genuinely empty event with no ``model_extra`` emits an ERROR."""
+    records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.1", document_type="events")),
+        _ev("ev-empty", "2026-10-30T10:00:00Z"),
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:01Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+    ]
+    findings: list[Finding] = []
+    consolidate(records, on_finding=findings.append)
+    assert [f.rule_id for f in findings] == ["consolidation-invalid-event-payload"]
+
+
+# ---------------------------------------------------------------------------
+# Explicit `[]` Clear-Patches, Merge Operators & Folding Guards
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_empty_list_clear_patches() -> None:
+    """Explicit ``[]`` patches clear prior catalog & unkeyed list fields and omit empty arrays."""
+    records: list[AtifRecord] = [
+        _ev(
+            "sev-1",
+            "2026-10-30T10:00:00Z",
+            trajectory_id=None,
+            session_id="s1",
+            session=SessionPatch(tags=["s-tag"]),
+        ),
+        _ev(
+            "sev-2",
+            "2026-10-30T10:00:00Z",
+            trajectory_id=None,
+            session_id="s1",
+            session=SessionPatch(tags=[]),
+        ),
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            session_id="s1",
+            trajectory=TrajectoryPatch(
+                tags=["t1", "t2"],
+                agent=AgentMetadataPatch(
+                    name="my-agent",
+                    model=ModelMetadata(name="m1", supported_modalities=["text", "image"]),
+                    tools=[ToolDefinition(name="Bash")],
+                    skills=[SkillDefinition(name="debug")],
+                    mcp_servers=[McpServerDefinition(name="gh", args=["--stdio"], tools=["issue"])],
+                    subagents=[SubagentDefinition(name="worker", allowed_tools=["Bash"])],
+                ),
+                environments=[
+                    EnvironmentDefinition(
+                        name="dev",
+                        sandbox=SandboxConfig(type="docker", writable_roots=["/workspace"]),
+                    )
+                ],
+            ),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            session_id="s1",
+            trajectory=TrajectoryPatch(
+                tags=[],
+                agent=AgentMetadataPatch(
+                    model=ModelMetadata(supported_modalities=[]),
+                    tools=[],
+                    skills=[],
+                    mcp_servers=[McpServerDefinition(name="gh", args=[], tools=[])],
+                    subagents=[],
+                ),
+                environments=[
+                    EnvironmentDefinition(name="dev", sandbox=SandboxConfig(writable_roots=[]))
+                ],
+            ),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            session_id="s1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="done")]),
+        ),
+    ]
+    out = consolidate(records)
+    assert out.sessions[0].session.tags == []
+    traj = out.trajectories[0].trajectory
+    assert traj.tags == []
+    assert traj.agent.tools == []
+    assert traj.agent.skills == []
+    assert traj.agent.subagents == []
+    assert traj.agent.model is not None and traj.agent.model.supported_modalities == []
+    assert traj.agent.mcp_servers[0].args == []
+    assert traj.agent.mcp_servers[0].tools == []
+    assert traj.environments[0].sandbox is not None
+    assert traj.environments[0].sandbox.writable_roots == []
+
+    # Wire output omits cleared empty optional arrays.
+    dumped = [json.loads(line) for line in atif.dumps(out).decode("utf-8").splitlines() if line]
+    assert "tags" not in dumped[1]["session"]
+    traj_json = dumped[2]["trajectory"]
+    assert "tags" not in traj_json
+    assert "tools" not in traj_json["agent"]
+    assert "skills" not in traj_json["agent"]
+    assert "subagents" not in traj_json["agent"]
+    assert "supported_modalities" not in traj_json["agent"]["model"]
+    assert "args" not in traj_json["agent"]["mcp_servers"][0]
+    assert "tools" not in traj_json["agent"]["mcp_servers"][0]
+    assert "writable_roots" not in traj_json["environments"][0]["sandbox"]
+
+
+def test_reasoning_summarized_folding_and_non_folding() -> None:
+    """Unsigned reasoning folds iff ``bool(summarized)`` matches and neither is signed/redacted."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(
+                source="agent",
+                content=[
+                    ContentPartEvent(reasoning=ReasoningContent(text="a")),
+                    ContentPartEvent(reasoning=ReasoningContent(text="b", summarized=False)),
+                    ContentPartEvent(reasoning=ReasoningContent(text="c", summarized=True)),
+                    ContentPartEvent(reasoning=ReasoningContent(text="d", summarized=True)),
+                    ContentPartEvent(reasoning=ReasoningContent(text="e")),
+                ],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    parts = out.trajectories[0].steps[0].content
+    assert [p.reasoning.text for p in parts if p.reasoning is not None] == ["ab", "cd", "e"]
+
+
+def test_r2_metadata_only_sticky_errored_and_canonical_variant_switch() -> None:
+    """``R2`` metadata-only update preserves ``end_time``, ``errored`` stays sticky."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(action_id="c1")],
+                actions=[
+                    ActionEvent(
+                        action_id="c1",
+                        name="tool",
+                        errored=True,
+                        canonical=CanonicalAction(
+                            mcp=CanonicalMcpProvenance(server_name="srv", tool_name="t"),
+                            shell_command=CanonicalShellCommand(command="ls"),
+                        ),
+                    )
+                ],
+                stop_reason="tools",
+            ),
+        ),
+        # Metadata-only R2 update (no output, no end_time): must NOT advance end_time;
+        # `errored=False` must NOT clear sticky `errored=True`; variant switches to `file_read`.
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:09Z",
+            action=ActionEvent(
+                action_id="c1",
+                errored=False,
+                approval=ApprovalInfo(decision="approved", authority="user"),
+                canonical=CanonicalAction(file_read=CanonicalFileRead(path="README.md")),
+            ),
+        ),
+        # Next agent event must open Step 2 via R10 (R2 transitioned current_step to OBSERVED).
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:10Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="next")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    assert len(out.trajectories[0].steps) == 2
+    step1 = out.trajectories[0].steps[0]
+    assert step1.end_time == "2026-10-30T10:00:01Z"
+    act = step1.actions[0]
+    assert act.end_time is None
+    assert act.errored is True
+    assert act.approval is not None and act.approval.decision == "approved"
+    assert act.canonical is not None
+    assert act.canonical.type == "file_read"
+    assert act.canonical.shell_command is None
+    assert act.canonical.file_read is not None and act.canonical.file_read.path == "README.md"
+    assert act.canonical.mcp is not None and act.canonical.mcp.server_name == "srv"
+
+
+def test_r5_out_of_order_response_id_and_r7_r8_transitions() -> None:
+    """Out-of-order ``R5`` merges into matching earlier step without altering active FSM state."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            response_id="resp-1",
+            step=StepEvent(source="agent", content=[ContentPartEvent(text="A")]),
+        ),
+        # Different response_id -> R8 opens Step 2.
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            response_id="resp-2",
+            step=StepEvent(source="agent", content=[ContentPartEvent(text="B")]),
+        ),
+        # Out-of-order event for resp-1 -> R5 merges directly into Step 1, leaving Step 2 active!
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            response_id="resp-1",
+            step=StepEvent(source="agent", content=[ContentPartEvent(text="!")]),
+        ),
+        # Unset response_id while Step 2 has no stop_reason -> R7 coalesces into Step 2!
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="?")],
+                stop_reason="completed",
+            ),
+        ),
+        # Unset response_id after Step 2 set stop_reason -> R8 opens Step 3!
+        _ev(
+            "ev-5",
+            "2026-10-30T10:00:05Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="C")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    steps = out.trajectories[0].steps
+    assert [s.message_text for s in steps] == ["A!", "B?", "C"]
+    assert steps[0].event_ids == ["ev-1", "ev-3"]
+    assert steps[1].event_ids == ["ev-2", "ev-4"]
+    assert steps[2].event_ids == ["ev-5"]
+
+
+def test_r7_coalesced_action_upsert_fixture() -> None:
+    """Coalesced ``step.actions[]`` upsert by ``action_id`` preserves fields and ``event_ids``."""
+    fixture = CONFORMANCE_EVENTS_VALID_DIR / "r7-coalesced-action-upsert" / "input.atif-e.jsonl"
+    if not fixture.is_file():
+        pytest.skip("conformance/ absent outside checkout")
+    ev_doc = atif.load(fixture, format="v2_events")
+    assert isinstance(ev_doc, AtifEventsDocument)
+    findings: list[Finding] = []
+    out = consolidate(ev_doc, on_finding=findings.append)
+    assert [f.rule_id for f in findings] == ["consolidation-missing-agent-name"]
+    assert len(out.trajectories[0].steps) == 1
+    act = out.trajectories[0].steps[0].actions[0]
+    assert act.action_id == "c1"
+    assert act.name == "Bash"
+    assert act.arguments == {"command": "echo hi"}
+    assert act.event_ids == ["ev-1", "ev-2"]
+
+
+def test_multi_action_omitted_clear_replace_and_deep_nesting() -> None:
+    """Verify ``multi.actions`` preserve-on-None, replace-on-length-change/empty, and depth cap."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            action=ActionEvent(
+                action_id="m1",
+                name="batch",
+                canonical=CanonicalAction(
+                    multi=CanonicalMultiAction(
+                        actions=[CanonicalAction(shell_command=CanonicalShellCommand(command="a"))]
+                    )
+                ),
+            ),
+        ),
+        # Omitted `actions` keeps existing nested actions intact.
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            action=ActionEvent(
+                action_id="m1",
+                canonical=CanonicalAction(reason="keep", multi=CanonicalMultiAction()),
+            ),
+        ),
+        # Explicit empty `actions: []` clears nested actions.
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            action=ActionEvent(
+                action_id="m2",
+                name="batch2",
+                canonical=CanonicalAction(
+                    multi=CanonicalMultiAction(
+                        actions=[CanonicalAction(shell_command=CanonicalShellCommand(command="b"))]
+                    )
+                ),
+            ),
+        ),
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            action=ActionEvent(
+                action_id="m2",
+                canonical=CanonicalAction(multi=CanonicalMultiAction(actions=[])),
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    m1 = out.trajectories[0].steps[0].actions[0]
+    assert m1.canonical is not None and m1.canonical.multi is not None
+    assert m1.canonical.reason == "keep"
+    assert m1.canonical.multi.actions is not None and len(m1.canonical.multi.actions) == 1
+    m2 = out.trajectories[0].steps[1].actions[0]
+    assert m2.canonical is not None and m2.canonical.multi is not None
+    assert m2.canonical.multi.actions == []
+
+    # 100-level deep nested multi merges iteratively without RecursionError.
+    def _nested_multi(depth: int, *, exit_code: int | None = None) -> CanonicalAction:
+        node = CanonicalAction(
+            shell_command=CanonicalShellCommand(
+                command="echo" if exit_code is None else None,
+                exit_code=exit_code,
+            )
+        )
+        for _ in range(depth):
+            node = CanonicalAction(multi=CanonicalMultiAction(actions=[node]))
+        return node
+
+    deep_out = consolidate(
+        [
+            _ev(
+                "ev-0",
+                "2026-10-30T10:00:00Z",
+                trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+            ),
+            _ev(
+                "ev-1",
+                "2026-10-30T10:00:01Z",
+                action=ActionEvent(action_id="deep", name="d", canonical=_nested_multi(100)),
+            ),
+            _ev(
+                "ev-2",
+                "2026-10-30T10:00:02Z",
+                action=ActionEvent(action_id="deep", canonical=_nested_multi(100, exit_code=0)),
+            ),
+        ]
+    )
+    assert deep_out.trajectories[0].steps[0].actions[0].canonical is not None
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Edge Cases, Diagnostics, Subagent Branches & Error Handling
+# ---------------------------------------------------------------------------
+
+
+def test_branch_ignored_on_session_and_trajectory_and_invalid_payloads() -> None:
+    """Disallowed branch pairings emit warnings and keep payloads; invalid payloads are skipped."""
+    records: list[AtifRecord] = [
+        _ev(
+            "sev-1",
+            "2026-10-30T10:00:00Z",
+            trajectory_id=None,
+            session_id="s1",
+            branch=EventBranch(reason="rewind"),
+            session=SessionPatch(title="Kept"),
+        ),
+        # Session event with trajectory_id -> invalid payload.
+        _ev(
+            "sev-bad",
+            "2026-10-30T10:00:00Z",
+            trajectory_id="traj-1",
+            session_id="s1",
+            session=SessionPatch(title="Bad"),
+        ),
+        # Multiple mutually exclusive payloads -> invalid payload.
+        _ev(
+            "ev-multi-payload",
+            "2026-10-30T10:00:00Z",
+            session_id="s1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="x")]),
+            action=ActionEvent(action_id="a1", name="Bash"),
+        ),
+        # Empty event_id -> invalid payload.
+        _ev(
+            "",
+            "2026-10-30T10:00:00Z",
+            session_id="s1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="empty eid")]),
+        ),
+        # Empty session_id -> invalid payload.
+        _ev(
+            "ev-empty-sid",
+            "2026-10-30T10:00:00Z",
+            session_id="",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="empty sid")]),
+        ),
+        # Empty action_id -> invalid payload.
+        _ev(
+            "ev-empty-aid",
+            "2026-10-30T10:00:00Z",
+            session_id="s1",
+            action=ActionEvent(action_id="", name="Bash"),
+        ),
+        # Branch paired with trajectory -> warning, branch ignored, payload kept.
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:01Z",
+            session_id="s1",
+            branch=EventBranch(after_event_id="nonexistent"),
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="kept-agent")),
+        ),
+    ]
+    findings: list[Finding] = []
+    out = consolidate(records, on_finding=findings.append)
+    assert out.sessions[0].session.title == "Kept"
+    assert out.trajectories[0].trajectory.agent.name == "kept-agent"
+    # Zero-step trajectory falls back to event timestamp for start_time / end_time.
+    assert out.trajectories[0].trajectory.step_count == 0
+    assert out.trajectories[0].trajectory.start_time == "2026-10-30T10:00:01Z"
+    assert out.trajectories[0].trajectory.end_time == "2026-10-30T10:00:01Z"
+
+    counts = {}
+    for f in findings:
+        counts[f.rule_id] = counts.get(f.rule_id, 0) + 1
+    assert counts == {
+        "consolidation-branch-ignored": 2,
+        "consolidation-invalid-event-payload": 5,
+    }
+
+
+def test_standalone_branch_alias_chain_and_metadata_only_displaced_branch_skipped() -> None:
+    """Standalone branch aliases resolve transitively (including root); metadata-only tips skip."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        # Metadata-only branch tip that gets displaced before any step -> must be skipped!
+        _ev(
+            "ev-meta-only",
+            "2026-10-30T10:00:01Z",
+            trajectory=TrajectoryPatch(title="discarded-meta"),
+        ),
+        _ev(
+            "ev-rb-1",
+            "2026-10-30T10:00:02Z",
+            branch=EventBranch(after_event_id="ev-0", reason="rewind"),
+        ),
+        # Reference the standalone branch alias `ev-rb-1` directly!
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:03Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="v1")]),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:04Z",
+            branch=EventBranch(after_event_id="ev-rb-1", reason="rewind"),
+            step=StepEvent(source="user", content=[ContentPartEvent(text="v2")]),
+        ),
+    ]
+    out = consolidate(records)
+    assert [t.trajectory_id for t in out.trajectories] == ["traj-1", "traj-1#rewind-1"]
+    assert out.trajectories[0].trajectory.title is None
+    assert out.trajectories[0].steps[0].message_text == "v2"
+    assert out.trajectories[1].steps[0].message_text == "v1"
+    assert out.trajectories[1].trajectory.parent_event_id == "ev-0"
+
+
+def test_subagent_retry_branch_does_not_inherit_parent_action_id() -> None:
+    """A displaced retry branch of a subagent clears the subagent's own ``parent_action_id``."""
+    records: list[AtifRecord] = [
+        _ev(
+            "r-0",
+            "2026-10-30T10:00:00Z",
+            trajectory_id="root",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="coord")),
+        ),
+        _ev(
+            "r-1",
+            "2026-10-30T10:00:01Z",
+            trajectory_id="root",
+            action=ActionEvent(action_id="spawn-1", name="Spawn"),
+        ),
+        _ev(
+            "s-0",
+            "2026-10-30T10:00:02Z",
+            trajectory_id="sub-1",
+            trajectory=TrajectoryPatch(
+                parent_trajectory_id="root",
+                parent_reason="subagent",
+                parent_action_id="spawn-1",
+                agent=AgentMetadataPatch(name="worker"),
+            ),
+        ),
+        _ev(
+            "s-1",
+            "2026-10-30T10:00:03Z",
+            trajectory_id="sub-1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="go")]),
+        ),
+        _ev(
+            "s-2",
+            "2026-10-30T10:00:04Z",
+            trajectory_id="sub-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="bad")],
+                stop_reason="cancelled",
+            ),
+        ),
+        _ev(
+            "s-3",
+            "2026-10-30T10:00:05Z",
+            trajectory_id="sub-1",
+            branch=EventBranch(after_event_id="s-1"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="good")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    retry = out.get_trajectory("sub-1#retry-1")
+    assert retry is not None
+    assert retry.trajectory.parent_trajectory_id == "sub-1"
+    assert retry.trajectory.parent_action_id is None
+    assert retry.trajectory.parent_event_id == "s-1"
+    assert retry.trajectory.parent_step_id == 1
+    assert retry.trajectory.ancestor_trajectory_ids == ["root", "sub-1"]
+    assert retry.trajectory.trajectory_depth == 2
+
+
+def test_missing_names_serialize_cleanly_without_null_or_fabrication() -> None:
+    """Missing ``agent.name`` and ``action.name`` dump cleanly without ``"name": null``."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            trajectory_id="t-bare",
+            action=ActionEvent(action_id="a-no-name"),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            trajectory_id="t-partial",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(version="1.0")),
+        ),
+    ]
+    findings: list[Finding] = []
+    out = consolidate(records, on_finding=findings.append)
+    assert {f.rule_id for f in findings} == {
+        "consolidation-missing-agent-name",
+        "consolidation-missing-action-name",
+    }
+    assert all(f.severity == Severity.ERROR for f in findings)
+
+    dumped_text = atif.dumps(out).decode("utf-8")
+    assert '"name":null' not in dumped_text
+    assert '"agent":null' not in dumped_text
+    lines = [json.loads(line) for line in dumped_text.splitlines() if line]
+    assert "agent" not in lines[1]["trajectory"]
+    assert lines[2]["step"]["actions"] == [{"action_id": "a-no-name", "event_ids": ["ev-1"]}]
+    assert lines[3]["trajectory"]["agent"] == {"version": "1.0"}
+
+
+def test_headerless_origin_rejection_and_truncation_not_implemented() -> None:
+    """Verify headerless defaults, ``_origin`` propagation, bad record rejection, & truncation."""
+    with pytest.raises(NotImplementedError, match="Phase 3 truncation is reserved for Wave 2"):
+        consolidate([], truncation=cast(Any, "anything"))
+
+    sc = StreamConsolidator()
+    with pytest.raises(NotImplementedError, match="Phase 3 truncation is reserved for Wave 2"):
+        sc.finalize(truncation=cast(Any, {"max_bytes": 1024}))
+
+    with pytest.raises(ValueError, match="document_type='trajectories'"):
+        sc.feed(MetaRecord(meta=DocumentMeta(document_type="trajectories")))
+    with pytest.raises(ValueError, match="not allowed"):
+        sc.feed(SessionRecord(session_id="s1", session=Session()))
+    with pytest.raises(ValueError, match="not allowed"):
+        sc.feed(
+            TrajectoryRecord(
+                trajectory_id="t1",
+                trajectory=Trajectory(agent=AgentMetadata(name="a")),
+            )
+        )
+    with pytest.raises(ValueError, match="not allowed"):
+        sc.feed(StepRecord(trajectory_id="t1", step=Step(step_id=1, source="user")))
+
+    # Headerless events stream defaults schema_version to ATIF-v2.0 and omits create_time.
+    out = consolidate(
+        [
+            _ev(
+                "ev-0",
+                "2026-10-30T10:00:00Z",
+                trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+            )
+        ]
+    )
+    assert out.meta.schema_version == "ATIF-v2.0"
+    assert out.meta.document_type == "trajectories"
+    assert out.meta.create_time is None
+
+    # Preserve AtifEventsDocument._origin on consolidate().
+    ev_doc = AtifEventsDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="events"),
+        events=[
+            _ev(
+                "ev-0",
+                "2026-10-30T10:00:00Z",
+                trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+            )
+        ],
+    )
+    ev_doc._origin = Path("/tmp/synthetic.atif-e.jsonl")
+    assert consolidate(ev_doc)._origin == Path("/tmp/synthetic.atif-e.jsonl")

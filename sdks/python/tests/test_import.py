@@ -64,11 +64,13 @@ _EXPECTED_LAZY_EXPORTS = {
     "ReadLimits",
     "Rule",
     "Severity",
+    "StreamConsolidator",
     "TreeIndex",
     "UnsupportedFormatError",
     "UnsupportedVersionError",
     "ValidationContext",
     "Validator",
+    "consolidate",
     "default_rules",
     "detect_format",
     "dump",
@@ -115,6 +117,7 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "warnings",
         "blobs",
         "codec",
+        "consolidation",
         "errors",
         "findings",
         "hydration",
@@ -138,8 +141,8 @@ def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
         "    assert getattr(atif, n) is not None and n in atif.__dict__\n"
         "visible = set(dir(atif))\n"
         "assert {'v1', 'v2'} <= visible\n"
-        "assert {'blobs', 'codec', 'errors', 'findings', 'hydration', 'validation'}"
-        ".isdisjoint(visible), visible\n"
+        "assert {'blobs', 'codec', 'consolidation', 'errors', 'findings', 'hydration', "
+        "'validation'}.isdisjoint(visible), visible\n"
     )
     assert proc.returncode == 0, proc.stderr
 
@@ -190,6 +193,14 @@ def test_lazy_import_isolation_in_fresh_subprocesses() -> None:
         "[m for m in sys.modules if m.startswith('atif')]"
     )
     assert proc_hydrate.returncode == 0, proc_hydrate.stderr
+
+    proc_consolidate = _run_python(
+        "import sys; from atif import StreamConsolidator, consolidate; "
+        "assert 'atif.consolidation' in sys.modules; "
+        "assert not any(m == 'atif.v1' or m.startswith('atif.v1.') for m in sys.modules), "
+        "[m for m in sys.modules if m.startswith('atif')]"
+    )
+    assert proc_consolidate.returncode == 0, proc_consolidate.stderr
 
 
 @pytest.mark.parametrize("name", _PYPI_1_8_0_V1_ONLY)

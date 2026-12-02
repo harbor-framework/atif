@@ -1,0 +1,8 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T10:00:00Z"}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-a","event":{"event_id":"a-0","timestamp":"2026-10-30T10:00:00Z","trajectory":{"agent":{"name":"agent-a"}}}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-a","event":{"event_id":"a-1","timestamp":"2026-10-30T10:00:01Z","step":{"source":"user","content":[{"text":"Task A"}]}}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-a","event":{"event_id":"a-2","timestamp":"2026-10-30T10:00:02Z","step":{"source":"agent","content":[{"text":"A try 1"}],"stop_reason":"cancelled"}}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-a","event":{"event_id":"a-3","branch":{"after_event_id":"a-1"},"timestamp":"2026-10-30T10:00:03Z","step":{"source":"agent","content":[{"text":"A done"}],"stop_reason":"completed"}}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-b","event":{"event_id":"b-0","timestamp":"2026-10-30T10:00:04Z","trajectory":{"agent":{"name":"agent-b"}}}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-b","event":{"event_id":"b-1","timestamp":"2026-10-30T10:00:05Z","step":{"source":"user","content":[{"text":"Task B"}]}}}
+{"type":"event","session_id":"sess-mr","trajectory_id":"traj-b","event":{"event_id":"b-2","timestamp":"2026-10-30T10:00:06Z","step":{"source":"agent","content":[{"text":"B done"}],"stop_reason":"completed"}}}

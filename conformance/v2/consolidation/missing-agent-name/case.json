@@ -1,0 +1,7 @@
+{
+  "description": "Valid events stream whose trajectories never supply agent.name emits consolidation-missing-agent-name ERROR and serializes faithfully without fabricating names or null fields (Appendix A Row 12).",
+  "rules": [
+    "consolidation-missing-agent-name"
+  ],
+  "allow_invalid_output": true
+}

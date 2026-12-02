@@ -1,0 +1,3 @@
+{
+  "description": "Two retries and one rewind on the same parent (with omitted branch.reason) pinning per-(parent_trajectory_id, parent_reason) counter k in displacement order (Appendix A Row 8)."
+}

@@ -1,0 +1,7 @@
+{
+  "description": "Valid events stream whose standalone ActionEvent never supplies action.name emits consolidation-missing-action-name ERROR and serializes faithfully without fabricating a name (Appendix A Row 12).",
+  "rules": [
+    "consolidation-missing-action-name"
+  ],
+  "allow_invalid_output": true
+}

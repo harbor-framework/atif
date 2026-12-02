@@ -1,0 +1,3 @@
+{
+  "description": "Branch off an already-displaced branch producing depth-2 Delta grandchild lineage (traj-1 -> traj-1#rewind-1 -> traj-1#rewind-1#rewind-1)."
+}
