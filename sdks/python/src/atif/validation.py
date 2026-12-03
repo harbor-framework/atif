@@ -76,6 +76,20 @@ _MAX_V1_SUBAGENT_DEPTH = 64
 _VALID_FORMAT_KINDS: frozenset[str] = frozenset({"v1_trajectory", "v2_events", "v2_trajectories"})
 _RECORD_UNION_TAGS: frozenset[str] = _KNOWN_RECORD_TYPES | {"unknown"}
 
+# Reverse-DNS domain (at least two dot-separated labels, e.g. "com.harborframework.v1",
+# "com.anthropic.claude-code") or RFC 3986 URI (scheme ":" followed by non-whitespace,
+# non-control characters, e.g. "https://example.com/ext", "urn:example:ext").
+_EXT_NAMESPACE_RDNS_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\Z", re.ASCII
+)
+_EXT_NAMESPACE_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+\Z")
+
+
+def _is_valid_extension_namespace(ns: str) -> bool:
+    """Return ``True`` iff ``ns`` is a valid reverse-DNS domain or RFC 3986 URI."""
+    return bool(_EXT_NAMESPACE_RDNS_RE.match(ns) or _EXT_NAMESPACE_URI_RE.match(ns))
+
+
 _ALLOWED_EVENTS_BODY: frozenset[str] = frozenset({"event", "extension"})
 _ALLOWED_TRAJECTORIES_BODY: frozenset[str] = frozenset(
     {"session", "trajectory", "step", "extension"}
@@ -214,6 +228,7 @@ class _FieldSpec:
     sha256: bool = False
     timestamp: bool = False
     schema_version: bool = False
+    extension_namespace: bool = False
     ref: str | None = None
     item: _FieldSpec | None = None
     missing_rule_id: str = "schema-violation"
@@ -245,6 +260,7 @@ class _ObjectSpec:
 
 _S_STR = _FieldSpec("str")
 _S_NONEMPTY = _FieldSpec("str", min_length=1)
+_S_EXT_NAMESPACE = _FieldSpec("str", min_length=1, extension_namespace=True)
 _S_TS = _FieldSpec("str", timestamp=True)
 _S_SHA256 = _FieldSpec("str", sha256=True)
 _S_BOOL = _FieldSpec("bool")
@@ -837,7 +853,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
             fields={"after_event_id": _S_NONEMPTY, "reason": _S_NONEMPTY},
         ),
         "ExtensionPayload": _ObjectSpec(
-            fields={"namespace": _S_NONEMPTY, "data": _S_JSON_OBJ},
+            fields={"namespace": _S_EXT_NAMESPACE, "data": _S_JSON_OBJ},
             required=("namespace", "data"),
         ),
         # Canonical action models
@@ -1076,10 +1092,30 @@ class TrajectoryState:
     step_count: int | None
     first_step_id: int | None
     parent_steps_excluded: bool | None
+    parent_trajectory_id: str | None = None
+    parent_step_id: int | None = None
+    actual_first_step_id: int | None = None
+    first_step_line: int | None = None
+    step_ids_contiguous: bool = True
+    contiguous_last_step_id: int | None = None
     last_step_id: int | None = None
     last_step_start_time: str | None = None
     serialized_steps: int = 0
     seen_action_ids: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class _EventStepSnapshot:
+    """Immutable per-event snapshot enabling O(1) linear steps and accurate branch rewinds."""
+
+    parent_event_id: str | None
+    current_step_token: int | None
+    current_step_source: str | None
+    current_step_response_id: str | None
+    current_step_has_stop_reason: bool
+    current_step_observed: bool
+    added_actions: tuple[tuple[str, int], ...] = ()
+    added_response: tuple[str, int] | None = None
 
 
 @dataclass(slots=True)
@@ -1087,6 +1123,7 @@ class _EventTrajectoryState:
     """Bounded per-trajectory R2/R5/R7 step-coalescing tracker for ``events`` streams."""
 
     action_owner_step: dict[str, int] = field(default_factory=dict)
+    step_declared_actions: dict[int, set[str]] = field(default_factory=dict)
     response_id_to_step: dict[str, int] = field(default_factory=dict)
     next_step_token: int = 1
     current_step_token: int | None = None
@@ -1094,6 +1131,8 @@ class _EventTrajectoryState:
     current_step_response_id: str | None = None
     current_step_has_stop_reason: bool = False
     current_step_observed: bool = False
+    head_event_id: str | None = None
+    snapshots: dict[str, _EventStepSnapshot] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1112,9 +1151,10 @@ class ValidationContext:
     seen_trajectories: dict[str, TrajectoryState] = field(default_factory=dict)
     parent_edges: dict[str, tuple[str, int | None]] = field(default_factory=dict)
     seen_events: dict[str, set[str]] = field(default_factory=dict)
+    last_event_seq: int | None = None
     event_trajectories: dict[str, _EventTrajectoryState] = field(default_factory=dict)
     event_all_action_ids: dict[str, set[str]] = field(default_factory=dict)
-    pending_event_action_refs: dict[str, list[tuple[int | None, str, str]]] = field(
+    pending_event_action_refs: dict[str, list[tuple[int | None, int, str, str]]] = field(
         default_factory=dict
     )
 
@@ -1662,6 +1702,19 @@ def _validate_scalar_field(
                 "schema-violation",
                 Severity.ERROR,
                 f"String at {path!r} must have length >= {spec.min_length}.",
+                line=line,
+                trajectory_id=trajectory_id,
+                step_id=step_id,
+                action_id=action_id,
+                field_path=path,
+            )
+            return
+        if spec.extension_namespace and not _is_valid_extension_namespace(value):
+            emit(
+                "schema-violation",
+                Severity.ERROR,
+                f"Invalid extension namespace {value!r} at {path!r}; expected a reverse-DNS "
+                "domain (e.g. 'com.example.ext') or RFC 3986 URI.",
                 line=line,
                 trajectory_id=trajectory_id,
                 step_id=step_id,
@@ -2455,6 +2508,18 @@ def _validate_v2_object_tree(
                                 action_id=aid,
                                 field_path=fpath,
                             )
+                        elif not _is_valid_extension_namespace(ns):
+                            emit(
+                                "schema-violation",
+                                Severity.ERROR,
+                                f"Invalid extension namespace key {ns!r} in {fpath!r}; expected a "
+                                "reverse-DNS domain (e.g. 'com.example.ext') or RFC 3986 URI.",
+                                line=line,
+                                trajectory_id=tid,
+                                step_id=sid,
+                                action_id=aid,
+                                field_path=ns_path,
+                            )
                         if payload is None:
                             emit(
                                 "schema-violation",
@@ -2743,6 +2808,7 @@ def _process_v2_raw_record(
                 parent_tid = (
                     raw_parent if (type(raw_parent) is str and len(raw_parent) > 0) else None
                 )
+                parent_step_id = _as_exact_int(traj_dict.get("parent_step_id"))
                 excluded = (
                     traj_dict.get("parent_steps_excluded")
                     if type(traj_dict.get("parent_steps_excluded")) is bool
@@ -2750,6 +2816,32 @@ def _process_v2_raw_record(
                 )
                 step_count = _as_exact_int(traj_dict.get("step_count"))
                 first_step_id = _as_exact_int(traj_dict.get("first_step_id"))
+
+                if "parent_trajectory_id" not in traj_dict:
+                    if "trajectory_depth" in traj_dict:
+                        depth_val = _as_exact_int(traj_dict.get("trajectory_depth"))
+                        if depth_val is not None and depth_val != 0:
+                            emit(
+                                "schema-violation",
+                                Severity.ERROR,
+                                f"Root trajectory {env_tid!r} must have trajectory_depth == 0 "
+                                f"when supplied, got {depth_val}.",
+                                line=line,
+                                trajectory_id=env_tid,
+                                field_path="trajectory.trajectory_depth",
+                            )
+                    if "ancestor_trajectory_ids" in traj_dict:
+                        ancestors = traj_dict.get("ancestor_trajectory_ids")
+                        if type(ancestors) is list and len(ancestors) > 0:
+                            emit(
+                                "schema-violation",
+                                Severity.ERROR,
+                                f"Root trajectory {env_tid!r} must have empty "
+                                f"ancestor_trajectory_ids when supplied, got {ancestors!r}.",
+                                line=line,
+                                trajectory_id=env_tid,
+                                field_path="trajectory.ancestor_trajectory_ids",
+                            )
 
                 if excluded is True and (
                     parent_tid is None or parent_tid not in ctx.seen_trajectories
@@ -2780,6 +2872,8 @@ def _process_v2_raw_record(
                     step_count=step_count,
                     first_step_id=first_step_id,
                     parent_steps_excluded=excluded,
+                    parent_trajectory_id=parent_tid,
+                    parent_step_id=parent_step_id,
                 )
     elif rec_type == "step" and ctx.document_type == "trajectories" and env_tid is not None:
         state = ctx.seen_trajectories.get(env_tid)
@@ -2808,8 +2902,12 @@ def _process_v2_raw_record(
             if type(step_obj) is dict:
                 sid = _as_exact_int(step_obj.get("step_id"))
                 if sid is not None and sid >= 1:
+                    if state.actual_first_step_id is None:
+                        state.actual_first_step_id = sid
+                        state.first_step_line = line
                     if state.last_step_id is not None:
                         if sid != state.last_step_id + 1:
+                            state.step_ids_contiguous = False
                             emit(
                                 "non-contiguous-step-id",
                                 Severity.ERROR,
@@ -2822,6 +2920,7 @@ def _process_v2_raw_record(
                             )
                     elif state.first_step_id is not None:
                         if sid != state.first_step_id:
+                            state.step_ids_contiguous = False
                             emit(
                                 "non-contiguous-step-id",
                                 Severity.ERROR,
@@ -2833,6 +2932,7 @@ def _process_v2_raw_record(
                                 field_path="step.step_id",
                             )
                     elif state.parent_steps_excluded is not True and sid != 1:
+                        state.step_ids_contiguous = False
                         emit(
                             "non-contiguous-step-id",
                             Severity.ERROR,
@@ -2844,6 +2944,8 @@ def _process_v2_raw_record(
                             field_path="step.step_id",
                         )
                     state.last_step_id = sid
+                    if state.step_ids_contiguous:
+                        state.contiguous_last_step_id = sid
 
                 step_start = step_obj.get("start_time")
                 if type(step_start) is str:
@@ -2919,6 +3021,52 @@ def _process_v2_raw_record(
             emit.findings.extend(rule.check_record(ctx, line, record_for_rules))
 
 
+def _restore_branch_state(ev_state: _EventTrajectoryState, after_id: str | None) -> None:
+    """Restore open-step cursor and action/response ownership as of ``after_id`` (or root)."""
+    ev_state.action_owner_step.clear()
+    ev_state.response_id_to_step.clear()
+    if after_id is None:
+        ev_state.current_step_token = None
+        ev_state.current_step_source = None
+        ev_state.current_step_response_id = None
+        ev_state.current_step_has_stop_reason = False
+        ev_state.current_step_observed = False
+        ev_state.head_event_id = None
+        return
+    snap = ev_state.snapshots.get(after_id)
+    if snap is None:
+        ev_state.current_step_token = None
+        ev_state.current_step_source = None
+        ev_state.current_step_response_id = None
+        ev_state.current_step_has_stop_reason = False
+        ev_state.current_step_observed = False
+        ev_state.head_event_id = None
+        return
+    ev_state.current_step_token = snap.current_step_token
+    ev_state.current_step_source = snap.current_step_source
+    ev_state.current_step_response_id = snap.current_step_response_id
+    ev_state.current_step_has_stop_reason = snap.current_step_has_stop_reason
+    ev_state.current_step_observed = snap.current_step_observed
+    ev_state.head_event_id = after_id
+
+    chain: list[_EventStepSnapshot] = []
+    cur_id: str | None = after_id
+    seen_ids: set[str] = set()
+    while cur_id is not None and cur_id not in seen_ids:
+        seen_ids.add(cur_id)
+        cur_snap = ev_state.snapshots.get(cur_id)
+        if cur_snap is None:
+            break
+        chain.append(cur_snap)
+        cur_id = cur_snap.parent_event_id
+    for node in reversed(chain):
+        for aid, tok in node.added_actions:
+            ev_state.action_owner_step[aid] = tok
+        if node.added_response is not None:
+            rid, tok = node.added_response
+            ev_state.response_id_to_step[rid] = tok
+
+
 def _update_event_state(
     ev: dict[str, Any],
     *,
@@ -2928,6 +3076,25 @@ def _update_event_state(
     line: int,
     emit: _Emitter,
 ) -> None:
+    # Monotonic stream-wide event.seq check (SPEC.md: 1-based monotonic sequence number).
+    # Enforces non-decreasing order (`seq >= last_event_seq`), including across intervening
+    # events that omit `seq`, so at-least-once duplicate deliveries carrying identical `seq`
+    # remain `duplicate-event-id` WARNINGs while decreasing `seq` emits `schema-violation` ERROR.
+    seq_val = _as_exact_int(ev.get("seq"))
+    if seq_val is not None and 1 <= seq_val <= _INT64_MAX:
+        if ctx.last_event_seq is not None and seq_val < ctx.last_event_seq:
+            emit(
+                "schema-violation",
+                Severity.ERROR,
+                f"event.seq ({seq_val}) decreases below previous event.seq "
+                f"({ctx.last_event_seq}); seq must be monotonically non-decreasing.",
+                line=line,
+                trajectory_id=env_tid,
+                field_path="event.seq",
+            )
+        else:
+            ctx.last_event_seq = seq_val
+
     is_session_ev = "session" in ev
     scope_key = (
         f"__session__:{env_sid}"
@@ -2936,6 +3103,7 @@ def _update_event_state(
     )
     ev_id = ev.get("event_id")
     ev_id_str = ev_id if (type(ev_id) is str and len(ev_id) > 0) else None
+    is_duplicate_ev = False
 
     if scope_key is not None:
         seen_evs = ctx.seen_events.setdefault(scope_key, set())
@@ -2954,6 +3122,7 @@ def _update_event_state(
                 )
         if ev_id_str is not None:
             if ev_id_str in seen_evs:
+                is_duplicate_ev = True
                 emit(
                     "duplicate-event-id",
                     Severity.WARNING,
@@ -2977,17 +3146,23 @@ def _update_event_state(
 
     ev_state = ctx.event_trajectories.setdefault(env_tid, _EventTrajectoryState())
     if "branch" in ev:
-        # Reset implicit R7 coalescing cursor across explicit branch jumps.
-        ev_state.current_step_token = None
-        ev_state.current_step_source = None
-        ev_state.current_step_response_id = None
-        ev_state.current_step_has_stop_reason = False
-        ev_state.current_step_observed = False
+        branch_obj = ev.get("branch")
+        target_after_id: str | None = None
+        if type(branch_obj) is dict and "after_event_id" in branch_obj:
+            raw_after = branch_obj.get("after_event_id")
+            if type(raw_after) is str and len(raw_after) > 0:
+                target_after_id = raw_after
+        _restore_branch_state(ev_state, target_after_id)
+
+    parent_for_snap = ev_state.head_event_id
+    added_actions: list[tuple[str, int]] = []
+    added_response: tuple[str, int] | None = None
 
     raw_resp_id = ev.get("response_id")
     resp_id = raw_resp_id if (type(raw_resp_id) is str and len(raw_resp_id) > 0) else None
 
     def _resolve_agent_step_token() -> int:
+        nonlocal added_response
         if resp_id is not None and resp_id in ev_state.response_id_to_step:
             return ev_state.response_id_to_step[resp_id]
         if (
@@ -3009,6 +3184,7 @@ def _update_event_state(
         ev_state.current_step_observed = False
         if resp_id is not None:
             ev_state.response_id_to_step[resp_id] = token
+            added_response = (resp_id, token)
         return token
 
     step_ev = ev.get("step")
@@ -3025,7 +3201,9 @@ def _update_event_state(
         else:
             step_token = _resolve_agent_step_token()
             if resp_id is not None:
-                ev_state.response_id_to_step.setdefault(resp_id, step_token)
+                if resp_id not in ev_state.response_id_to_step:
+                    ev_state.response_id_to_step[resp_id] = step_token
+                    added_response = (resp_id, step_token)
                 if (
                     step_token == ev_state.current_step_token
                     and ev_state.current_step_response_id is None
@@ -3038,6 +3216,7 @@ def _update_event_state(
                 ev_state.current_step_has_stop_reason = True
 
         all_acts = ctx.event_all_action_ids.setdefault(env_tid, set())
+        step_acts = ev_state.step_declared_actions.setdefault(step_token, set())
         seen_in_event: set[str] = set()
         actions = step_ev.get("actions")
         if type(actions) is list:
@@ -3059,7 +3238,10 @@ def _update_event_state(
                             field_path=f"event.step.actions[{idx}].action_id",
                         )
                     else:
+                        if owner is None:
+                            added_actions.append((act_id, step_token))
                         ev_state.action_owner_step[act_id] = step_token
+                        step_acts.add(act_id)
                     seen_in_event.add(act_id)
                     all_acts.add(act_id)
         content = step_ev.get("content")
@@ -3068,9 +3250,9 @@ def _update_event_state(
                 if type(part) is not dict:
                     continue
                 ref_aid = part.get("action_id")
-                if type(ref_aid) is str and len(ref_aid) > 0 and ref_aid not in all_acts:
+                if type(ref_aid) is str and len(ref_aid) > 0 and ref_aid not in step_acts:
                     ctx.pending_event_action_refs.setdefault(env_tid, []).append(
-                        (line, ref_aid, f"event.step.content[{idx}].action_id")
+                        (line, step_token, ref_aid, f"event.step.content[{idx}].action_id")
                     )
 
     act_ev = ev.get("action")
@@ -3081,23 +3263,44 @@ def _update_event_state(
             if owner is not None:
                 if owner == ev_state.current_step_token:
                     ev_state.current_step_observed = True
+                ev_state.step_declared_actions.setdefault(owner, set()).add(act_id)
             else:
                 step_token = _resolve_agent_step_token()
                 ev_state.action_owner_step[act_id] = step_token
+                ev_state.step_declared_actions.setdefault(step_token, set()).add(act_id)
+                added_actions.append((act_id, step_token))
             ctx.event_all_action_ids.setdefault(env_tid, set()).add(act_id)
+
+    if ev_id_str is not None and not is_duplicate_ev and ev_id_str not in ev_state.snapshots:
+        ev_state.snapshots[ev_id_str] = _EventStepSnapshot(
+            parent_event_id=parent_for_snap,
+            current_step_token=ev_state.current_step_token,
+            current_step_source=ev_state.current_step_source,
+            current_step_response_id=ev_state.current_step_response_id,
+            current_step_has_stop_reason=ev_state.current_step_has_stop_reason,
+            current_step_observed=ev_state.current_step_observed,
+            added_actions=tuple(added_actions),
+            added_response=added_response,
+        )
+        ev_state.head_event_id = ev_id_str
 
 
 def _finish_v2(ctx: ValidationContext, emit: _Emitter, custom_rules: Sequence[Rule]) -> None:
-    # unresolved-action-ref: unresolved event.step.content[].action_id references in events streams.
+    # unresolved-action-ref: event.step.content[].action_id must resolve within the same step.
     for tid, refs in ctx.pending_event_action_refs.items():
-        all_acts = ctx.event_all_action_ids.get(tid, set())
-        for ref_line, ref_aid, ref_path in refs:
-            if ref_aid not in all_acts:
+        ev_state = ctx.event_trajectories.get(tid)
+        for ref_line, ref_step_token, ref_aid, ref_path in refs:
+            step_acts = (
+                ev_state.step_declared_actions.get(ref_step_token, set())
+                if ev_state is not None
+                else set()
+            )
+            if ref_aid not in step_acts:
                 emit(
                     "unresolved-action-ref",
                     Severity.ERROR,
-                    f"ContentPart action_id {ref_aid!r} does not resolve to any Action in "
-                    f"trajectory {tid!r}.",
+                    f"ContentPart action_id {ref_aid!r} does not resolve to any Action in the "
+                    f"same logical step of trajectory {tid!r}.",
                     line=ref_line,
                     trajectory_id=tid,
                     action_id=ref_aid,
@@ -3119,6 +3322,7 @@ def _finish_v2(ctx: ValidationContext, emit: _Emitter, custom_rules: Sequence[Ru
 
     # lineage-cycle: cycle detection in parent_trajectory_id lineage edges (iterative 3-color DFS).
     color: dict[str, int] = {}
+    cyclic_nodes: set[str] = set()
     for start_node in sorted(ctx.parent_edges):
         if color.get(start_node, 0) != 0:
             continue
@@ -3132,6 +3336,7 @@ def _finish_v2(ctx: ValidationContext, emit: _Emitter, custom_rules: Sequence[Ru
             if state_c == 1:
                 cycle_start = path_index[cur]
                 cycle = path_nodes[cycle_start:]
+                cyclic_nodes.update(cycle)
                 cycle_str = " -> ".join((*cycle, cur))
                 anchor = min(
                     cycle,
@@ -3157,6 +3362,90 @@ def _finish_v2(ctx: ValidationContext, emit: _Emitter, custom_rules: Sequence[Ru
             cur = ctx.parent_edges[cur][0]
         for node in path_nodes:
             color[node] = 2
+
+    # non-contiguous-step-id (Delta prefix coverage): verify every Delta child's effective
+    # parent chain supplies contiguous steps 1..prefix_end (without forbidding valid late-tool
+    # forks where first_step_id > parent_step_id + 1 as long as parent supplies 1..prefix_end).
+    eff_max_cache: dict[str, int] = {}
+    eff_visiting: set[str] = set()
+
+    def _effective_contiguous_max(tid: str) -> int:
+        if tid in eff_max_cache:
+            return eff_max_cache[tid]
+        if tid in eff_visiting or tid in cyclic_nodes:
+            return 0
+        state = ctx.seen_trajectories.get(tid)
+        if state is None:
+            return 0
+        eff_visiting.add(tid)
+        try:
+            if state.parent_steps_excluded is not True:
+                if (
+                    state.serialized_steps > 0
+                    and state.actual_first_step_id == 1
+                    and state.contiguous_last_step_id is not None
+                ):
+                    result = state.contiguous_last_step_id
+                else:
+                    result = 0
+            else:
+                parent_id = state.parent_trajectory_id
+                if (
+                    parent_id is None
+                    or parent_id not in ctx.seen_trajectories
+                    or parent_id in cyclic_nodes
+                ):
+                    result = 0
+                else:
+                    parent_max = _effective_contiguous_max(parent_id)
+                    if state.actual_first_step_id is not None:
+                        prefix_end = state.actual_first_step_id - 1
+                    elif state.first_step_id is not None:
+                        prefix_end = state.first_step_id - 1
+                    else:
+                        prefix_end = state.parent_step_id or 0
+                    if prefix_end <= parent_max:
+                        if (
+                            state.serialized_steps > 0
+                            and state.actual_first_step_id == prefix_end + 1
+                            and state.contiguous_last_step_id is not None
+                        ):
+                            result = state.contiguous_last_step_id
+                        else:
+                            result = prefix_end
+                    else:
+                        result = parent_max
+            eff_max_cache[tid] = result
+            return result
+        finally:
+            eff_visiting.remove(tid)
+
+    for tid, state in ctx.seen_trajectories.items():
+        if state.parent_steps_excluded is not True or tid in cyclic_nodes:
+            continue
+        parent_id = state.parent_trajectory_id
+        if parent_id is None or parent_id not in ctx.seen_trajectories or parent_id in cyclic_nodes:
+            continue
+        if state.actual_first_step_id is not None:
+            prefix_end = state.actual_first_step_id - 1
+        elif state.first_step_id is not None:
+            prefix_end = state.first_step_id - 1
+        else:
+            prefix_end = state.parent_step_id or 0
+        if prefix_end <= 0:
+            continue
+        parent_max = _effective_contiguous_max(parent_id)
+        if prefix_end > parent_max:
+            emit(
+                "non-contiguous-step-id",
+                Severity.ERROR,
+                f"Delta trajectory {tid!r} requires inherited steps 1..{prefix_end} from parent "
+                f"{parent_id!r}, but parent chain only supplies steps 1..{parent_max}.",
+                line=state.first_step_line or state.line,
+                trajectory_id=tid,
+                step_id=state.actual_first_step_id or state.first_step_id,
+                field_path="step.step_id" if state.first_step_line else "trajectory.first_step_id",
+            )
 
     for rule in custom_rules:
         emit.findings.extend(rule.finish(ctx))
