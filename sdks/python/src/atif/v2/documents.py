@@ -243,7 +243,8 @@ class AtifTrajectoriesDocument(BaseModel):
 
         Raises:
             KeyError: If ``trajectory_id`` or a required Delta parent is absent from this document.
-            ValueError: If a cycle is detected or Delta chain depth exceeds ``max_depth``.
+            ValueError: If a cycle is detected, Delta chain depth exceeds ``max_depth``, or the
+                parent chain does not supply contiguous inherited steps ``1..prefix_end``.
         """
         if max_depth <= 0:
             raise ValueError("max_depth must be positive")
@@ -289,7 +290,24 @@ class AtifTrajectoriesDocument(BaseModel):
             if prefix_end is None:
                 resolved = list(bundle.steps)
             else:
-                resolved = [step for step in resolved if step.step_id <= prefix_end]
+                if prefix_end < 0:
+                    raise ValueError(
+                        f"Delta trajectory {bundle.trajectory_id!r} requires invalid negative "
+                        f"inherited prefix length ({prefix_end})."
+                    )
+                prefix = [step for step in resolved if step.step_id <= prefix_end]
+                if len(prefix) != prefix_end or any(
+                    step.step_id != idx + 1 for idx, step in enumerate(prefix)
+                ):
+                    actual_ids = [step.step_id for step in prefix]
+                    missing = sorted(set(range(1, prefix_end + 1)) - set(actual_ids))
+                    raise ValueError(
+                        f"Delta trajectory {bundle.trajectory_id!r} requires contiguous "
+                        f"inherited steps 1..{prefix_end} from parent "
+                        f"{bundle.trajectory.parent_trajectory_id!r}, but parent chain is "
+                        f"missing step_id(s) {missing} (found {actual_ids})."
+                    )
+                resolved = prefix
                 resolved.extend(bundle.steps)
 
         return [_copy_step(step) for step in resolved]

@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import tarfile
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -1010,3 +1011,257 @@ def test_mutated_document_lists_are_source_of_truth_in_to_records() -> None:
     assert v2.ReasoningContent._default_list_fields == frozenset()
     assert "tags" in v2.TrajectoryPatch._default_list_fields
     assert {"content", "actions", "citations", "event_ids"} <= v2.Step._default_list_fields
+
+
+@pytest.mark.parametrize("buffering", [-1, 0])
+@pytest.mark.parametrize("payload_len", [16, 700])
+def test_iter_records_yields_immediately_on_open_pipe(buffering: int, payload_len: int) -> None:
+    """Flushed newline-terminated events yield immediately while producer keeps pipe open."""
+    r_fd, w_fd = os.pipe()
+    ev1 = (
+        f'{{"type":"event","trajectory_id":"t1","event":{{"event_id":"ev-1","seq":1,'
+        f'"timestamp":"2026-10-30T10:00:01Z","step":{{"source":"user",'
+        f'"content":[{{"text":"{"x" * payload_len}"}}]}}}}}}\n'
+    ).encode()
+    ev2 = (
+        b'{"type":"event","trajectory_id":"t1","event":{"event_id":"ev-2","seq":2,'
+        b'"timestamp":"2026-10-30T10:00:02Z","step":{"source":"agent","content":[{"text":"ok"}]}}}\n'
+    )
+
+    rf = os.fdopen(r_fd, "rb", buffering=buffering)
+    wf = os.fdopen(w_fd, "wb", buffering=0)
+    try:
+        wf.write(_META_EVENTS + ev1)
+        it = atif.iter_records(rf)
+
+        batch1: list[v2.AtifRecord] = []
+        err1: list[BaseException] = []
+
+        def _pull_two() -> None:
+            try:
+                batch1.append(next(it))
+                batch1.append(next(it))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                err1.append(exc)
+
+        t1 = threading.Thread(target=_pull_two, daemon=True)
+        t1.start()
+        t1.join(timeout=2.0)
+        assert not t1.is_alive(), "iter_records() blocked waiting for a second event or EOF"
+        assert not err1
+        assert len(batch1) == 2
+        assert isinstance(batch1[0], v2.MetaRecord)
+        assert isinstance(batch1[1], v2.EventRecord)
+        assert batch1[1].event.event_id == "ev-1"
+
+        # Producer writes a second event and stays idle again.
+        wf.write(ev2)
+        batch2: list[v2.AtifRecord] = []
+        err2: list[BaseException] = []
+
+        def _pull_one() -> None:
+            try:
+                batch2.append(next(it))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                err2.append(exc)
+
+        t2 = threading.Thread(target=_pull_one, daemon=True)
+        t2.start()
+        t2.join(timeout=2.0)
+        assert not t2.is_alive(), "iter_records() blocked on second flushed event"
+        assert not err2
+        assert len(batch2) == 1
+        assert isinstance(batch2[0], v2.EventRecord)
+        assert batch2[0].event.event_id == "ev-2"
+
+        wf.close()
+        assert list(it) == []
+    finally:
+        if not wf.closed:
+            wf.close()
+        rf.close()
+
+
+def test_repeated_meta_conflicting_schema_version_raises() -> None:
+    """Repeated events-stream meta with a different schema_version raises AtifDecodeError."""
+    meta_v21 = b'{"type":"meta","meta":{"schema_version":"ATIF-v2.1","document_type":"events"}}\n'
+    conflicting = _META_EVENTS + _EV1 + meta_v21 + _EV2
+
+    with pytest.raises(atif.AtifDecodeError, match="schema_version") as exc_loads:
+        atif.loads(conflicting)
+    assert exc_loads.value.line == 3
+
+    with pytest.raises(atif.AtifDecodeError, match="schema_version") as exc_iter:
+        list(atif.iter_records(io.BytesIO(conflicting)))
+    assert exc_iter.value.line == 3
+
+    # Headerless prefix followed by v2.1 meta then conflicting v2.0 meta also raises.
+    with pytest.raises(atif.AtifDecodeError, match="schema_version") as exc_late:
+        atif.loads(_EV1 + meta_v21 + _META_EVENTS + _EV2)
+    assert exc_late.value.line == 3
+
+    # Matching v2.1 repeated meta still takes the INFO reader-repeated-meta path.
+    findings: list[atif.Finding] = []
+    ok_doc = atif.loads(meta_v21 + _EV1 + meta_v21 + _EV2, on_finding=findings.append)
+    assert isinstance(ok_doc, v2.AtifEventsDocument)
+    assert ok_doc.meta.schema_version == "ATIF-v2.1"
+    assert [f.rule_id for f in findings] == ["reader-repeated-meta"]
+
+
+def test_event_writer_modes_and_restart_safety(tmp_path: Path) -> None:
+    """Default mode='a' resumes without overwriting or duplicating line-1 meta."""
+    ev1 = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="e1",
+            seq=1,
+            timestamp="2026-10-30T10:00:01Z",
+            step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text="first")]),
+        ),
+    )
+    ev2 = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="e2",
+            seq=2,
+            timestamp="2026-10-30T10:00:02Z",
+            step=v2.StepEvent(source="agent", content=[v2.ContentPartEvent(text="second")]),
+        ),
+    )
+    ev3 = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="e3",
+            seq=1,
+            timestamp="2026-10-30T10:00:03Z",
+            step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text="fresh")]),
+        ),
+    )
+
+    path = tmp_path / "run.atif-e.jsonl"
+    with atif.EventWriter(path) as w1:
+        w1.write(ev1)
+
+    # Restart with default mode="a" preserves ev1 and skips duplicate meta.
+    with atif.EventWriter(path) as w2:
+        w2.write(ev2)
+
+    lines = path.read_bytes().splitlines()
+    assert len(lines) == 3
+    findings: list[atif.Finding] = []
+    resumed = atif.load(path, on_finding=findings.append)
+    assert isinstance(resumed, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in resumed.events] == ["e1", "e2"]
+    assert findings == []
+
+    # Conflicting schema_version on mode="a" raises AtifDecodeError without modifying file.
+    before = path.read_bytes()
+    with pytest.raises(atif.AtifDecodeError, match="schema_version"):
+        atif.EventWriter(path, schema_version="ATIF-v2.1")
+    assert path.read_bytes() == before
+
+    # Existing trajectories file is rejected on mode="a".
+    traj_path = tmp_path / "traj.atif.jsonl"
+    traj_path.write_bytes(_META_TRAJ)
+    with pytest.raises(atif.AtifDecodeError, match="document_type"):
+        atif.EventWriter(traj_path)
+
+    # Unterminated crash-truncated tail is rejected on mode="a" with shard-rotation guidance.
+    crashed_path = tmp_path / "crashed.atif-e.jsonl"
+    crashed_path.write_bytes(_META_EVENTS + b'{"type":"event","broken')
+    with pytest.raises(ValueError, match="shard"):
+        atif.EventWriter(crashed_path)
+    assert crashed_path.read_bytes() == _META_EVENTS + b'{"type":"event","broken'
+
+    # mode="x" refuses existing path and creates a new one.
+    with pytest.raises(FileExistsError):
+        atif.EventWriter(path, mode="x")
+    excl_path = tmp_path / "excl.atif-e.jsonl"
+    with atif.EventWriter(excl_path, mode="x") as wx:
+        wx.write(ev1)
+    assert len(excl_path.read_bytes().splitlines()) == 2
+
+    # mode="w" explicitly overwrites and writes a fresh header.
+    with atif.EventWriter(path, mode="w") as ww:
+        ww.write(ev3)
+    overwritten = atif.load(path)
+    assert isinstance(overwritten, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in overwritten.events] == ["e3"]
+
+    # Gzip append writes a second gzip member without a duplicate meta.
+    gz_path = tmp_path / "run.atif-e.jsonl.gz"
+    with atif.EventWriter(gz_path) as gz1:
+        gz1.write(ev1)
+    with atif.EventWriter(gz_path) as gz2:
+        gz2.write(ev2)
+    gz_findings: list[atif.Finding] = []
+    gz_doc = atif.load(gz_path, on_finding=gz_findings.append)
+    assert isinstance(gz_doc, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in gz_doc.events] == ["e1", "e2"]
+    assert gz_findings == []
+
+    # Passed-in "ab" file stream skips duplicate meta when non-empty, writes meta when empty.
+    ab_path = tmp_path / "stream-ab.atif-e.jsonl"
+    with ab_path.open("ab") as fh, atif.EventWriter(fh) as sw1:
+        sw1.write(ev1)
+    with ab_path.open("ab") as fh, atif.EventWriter(fh) as sw2:
+        sw2.write(ev2)
+    ab_findings: list[atif.Finding] = []
+    ab_doc = atif.load(ab_path, on_finding=ab_findings.append)
+    assert isinstance(ab_doc, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in ab_doc.events] == ["e1", "e2"]
+    assert ab_findings == []
+
+    # Invalid mode raises ValueError.
+    with pytest.raises(ValueError, match="Invalid EventWriter mode"):
+        atif.EventWriter(io.BytesIO(), mode="r")  # ty: ignore[invalid-argument-type]
+
+
+def test_event_writer_validates_envelope_identifiers() -> None:
+    """EventWriter rejects malformed trajectory/session envelopes before writing any bytes."""
+    buf = io.BytesIO()
+    step_ev = v2.TrajectoryEvent(
+        event_id="e-step",
+        timestamp="2026-10-30T10:00:01Z",
+        step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text="hi")]),
+    )
+    session_ev = v2.TrajectoryEvent(
+        event_id="e-sess",
+        timestamp="2026-10-30T10:00:00Z",
+        session=v2.SessionPatch(title="demo"),
+    )
+
+    with atif.EventWriter(buf, auto_seq=True) as writer:
+        header_len = len(buf.getvalue())
+
+        # Trajectory-scoped event with session_id but missing trajectory_id -> ValueError, 0 bytes.
+        with pytest.raises(ValueError, match="trajectory_id"):
+            writer.write(v2.EventRecord(session_id="s1", event=step_ev))
+        assert len(buf.getvalue()) == header_len
+
+        # Empty trajectory_id -> ValueError, 0 bytes.
+        with pytest.raises(ValueError, match="trajectory_id"):
+            writer.write(v2.EventRecord(trajectory_id="", event=step_ev))
+        assert len(buf.getvalue()) == header_len
+
+        # Session-scoped event missing session_id -> ValueError, 0 bytes.
+        with pytest.raises(ValueError, match="session_id"):
+            writer.write(v2.EventRecord(event=session_ev))
+        assert len(buf.getvalue()) == header_len
+
+        # Session-scoped event setting trajectory_id -> ValueError, 0 bytes.
+        with pytest.raises(ValueError, match="omit 'trajectory_id'"):
+            writer.write(v2.EventRecord(session_id="s1", trajectory_id="t1", event=session_ev))
+        assert len(buf.getvalue()) == header_len
+
+        # Valid session-scoped event (omitting trajectory_id) succeeds with seq=1 (unbumped).
+        writer.write(v2.EventRecord(session_id="s1", event=session_ev))
+        # Valid trajectory-scoped event succeeds with seq=2.
+        writer.write(v2.EventRecord(session_id="s1", trajectory_id="t1", event=step_ev))
+
+    doc = atif.loads(buf.getvalue())
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [(e.event.event_id, e.event.seq, e.trajectory_id) for e in doc.events] == [
+        ("e-sess", 1, None),
+        ("e-step", 2, "t1"),
+    ]

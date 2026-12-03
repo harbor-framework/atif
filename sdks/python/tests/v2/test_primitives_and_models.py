@@ -390,6 +390,48 @@ def test_trajectories_document_helpers_delta_resolution_and_antialiasing() -> No
     with pytest.raises(ValueError, match="Cycle detected"):
         cyc_doc.resolve_delta_steps("a")
 
+    # Delta step-gap guard: parent [1, 2] + Delta child first_step_id=5 raises ValueError,
+    # while valid late-tool fork parent [1, 2], parent_step_id=1, first_step_id=3 succeeds.
+    gap_parent = v2.TrajectoryWithSteps(
+        trajectory_id="p",
+        trajectory=v2.Trajectory(agent=v2.AgentMetadata(name="x"), step_count=2, first_step_id=1),
+        steps=[
+            v2.Step(step_id=1, source="user"),
+            v2.Step(step_id=2, source="agent"),
+        ],
+    )
+    gap_child = v2.TrajectoryWithSteps(
+        trajectory_id="gap",
+        trajectory=v2.Trajectory(
+            agent=v2.AgentMetadata(name="x"),
+            parent_trajectory_id="p",
+            parent_step_id=1,
+            parent_steps_excluded=True,
+            first_step_id=5,
+            step_count=1,
+        ),
+        steps=[v2.Step(step_id=5, source="agent")],
+    )
+    late_tool_child = v2.TrajectoryWithSteps(
+        trajectory_id="late-tool",
+        trajectory=v2.Trajectory(
+            agent=v2.AgentMetadata(name="x"),
+            parent_trajectory_id="p",
+            parent_step_id=1,
+            parent_steps_excluded=True,
+            first_step_id=3,
+            step_count=1,
+        ),
+        steps=[v2.Step(step_id=3, source="agent")],
+    )
+    gap_doc = v2.AtifTrajectoriesDocument(
+        meta=v2.DocumentMeta(document_type="trajectories"),
+        trajectories=[gap_parent, gap_child, late_tool_child],
+    )
+    with pytest.raises(ValueError, match=r"missing step_id\(s\) \[3, 4\]"):
+        gap_doc.resolve_delta_steps("gap")
+    assert [s.step_id for s in gap_doc.resolve_delta_steps("late-tool")] == [1, 2, 3]
+
 
 def test_harbor_v1_compat_extension_is_lazy_and_preserves_extra() -> None:
     traj = v2.Trajectory(

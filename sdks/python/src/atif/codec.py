@@ -65,6 +65,7 @@ _READER_CONTEXT: dict[str, Any] = {"protojson_ints": True}
 FormatKind = Literal["v1_trajectory", "v2_events", "v2_trajectories"]
 CompressionKind = Literal["none", "gzip"]
 CompressOption = Literal["auto", "none", "gzip"]
+EventWriterMode = Literal["a", "w", "x"]
 UnknownPolicy = Literal["skip", "preserve", "error"]
 FindingCallback = Callable[[Finding], None]
 Source = Path | str | BinaryIO | TextIO
@@ -83,6 +84,18 @@ def _reject_json_constant(token: str) -> NoReturn:
 @dataclass(frozen=True, slots=True)
 class ReadLimits:
     """Byte-level resource bounds enforced during detection and streaming reads.
+
+    The default ``max_line_bytes`` (16 MiB) satisfies the ATIF v2.0 normative reader
+    floor. Because :func:`dumps` and :func:`dump` serialize in-memory documents
+    faithfully without automatic inline truncation (deferred to Wave 2 blob
+    externalization), producers and consumers exchanging lines larger than 16 MiB
+    (for example a 17 MiB system prompt) must agree on an elevated
+    ``ReadLimits(max_line_bytes=...)`` across :func:`load`, :func:`loads`,
+    :func:`iter_records`, and validation entry points for lossless round-tripping::
+
+        limits = atif.ReadLimits(max_line_bytes=32 * 1024 * 1024)
+        raw = atif.dumps(doc)
+        reloaded = atif.loads(raw, limits=limits)
 
     Attributes:
         max_line_bytes: Maximum byte length of a single NDJSON line (excluding line
@@ -135,6 +148,14 @@ class _ByteReader:
         raise NotImplementedError
 
 
+def _read_some(reader: _ByteReader, size: int) -> bytes:
+    """Read up to ``size`` bytes using ``read1`` when available to avoid blocking pipes."""
+    read1 = getattr(reader, "read1", None)
+    if callable(read1):
+        return cast(bytes, read1(size))
+    return reader.read(size)
+
+
 class _PrefixedByteReader(_ByteReader):
     """Prepends already-peeked bytes ahead of an underlying reader without requiring seek()."""
 
@@ -154,6 +175,18 @@ class _PrefixedByteReader(_ByteReader):
             self._pos = end
             return chunk
         return self._inner.read(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        if self._pos < len(self._prefix):
+            if size < 0:
+                head = self._prefix[self._pos :]
+                self._pos = len(self._prefix)
+                return head
+            end = min(len(self._prefix), self._pos + size)
+            chunk = self._prefix[self._pos : end]
+            self._pos = end
+            return chunk
+        return _read_some(self._inner, size if size >= 0 else _CHUNK_SIZE)
 
 
 def _encode_text_preserving_surrogates(text: str) -> bytes:
@@ -305,13 +338,23 @@ class _BoundedGzipReader(_ByteReader):
             raise zlib.error("Trailing garbage after gzip stream")
 
 
-def _read_up_to(reader: _ByteReader, limit: int) -> bytes:
+def _peek_magic(reader: _ByteReader) -> bytes:
+    """Peek up to ``_MAGIC_PEEK_BYTES`` without stalling live NDJSON pipes on small headers."""
     buf = bytearray()
-    while len(buf) < limit:
-        chunk = reader.read(limit - len(buf))
+    while len(buf) < _MAGIC_PEEK_BYTES:
+        chunk = _read_some(reader, _MAGIC_PEEK_BYTES - len(buf))
         if not chunk:
             break
         buf.extend(chunk)
+        if (
+            len(buf) >= 4
+            and not buf.startswith(_GZIP_MAGIC)
+            and not buf.startswith(_ZSTD_MAGIC)
+            and b"\n" in buf
+            and b"\x00" not in buf
+            and buf.lstrip(_UTF8_BOM + b" \t\r\n").startswith(b"{")
+        ):
+            break
     return bytes(buf)
 
 
@@ -336,7 +379,7 @@ def _unwrap_compression(
     reader: _ByteReader, limits: ReadLimits
 ) -> tuple[_ByteReader, CompressionKind]:
     """Sniff magic bytes, reject zstd/tar archives, and wrap gzip streams safely."""
-    header = _read_up_to(reader, _MAGIC_PEEK_BYTES)
+    header = _peek_magic(reader)
     if header.startswith(_ZSTD_MAGIC):
         raise UnsupportedFormatError(
             "Zstandard (.zst) streams are not supported in Wave 1 yet. "
@@ -459,7 +502,7 @@ def _read_first_line_for_detect(
         remaining = byte_budget - total_read
         if remaining <= 0:
             try:
-                probe = reader.read(1)
+                probe = _read_some(reader, 1)
             except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
                 deferred_err = exc
                 break
@@ -469,7 +512,7 @@ def _read_first_line_for_detect(
 
         read_cap = min(_CHUNK_SIZE, remaining + 1, limits.max_line_bytes - effective_len + 3)
         try:
-            chunk = reader.read(max(1, read_cap))
+            chunk = _read_some(reader, max(1, read_cap))
         except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
             deferred_err = exc
             break
@@ -944,7 +987,7 @@ def _iter_physical_lines(
         remaining = byte_budget - total_bytes
         if remaining <= 0:
             try:
-                probe = reader.read(1)
+                probe = _read_some(reader, 1)
             except EOFError as exc:
                 if allow_truncated_gzip:
                     yield from _drain_complete_lines()
@@ -973,7 +1016,7 @@ def _iter_physical_lines(
 
         read_cap = min(_CHUNK_SIZE, remaining + 1, limits.max_line_bytes - effective_len + 3)
         try:
-            chunk = reader.read(max(1, read_cap))
+            chunk = _read_some(reader, max(1, read_cap))
         except EOFError as exc:
             if allow_truncated_gzip:
                 yield from _drain_complete_lines()
@@ -1043,35 +1086,34 @@ def _iter_v2_records_from_reader(
     )
 
     seen_meta = False
+    first_schema_version: str | None = None
     emitted_any = False
 
-    # 1-record lookahead so `v2_events` tolerates an unterminated or JSON-unparseable final
-    # line (`reader-truncated-tail`) without hiding mid-stream corruption or newline-terminated
-    # schema errors.
-    current = next(line_iter, None)
-    while current is not None:
-        line_no, raw_line, terminated = current
-        nxt = next(line_iter, None)
-        is_last = nxt is None
-
+    # Parse and yield valid records immediately without lookahead so live pipes
+    # receive flushed events while producers are idle. Only peek ahead on
+    # decode failure in `v2_events` to distinguish a crash-truncated final line
+    # (`reader-truncated-tail`) from mid-stream corruption.
+    for line_no, raw_line, terminated in line_iter:
         try:
             record = _parse_record_internal(raw_line, line=line_no, on_finding=on_finding)
         except AtifDecodeError as exc:
             is_unparseable_or_unterminated = (not terminated) or isinstance(
                 exc, _JsonSyntaxDecodeError
             )
-            if is_events and is_last and is_unparseable_or_unterminated:
-                if not truncated_gzip_emitted:
-                    _emit(
-                        on_finding,
-                        Finding(
-                            rule_id="reader-truncated-tail",
-                            severity=Severity.WARNING,
-                            message=f"Ignored unparseable final line in events stream: {exc}",
-                            line=line_no,
-                        ),
-                    )
-                return
+            if is_events and is_unparseable_or_unterminated:
+                nxt = next(line_iter, None)
+                if nxt is None:
+                    if not truncated_gzip_emitted:
+                        _emit(
+                            on_finding,
+                            Finding(
+                                rule_id="reader-truncated-tail",
+                                severity=Severity.WARNING,
+                                message=f"Ignored unparseable final line in events stream: {exc}",
+                                line=line_no,
+                            ),
+                        )
+                    return
             raise
 
         if isinstance(record, MetaRecord):
@@ -1085,11 +1127,23 @@ def _iter_v2_records_from_reader(
             if is_events:
                 if not seen_meta and not emitted_any:
                     seen_meta = True
+                    first_schema_version = record.meta.schema_version
                     emitted_any = True
                     yield record
                 else:
-                    if not seen_meta and on_late_meta is not None:
-                        on_late_meta(record)
+                    if (
+                        first_schema_version is not None
+                        and record.meta.schema_version != first_schema_version
+                    ):
+                        raise AtifDecodeError(
+                            f"line {line_no}: conflicting meta.schema_version "
+                            f"{record.meta.schema_version!r} (expected {first_schema_version!r})",
+                            line=line_no,
+                        )
+                    if not seen_meta:
+                        first_schema_version = record.meta.schema_version
+                        if on_late_meta is not None:
+                            on_late_meta(record)
                     seen_meta = True
                     _emit(
                         on_finding,
@@ -1108,6 +1162,7 @@ def _iter_v2_records_from_reader(
                         line=line_no,
                     )
                 seen_meta = True
+                first_schema_version = record.meta.schema_version
                 emitted_any = True
                 yield record
         elif isinstance(record, UnknownRecord):
@@ -1144,8 +1199,6 @@ def _iter_v2_records_from_reader(
                 )
             emitted_any = True
             yield record
-
-        current = nxt
 
 
 def iter_records(
@@ -1300,8 +1353,93 @@ def write_records(
         flush_fn()
 
 
+def _stream_already_has_content(stream: BinaryIO | TextIO) -> bool:
+    """Return ``True`` when an open stream is already positioned past byte 0 or in append mode."""
+    seekable_fn = getattr(stream, "seekable", None)
+    is_seekable = bool(seekable_fn()) if callable(seekable_fn) else False
+    if is_seekable:
+        try:
+            return stream.tell() > 0
+        except OSError:
+            pass
+    stream_mode = getattr(stream, "mode", "")
+    return isinstance(stream_mode, str) and "a" in stream_mode
+
+
+def _verify_existing_events_file(dest_path: Path, *, schema_version: str) -> None:
+    """Verify an existing uncompressed events file is safe to append without duplicating ``meta``.
+
+    Checks line 1 (bounded by ``DEFAULT_LIMITS.max_line_bytes``) for a compatible
+    ``MetaRecord`` (``document_type == "events"`` and matching ``schema_version``) and verifies
+    the file ends cleanly on ``b'\\n'`` so appending never embeds a crash-truncated partial line
+    in the middle of the stream.
+    """
+    max_read = DEFAULT_LIMITS.max_line_bytes + len(_UTF8_BOM) + 3
+    with dest_path.open("rb") as existing_fh:
+        raw_line1 = existing_fh.readline(max_read)
+        if not raw_line1:
+            return
+        has_nl = raw_line1.endswith(b"\n")
+        line1 = _strip_optional_cr(raw_line1[:-1] if has_nl else raw_line1)
+        if line1.startswith(_UTF8_BOM):
+            line1 = line1[len(_UTF8_BOM) :]
+        if len(line1) > DEFAULT_LIMITS.max_line_bytes:
+            raise LimitExceededError(
+                f"line 1: existing header exceeds max_line_bytes ({DEFAULT_LIMITS.max_line_bytes})"
+            )
+        parsed = _parse_record_internal(line1, line=1, on_finding=None)
+        if not isinstance(parsed, MetaRecord):
+            raise AtifDecodeError(
+                f"line 1: cannot append to {dest_path}: expected line-1 'meta' record, "
+                f"got {parsed.type!r}",
+                line=1,
+            )
+        if parsed.meta.document_type != "events":
+            raise AtifDecodeError(
+                f"line 1: cannot append to {dest_path}: expected meta.document_type 'events', "
+                f"got {parsed.meta.document_type!r}",
+                line=1,
+            )
+        if parsed.meta.schema_version != schema_version:
+            raise AtifDecodeError(
+                f"line 1: cannot append to {dest_path}: conflicting meta.schema_version "
+                f"{parsed.meta.schema_version!r} (expected {schema_version!r})",
+                line=1,
+            )
+        existing_fh.seek(-1, os.SEEK_END)
+        if existing_fh.read(1) != b"\n":
+            raise ValueError(
+                f"Cannot append to {dest_path}: file does not end with a newline "
+                "(possible crash-truncated tail). Rotate to a fresh event shard per restart "
+                "(for example events-002.atif-e.jsonl) instead of appending into a partial line."
+            )
+
+
 class EventWriter:
-    """Streaming ATIF v2.0 Event Producer writing line-1 ``meta`` and flushed NDJSON events."""
+    """Streaming ATIF v2.0 Event Producer writing line-1 ``meta`` and flushed NDJSON events.
+
+    Write modes (``mode``):
+        * ``"a"`` (default — safe resume/append): Creates the file and writes line-1 ``meta``
+          if the target path does not exist or is empty. On an existing non-empty uncompressed
+          path, verifies line-1 ``meta`` compatibility (``document_type == "events"`` and
+          matching ``schema_version``) and trailing newline termination, then appends without
+          emitting a duplicate ``meta``. On an existing non-empty gzip path, appends a fresh
+          gzip member without a duplicate ``meta`` (read seamlessly as multi-member gzip).
+          On a caller-owned stream that is already positioned past byte 0 or opened in append
+          mode, skips emitting a duplicate ``meta``.
+        * ``"w"`` (explicit overwrite): Truncates any existing file and writes a fresh line-1
+          ``meta`` header.
+        * ``"x"`` (exclusive create): Fails with :class:`FileExistsError` if the path already
+          exists; otherwise creates it and writes line-1 ``meta``.
+
+    Restart & crash-recovery guidance:
+        If a harness crashes mid-line leaving an unterminated tail, ``mode="a"`` refuses to
+        append with :class:`ValueError` so the partial line is never embedded mid-file. For
+        resilient restarts after crashes, rotate to a new monotonically named shard per run
+        (e.g. ``events-001.atif-e.jsonl``, ``events-002.atif-e.jsonl``) with ``mode="x"`` or
+        ``mode="a"``; shard readers tolerate a truncated tail on an older shard while
+        preserving every preceding event.
+    """
 
     def __init__(
         self,
@@ -1312,7 +1450,10 @@ class EventWriter:
         auto_seq: bool = False,
         extensions: Extensions | None = None,
         compress: CompressOption = "auto",
+        mode: EventWriterMode = "a",
     ) -> None:
+        if mode not in ("a", "w", "x"):
+            raise ValueError(f"Invalid EventWriter mode {mode!r}; expected 'a', 'w', or 'x'.")
         self._auto_seq = auto_seq
         self._seq = 0
         self._closed = False
@@ -1321,7 +1462,7 @@ class EventWriter:
         self._text_dest: TextIO | None = None
         self._bin_dest: BinaryIO | None = None
 
-        mode = _resolve_compress(dest, compress)
+        compress_kind = _resolve_compress(dest, compress)
         header = MetaRecord(
             meta=DocumentMeta(
                 schema_version=schema_version,
@@ -1331,16 +1472,32 @@ class EventWriter:
             )
         )
         header_bytes = dump_record(header) + b"\n"
+        write_header = True
 
         try:
             if isinstance(dest, io.TextIOBase):
-                if mode == "gzip":
+                if compress_kind == "gzip":
                     raise ValueError("Cannot write gzip-compressed bytes to a text stream.")
-                self._text_dest = cast(TextIO, dest)
+                text_dest = cast(TextIO, dest)
+                if mode == "a" and _stream_already_has_content(text_dest):
+                    write_header = False
+                self._text_dest = text_dest
             elif isinstance(dest, (str, Path)):
-                raw_fh = self._stack.enter_context(Path(dest).open("wb"))  # noqa: SIM115
+                dest_path = Path(dest)
+                if mode == "w":
+                    open_mode = "wb"
+                elif mode == "x":
+                    open_mode = "xb"
+                else:
+                    existing_size = dest_path.stat().st_size if dest_path.exists() else 0
+                    if existing_size > 0:
+                        if compress_kind == "none":
+                            _verify_existing_events_file(dest_path, schema_version=schema_version)
+                        write_header = False
+                    open_mode = "ab"
+                raw_fh = self._stack.enter_context(dest_path.open(open_mode))  # noqa: SIM115
                 self._owned_raw = raw_fh
-                if mode == "gzip":
+                if compress_kind == "gzip":
                     gz = self._stack.enter_context(
                         gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0)
                     )
@@ -1349,7 +1506,9 @@ class EventWriter:
                     self._bin_dest = raw_fh
             else:
                 bin_fh = cast(BinaryIO, dest)
-                if mode == "gzip":
+                if mode == "a" and _stream_already_has_content(bin_fh):
+                    write_header = False
+                if compress_kind == "gzip":
                     gz = self._stack.enter_context(
                         gzip.GzipFile(filename="", mode="wb", fileobj=bin_fh, mtime=0)
                     )
@@ -1357,8 +1516,9 @@ class EventWriter:
                 else:
                     self._bin_dest = bin_fh
 
-            self._write_raw(header_bytes)
-            self.flush()
+            if write_header:
+                self._write_raw(header_bytes)
+                self.flush()
         except BaseException:
             self.close()
             raise
@@ -1378,6 +1538,22 @@ class EventWriter:
                 f"EventWriter only accepts EventRecord or ExtensionRecord, "
                 f"got {type(record).__name__}"
             )
+        if isinstance(record, EventRecord):
+            if record.event.session is not None:
+                if not record.session_id:
+                    raise ValueError(
+                        "Session-scoped EventRecord (with event.session set) requires a "
+                        "non-empty 'session_id'."
+                    )
+                if record.trajectory_id is not None:
+                    raise ValueError(
+                        "Session-scoped EventRecord (with event.session set) must omit "
+                        "'trajectory_id'."
+                    )
+            elif not record.trajectory_id:
+                raise ValueError(
+                    "Trajectory-scoped EventRecord requires a non-empty 'trajectory_id'."
+                )
         out_record: EventRecord | ExtensionRecord = record
         if self._auto_seq and isinstance(record, EventRecord):
             if record.event.seq is None:
@@ -1657,7 +1833,15 @@ def dump(
 
 
 def dumps(doc: V1Trajectory | AtifEventsDocument | AtifTrajectoriesDocument) -> bytes:
-    """Serialize an ATIF v1.x or v2.x document to UTF-8 ``bytes``."""
+    """Serialize an ATIF v1.x or v2.x document to UTF-8 ``bytes``.
+
+    Note:
+        Lines are serialized verbatim without automatic truncation (inline truncation and
+        blob externalization are deferred to Wave 2). If a serialized record exceeds the
+        default 16 MiB :attr:`ReadLimits.max_line_bytes` reader floor, pass a matching
+        elevated ``ReadLimits(max_line_bytes=...)`` to :func:`loads`, :func:`load`,
+        :func:`iter_records`, and validation functions when reading the payload back.
+    """
     buf = io.BytesIO()
     dump(doc, buf, atomic=False, compress="none")
     return buf.getvalue()
@@ -1672,6 +1856,7 @@ __all__ = [
     "CompressionKind",
     "DetectedFormat",
     "EventWriter",
+    "EventWriterMode",
     "FindingCallback",
     "FormatKind",
     "ReadLimits",
