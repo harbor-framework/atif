@@ -93,7 +93,7 @@ Aliases are evaluated in strict precedence order. Only non-negative signed 64-bi
 Two ATIF v1.x trajectory dicts `actual` and `expected` are **round-trip equivalent** when they compare equal after applying the following normalizations (without modifying opaque `extra`, `arguments`, or `tool_definitions` payload dictionaries):
 
 1. **Drop `null` model fields**: Omit keys whose value is `null` on structured v1.x objects (`Trajectory`, `Agent`, `Step`, `ToolCall`, `Observation`, `ObservationResult`, `SubagentTrajectoryRef`, `ContentPart`, `ImageSource`, `AudioSource`, `Metrics`, `FinalMetrics`).
-2. **Normalize `Step.timestamp`**: Convert archival ISO 8601 timestamps to UTC RFC 3339 `Z` (assuming UTC for naive/date-only values), preserving fractional-second digits (note: the reference Python SDK also restores `original_timestamp` verbatim when present).
+2. **Normalize `Step.timestamp`**: Convert archival ISO 8601 timestamps to UTC RFC 3339 `Z` (assuming UTC for naive/date-only values), preserving fractional-second digits. Downgrade derives `Step.timestamp` in UTC RFC 3339 `Z` from the current `Step.start_time`; `com.harborframework.v1.original_timestamp` is archival only.
 3. **Normalize v1.8 audio MIME aliases**: Map documented v1.8 aliases (e.g., `"audio/mp3"` → `"audio/mpeg"`) to their canonical MIME spelling, matching `atif.v1.AudioSource` parse-time normalization.
 4. **Treat `is_copied_context: false` as absent**: Both `false` and omitted map to absent `original_trajectory_id` in ATIF v2.0.
 5. **Compare numbers by numeric value with `bool != int`**: For example, `reasoning_effort: 3` equals `3.0`, while `true != 1` and `false != 0`.

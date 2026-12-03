@@ -311,9 +311,6 @@ def _collect_expected_v1_segments(
         return segments
     root = refs_dir.resolve()
     visited_refs: set[str] = set()
-    visited_tids: set[str] = set()
-    if isinstance(head.get("trajectory_id"), str) and head["trajectory_id"]:
-        visited_tids.add(head["trajectory_id"])
     by_next_ref: dict[str, dict[str, Any]] = {}
     if isinstance(head.get("continued_trajectory_ref"), str) and head["continued_trajectory_ref"]:
         by_next_ref[head["continued_trajectory_ref"]] = head
@@ -329,15 +326,10 @@ def _collect_expected_v1_segments(
         if cand.parent != root or not cand.is_file() or cand.is_symlink():
             break
         nxt = json.loads(cand.read_text(encoding="utf-8"))
-        nxt_tid = nxt.get("trajectory_id")
         nxt_next = nxt.get("continued_trajectory_ref")
-        if (isinstance(nxt_tid, str) and nxt_tid in visited_tids) or (
-            isinstance(nxt_next, str) and nxt_next in by_next_ref and nxt == by_next_ref[nxt_next]
-        ):
+        if isinstance(nxt_next, str) and nxt_next in by_next_ref and nxt == by_next_ref[nxt_next]:
             break
         visited_refs.add(ref)
-        if isinstance(nxt_tid, str) and nxt_tid:
-            visited_tids.add(nxt_tid)
         if isinstance(nxt_next, str) and nxt_next:
             by_next_ref[nxt_next] = nxt
         segments.append(nxt)

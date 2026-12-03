@@ -741,7 +741,11 @@ def test_archival_v1_iso8601_timestamps_and_roundtrip(
     assert step.extensions["com.harborframework.v1"]["original_timestamp"] == raw_ts
 
     rt = atif.downgrade_to_v1(doc)
-    assert rt[0].steps[0].timestamp == raw_ts
+    assert rt[0].steps[0].timestamp == expected_utc
+    assert _json_equal(
+        _normalize_v1(rt[0].to_json_dict()),
+        _normalize_v1(v1_t.to_json_dict()),
+    )
 
 
 @pytest.mark.parametrize(
@@ -1297,3 +1301,494 @@ def test_harbor_fc76b3a_corpus_roundtrip() -> None:
             _normalize_v1(seg_rt.to_json_dict()),
             _normalize_v1(seg_orig.to_json_dict()),
         )
+
+
+def test_downgrade_delta_vs_self_contained_copied_context_and_nested_chains() -> None:
+    """Delta downgrade preserves ``is_copied_context=True`` identically to Self-Contained mode."""
+    # Construct a 3-level nested branch tree in both Delta Mode and Self-Contained Mode:
+    #   main:         [step 1 (user), step 2 (agent)]
+    #   main#retry-1: forks after step 1 -> inherits [step 1], native [step 2', step 3']
+    #   main#retry-2: forks from main#retry-1 after step 2 -> inherits [step 1, step 2'],
+    #                 native [step 3'']
+    #   main#empty:   forks from main#retry-1 after step 2 -> inherits [step 1, step 2'],
+    #                 native []
+    s1 = Step(
+        step_id=1,
+        source="user",
+        start_time="2026-10-30T10:00:00Z",
+        content=[ContentPart(type="text", text="shared prompt")],
+    )
+    s2_main = Step(
+        step_id=2,
+        source="agent",
+        start_time="2026-10-30T10:00:01Z",
+        content=[ContentPart(type="text", text="main attempt")],
+    )
+    s2_r1 = Step(
+        step_id=2,
+        source="agent",
+        start_time="2026-10-30T10:00:02Z",
+        content=[ContentPart(type="text", text="retry-1 attempt")],
+    )
+    s3_r1 = Step(
+        step_id=3,
+        source="user",
+        start_time="2026-10-30T10:00:03Z",
+        content=[ContentPart(type="text", text="retry-1 follow-up")],
+    )
+    s3_r2 = Step(
+        step_id=3,
+        source="agent",
+        start_time="2026-10-30T10:00:04Z",
+        content=[ContentPart(type="text", text="retry-2 final")],
+    )
+
+    delta_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main",
+                trajectory=Trajectory(agent=AgentMetadata(name="agent-a", version="1.0")),
+                steps=[s1, s2_main],
+            ),
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main#retry-1",
+                trajectory=Trajectory(
+                    parent_trajectory_id="main",
+                    parent_reason="retry",
+                    parent_step_id=1,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[s2_r1, s3_r1],
+            ),
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main#retry-2",
+                trajectory=Trajectory(
+                    parent_trajectory_id="main#retry-1",
+                    parent_reason="retry",
+                    parent_step_id=2,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[s3_r2],
+            ),
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main#empty",
+                trajectory=Trajectory(
+                    parent_trajectory_id="main#retry-1",
+                    parent_reason="retry",
+                    parent_step_id=2,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[],
+            ),
+        ],
+    )
+    self_contained_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main",
+                trajectory=Trajectory(agent=AgentMetadata(name="agent-a", version="1.0")),
+                steps=[s1, s2_main],
+            ),
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main#retry-1",
+                trajectory=Trajectory(
+                    parent_trajectory_id="main",
+                    parent_reason="retry",
+                    parent_step_id=1,
+                    parent_steps_excluded=False,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    s1.model_copy(update={"original_trajectory_id": "main"}),
+                    s2_r1,
+                    s3_r1,
+                ],
+            ),
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main#retry-2",
+                trajectory=Trajectory(
+                    parent_trajectory_id="main#retry-1",
+                    parent_reason="retry",
+                    parent_step_id=2,
+                    parent_steps_excluded=False,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    s1.model_copy(update={"original_trajectory_id": "main"}),
+                    s2_r1.model_copy(update={"original_trajectory_id": "main#retry-1"}),
+                    s3_r2,
+                ],
+            ),
+            TrajectoryWithSteps(
+                session_id="sess-delta",
+                trajectory_id="main#empty",
+                trajectory=Trajectory(
+                    parent_trajectory_id="main#retry-1",
+                    parent_reason="retry",
+                    parent_step_id=2,
+                    parent_steps_excluded=False,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    s1.model_copy(update={"original_trajectory_id": "main"}),
+                    s2_r1.model_copy(update={"original_trajectory_id": "main#retry-1"}),
+                ],
+            ),
+        ],
+    )
+
+    assert not has_errors(atif.validate_document(delta_doc))
+    assert not has_errors(atif.validate_document(self_contained_doc))
+
+    expected_flags = {
+        "main#retry-1": [True, None, None],
+        "main#retry-2": [True, True, None],
+        "main#empty": [True, True],
+    }
+    for tid, flags in expected_flags.items():
+        delta_v1 = atif.downgrade_to_v1(delta_doc, trajectory_id=tid)[0]
+        sc_v1 = atif.downgrade_to_v1(self_contained_doc, trajectory_id=tid)[0]
+        assert [s.is_copied_context for s in delta_v1.steps] == flags
+        assert [s.is_copied_context for s in sc_v1.steps] == flags
+        assert delta_v1.to_json_dict() == sc_v1.to_json_dict()
+
+
+def test_upgrade_deduplicates_repeated_external_child_trajectory_refs() -> None:
+    """Repeated external refs to the same ``child.json`` allocate one worker and keep all obs."""
+    child_v1 = V1Trajectory(
+        schema_version="ATIF-v1.8",
+        session_id="sess-shared",
+        trajectory_id="worker-1",
+        agent=V1Agent(name="worker", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T10:00:01Z",
+                source="agent",
+                message="done",
+                metrics=V1Metrics(prompt_tokens=23, completion_tokens=5, cost_usd=0.40),
+            )
+        ],
+        final_metrics=V1FinalMetrics(
+            total_prompt_tokens=23,
+            total_completion_tokens=5,
+            total_cost_usd=0.40,
+            total_steps=1,
+        ),
+    )
+    parent_v1 = V1Trajectory(
+        schema_version="ATIF-v1.8",
+        session_id="sess-shared",
+        trajectory_id="root-1",
+        agent=V1Agent(name="orchestrator", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T10:00:00Z",
+                source="agent",
+                message="delegating",
+                tool_calls=[
+                    V1ToolCall(
+                        tool_call_id="call-1",
+                        function_name="run_worker",
+                        arguments={"task": "x"},
+                    )
+                ],
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(
+                            source_call_id="call-1",
+                            content="status: started",
+                            subagent_trajectory_ref=[
+                                V1SubagentTrajectoryRef(
+                                    trajectory_id="worker-1",
+                                    trajectory_path="child.json",
+                                )
+                            ],
+                        ),
+                        V1ObservationResult(
+                            source_call_id="call-1",
+                            content="status: completed",
+                            subagent_trajectory_ref=[
+                                V1SubagentTrajectoryRef(
+                                    trajectory_id="worker-1",
+                                    trajectory_path="child.json",
+                                )
+                            ],
+                        ),
+                    ]
+                ),
+            ),
+            V1Step(
+                step_id=2,
+                timestamp="2026-10-30T10:00:02Z",
+                source="agent",
+                message="checking same worker without repeating trajectory_id",
+                tool_calls=[
+                    V1ToolCall(
+                        tool_call_id="call-2",
+                        function_name="check_worker",
+                        arguments={},
+                    )
+                ],
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(
+                            source_call_id="call-2",
+                            content="still done",
+                            subagent_trajectory_ref=[
+                                V1SubagentTrajectoryRef(trajectory_path="child.json")
+                            ],
+                        )
+                    ]
+                ),
+            ),
+        ],
+    )
+
+    def _resolve(ref: str) -> V1Trajectory | None:
+        # Return a fresh copy on each call, mimicking disk-backed resolvers.
+        return child_v1.model_copy(deep=True) if ref == "child.json" else None
+
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(parent_v1, resolver=_resolve, on_finding=findings.append)
+    assert findings == []
+    assert not has_errors(atif.validate_document(doc))
+    assert [t.trajectory_id for t in doc.trajectories] == ["root-1", "worker-1"]
+    assert len(doc.sessions) == 1
+    fm = doc.sessions[0].session.final_metrics
+    assert fm is not None
+    assert fm.total_input_tokens == 23
+    assert fm.total_output_tokens == 5
+    assert fm.total_cost_usd == pytest.approx(0.40)
+
+    down_findings: list[Finding] = []
+    restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert len(restored) == 1
+    assert _json_equal(
+        _normalize_v1(restored[0].to_json_dict()),
+        _normalize_v1(parent_v1.to_json_dict()),
+    )
+
+
+def test_continuation_chain_allows_shared_trajectory_id_across_files() -> None:
+    """Distinct continuation files sharing a logical ``trajectory_id`` concatenate cleanly."""
+    first = V1Trajectory(
+        schema_version="ATIF-v1.8",
+        session_id="sess-cont",
+        trajectory_id="t1",
+        agent=V1Agent(name="agent-c", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T10:00:00Z",
+                source="user",
+                message="step 1",
+            ),
+            V1Step(
+                step_id=2,
+                timestamp="2026-10-30T10:00:01Z",
+                source="agent",
+                message="step 2",
+            ),
+        ],
+        continued_trajectory_ref="second.json",
+    )
+    second = V1Trajectory(
+        schema_version="ATIF-v1.8",
+        session_id="sess-cont",
+        trajectory_id="t1",
+        agent=V1Agent(name="agent-c", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T10:00:02Z",
+                source="agent",
+                message="step 3 from second file",
+            )
+        ],
+    )
+
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(
+        first,
+        resolver=lambda ref: second.model_copy(deep=True) if ref == "second.json" else None,
+        on_finding=findings.append,
+    )
+    assert findings == []
+    assert not has_errors(atif.validate_document(doc))
+    assert len(doc.trajectories) == 1
+    assert [s.step_id for s in doc.trajectories[0].steps] == [1, 2, 3]
+    assert doc.trajectories[0].steps[2].content[0].text == "step 3 from second file"
+
+    down_findings: list[Finding] = []
+    restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert len(restored) == 2
+    for actual, expected in zip(restored, (first, second), strict=True):
+        assert _json_equal(
+            _normalize_v1(actual.to_json_dict()),
+            _normalize_v1(expected.to_json_dict()),
+        )
+
+
+def test_v1_replace_compaction_populates_summary_from_observation_content() -> None:
+    """v1 ``replace`` compaction without subagent ref uses observation text for ``summary``."""
+    v1_traj = V1Trajectory(
+        schema_version="ATIF-v1.8",
+        session_id="sess-comp",
+        trajectory_id="traj-comp",
+        agent=V1Agent(name="agent-cm", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T10:00:00Z",
+                source="user",
+                message="Initial request",
+            ),
+            V1Step(
+                step_id=2,
+                timestamp="2026-10-30T10:00:01Z",
+                source="system",
+                message="Context compacted",
+                observation=V1Observation(
+                    results=[
+                        V1ObservationResult(
+                            content="Real compacted replacement summary of prior work."
+                        )
+                    ]
+                ),
+                extra={"context_management": {"type": "compaction", "boundary": "replace"}},
+            ),
+            V1Step(
+                step_id=3,
+                timestamp="2026-10-30T10:00:02Z",
+                source="system",
+                message="Fallback marker without observation",
+                extra={"context_management": {"type": "compaction", "boundary": "replace"}},
+            ),
+        ],
+    )
+
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(v1_traj, on_finding=findings.append)
+    assert findings == []
+    assert not has_errors(atif.validate_document(doc))
+
+    comp_step = doc.trajectories[0].steps[1]
+    assert comp_step.compaction is not None
+    assert comp_step.compaction.boundary == "replace"
+    assert comp_step.compaction.summary == "Real compacted replacement summary of prior work."
+    # Synthetic observation action is still preserved for lossless round-trip export.
+    assert len(comp_step.actions) == 1
+    assert comp_step.actions[0].extensions is not None
+    assert (
+        comp_step.actions[0].extensions["com.harborframework.v1"]["synthetic_observation"] is True
+    )
+
+    fallback_step = doc.trajectories[0].steps[2]
+    assert fallback_step.compaction is not None
+    assert fallback_step.compaction.summary == "Fallback marker without observation"
+
+    down_findings: list[Finding] = []
+    restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert _json_equal(
+        _normalize_v1(restored[0].to_json_dict()),
+        _normalize_v1(v1_traj.to_json_dict()),
+    )
+
+
+def test_downgrade_timestamp_uses_current_start_time_utc_z_not_stale_original() -> None:
+    """Downgrade emits UTC ``Z`` from ``Step.start_time``; ``original_timestamp`` is archival."""
+    v1_traj = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T12:00:00+02:00",
+                source="user",
+                message="hello",
+            )
+        ]
+    )
+    doc = atif.upgrade_v1(v1_traj)
+    step = doc.trajectories[0].steps[0]
+    assert step.start_time == "2026-10-30T10:00:00Z"
+    assert step.extensions is not None
+    assert (
+        step.extensions["com.harborframework.v1"]["original_timestamp"]
+        == "2026-10-30T12:00:00+02:00"
+    )
+
+    unedited = atif.downgrade_to_v1(doc)
+    assert unedited[0].steps[0].timestamp == "2026-10-30T10:00:00Z"
+
+    # Editing v2 Step.start_time MUST take effect on downgrade instead of reverting to 12:00+02:00.
+    doc.trajectories[0].steps[0] = step.model_copy(update={"start_time": "2026-10-30T11:00:00Z"})
+    edited = atif.downgrade_to_v1(doc)
+    assert edited[0].steps[0].timestamp == "2026-10-30T11:00:00Z"
+
+
+def test_v16_session_id_only_subagent_ref_upgrades_and_roundtrips() -> None:
+    """ATIF-v1.6 ``SubagentTrajectoryRef`` with only ``session_id`` upgrades and round-trips."""
+    raw = {
+        "schema_version": "ATIF-v1.6",
+        "session_id": "sess-v16",
+        "agent": {"name": "legacy-agent", "version": "1.0.0"},
+        "steps": [
+            {
+                "step_id": 1,
+                "timestamp": "2026-10-30T10:00:00Z",
+                "source": "agent",
+                "message": "spawned worker",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "tc-1",
+                        "function_name": "delegate",
+                        "arguments": {},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "tc-1",
+                            "content": "ok",
+                            "subagent_trajectory_ref": [{"session_id": "worker"}],
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    raw_bytes = json.dumps(raw).encode("utf-8")
+    assert not has_errors(atif.validate_bytes(raw_bytes, format="v1_trajectory"))
+    loaded = atif.loads(raw_bytes, format="v1_trajectory")
+    assert isinstance(loaded, V1Trajectory)
+
+    findings: list[Finding] = []
+    doc = atif.upgrade_v1(loaded, on_finding=findings.append)
+    assert findings == []
+    assert not has_errors(atif.validate_document(doc))
+
+    down_findings: list[Finding] = []
+    restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert down_findings == []
+    assert len(restored) == 1
+    assert restored[0].schema_version == "ATIF-v1.6"
+    assert _json_equal(
+        _normalize_v1(restored[0].to_json_dict()),
+        _normalize_v1(raw),
+    )
