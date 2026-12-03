@@ -1623,3 +1623,260 @@ def test_repeated_meta_compatible_silent_and_conflicting_schema_version_emits_fi
     # Repeatable finalize() does not duplicate the conflicting-meta finding.
     conflict_sc.finalize()
     assert len(conflict_sc.findings) == 1
+
+
+def test_fork_checkpoint_reuse_retry_heavy_benchmark_and_late_parent_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry-heavy DAG reuses fork checkpoints (O(N) event visits) without losing late updates."""
+    import atif.consolidation as cons_mod
+
+    # 1. 800 shared user steps + 20 one-step retries branching after ev-800 -> O(N) visits.
+    records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(document_type="events")),
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="bench")),
+        ),
+    ]
+    for i in range(1, 801):
+        records.append(
+            _ev(
+                f"ev-{i}",
+                f"2026-10-30T10:{i // 60:02d}:{i % 60:02d}Z",
+                step=StepEvent(source="user", content=[ContentPartEvent(text=f"turn {i}")]),
+            )
+        )
+    for r in range(1, 21):
+        records.append(
+            _ev(
+                f"retry-{r}",
+                "2026-10-30T10:30:00Z",
+                branch=EventBranch(after_event_id="ev-800", reason="retry") if r > 1 else None,
+                step=StepEvent(
+                    source="agent",
+                    content=[ContentPartEvent(text=f"attempt {r}")],
+                    stop_reason="cancelled",
+                ),
+            )
+        )
+    records.append(
+        _ev(
+            "final",
+            "2026-10-30T10:31:00Z",
+            branch=EventBranch(after_event_id="ev-800", reason="retry"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="done")],
+                stop_reason="completed",
+            ),
+        )
+    )
+
+    visit_count = 0
+    orig_fold_single = cons_mod._fold_single_event
+
+    def _counting_fold_single(*args: Any, **kwargs: Any) -> Any:
+        nonlocal visit_count
+        visit_count += 1
+        return orig_fold_single(*args, **kwargs)
+
+    monkeypatch.setattr(cons_mod, "_fold_single_event", _counting_fold_single)
+    doc = consolidate(records)
+    # 1 header + 800 shared + 20 retries + 1 final = 822 events visited ONCE (not 16,842!).
+    assert visit_count == 822
+    assert len(doc.trajectories) == 21
+    assert atif.validate_document(doc) == []
+
+    trunk = doc.get_trajectory("traj-1")
+    assert trunk is not None and len(trunk.steps) == 801
+    for r in range(1, 21):
+        child = doc.get_trajectory(f"traj-1#retry-{r}")
+        assert child is not None
+        assert child.trajectory.parent_steps_excluded is True
+        assert child.trajectory.parent_step_id == 800
+        assert child.trajectory.first_step_id == 801
+        assert len(child.steps) == 1
+        assert child.steps[0].message_text == f"attempt {r}"
+
+    # 2. Late parent update AFTER the fork must NOT leak into child's checkpoint or cause
+    #    Delta trimming to drop the diverged step!
+    late_update_records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(document_type="events")),
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="demo")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="run")]),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(action_id="a1")],
+                actions=[ActionEvent(action_id="a1", name="Bash")],
+                stop_reason="tools",
+            ),
+        ),
+        # Displaced branch forks after ev-2 and takes a different step 3 without a1 output.
+        _ev(
+            "ev-3-old",
+            "2026-10-30T10:00:03Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="abandoned")],
+                stop_reason="cancelled",
+            ),
+        ),
+        # Trunk branches back to ev-2, then receives a LATE R2 action output updating Step 2!
+        _ev(
+            "ev-3-branch",
+            "2026-10-30T10:00:04Z",
+            branch=EventBranch(after_event_id="ev-2", reason="retry"),
+        ),
+        _ev(
+            "ev-4-late-r2",
+            "2026-10-30T10:00:05Z",
+            action=ActionEvent(action_id="a1", output=[ContentPartEvent(text="late output")]),
+        ),
+        _ev(
+            "ev-5-final",
+            "2026-10-30T10:00:06Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="trunk final")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+    late_doc = consolidate(late_update_records)
+    assert atif.validate_document(late_doc) == []
+    late_trunk = late_doc.get_trajectory("traj-1")
+    late_child = late_doc.get_trajectory("traj-1#retry-1")
+    assert late_trunk is not None and late_child is not None
+    # Trunk's Step 2 has the late R2 output; child's Step 2 MUST NOT have it and MUST be emitted
+    # (first_step_id=2, original_trajectory_id="traj-1") because it diverged from trunk's Step 2.
+    assert late_trunk.steps[1].actions[0].output[0].text == "late output"
+    assert late_child.trajectory.first_step_id == 2
+    assert late_child.trajectory.parent_steps_excluded is True
+    assert late_child.steps[0].step_id == 2
+    assert late_child.steps[0].original_trajectory_id == "traj-1"
+    assert late_child.steps[0].actions[0].output == []
+
+
+def test_explicit_worker_retargets_to_displaced_owner_of_spawning_action() -> None:
+    """Worker spawned before a rewind re-targets parent_trajectory_id to main#retry-1."""
+    records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(document_type="events")),
+        _ev(
+            "m-0",
+            "2026-10-30T10:00:00Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="orchestrator")),
+        ),
+        _ev(
+            "m-1",
+            "2026-10-30T10:00:01Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="delegate work")]),
+        ),
+        # Step 2 on main spawns worker via spawn-1.
+        _ev(
+            "m-2",
+            "2026-10-30T10:00:02Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(action_id="spawn-1")],
+                actions=[ActionEvent(action_id="spawn-1", name="spawn_worker")],
+                stop_reason="tools",
+            ),
+        ),
+        # Explicit worker declares parent_trajectory_id="main" and parent_action_id="spawn-1".
+        _ev(
+            "w-0",
+            "2026-10-30T10:00:03Z",
+            trajectory_id="worker",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(
+                parent_trajectory_id="main",
+                parent_reason="subagent",
+                parent_action_id="spawn-1",
+                agent=AgentMetadataPatch(name="sub-worker"),
+            ),
+        ),
+        _ev(
+            "w-1",
+            "2026-10-30T10:00:04Z",
+            trajectory_id="worker",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="worker done")],
+                stop_reason="completed",
+            ),
+        ),
+        # Main rewinds past step 2 (displacing m-2 + spawn-1 into main#retry-1).
+        _ev(
+            "m-3",
+            "2026-10-30T10:00:05Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            branch=EventBranch(after_event_id="m-1", reason="retry"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="handled directly without worker")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+
+    for self_contained in (False, True):
+        doc = consolidate(records, self_contained=self_contained)
+        assert atif.validate_document(doc) == []
+        assert atif.validate_bytes(atif.dumps(doc)) == []
+
+        retry = doc.get_trajectory("main#retry-1")
+        worker = doc.get_trajectory("worker")
+        assert retry is not None and worker is not None
+        assert worker.trajectory.parent_trajectory_id == "main#retry-1"
+        assert worker.trajectory.parent_action_id == "spawn-1"
+        assert worker.trajectory.parent_step_id == 2
+        assert worker.trajectory.ancestor_trajectory_ids == ["main", "main#retry-1"]
+        assert worker.trajectory.trajectory_depth == 2
+        assert retry.trajectory.child_trajectory_ids == ["worker"]
+
+
+def test_consolidation_omits_create_time_unless_explicitly_supplied() -> None:
+    """Output meta.create_time is None by default and never copied from input events meta."""
+    records: list[AtifRecord] = [
+        MetaRecord(
+            meta=DocumentMeta(
+                schema_version="ATIF-v2.0",
+                document_type="events",
+                create_time="2026-10-30T18:00:00Z",
+            )
+        ),
+        _ev(
+            "ev-0",
+            "2026-10-30T18:00:01Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="demo")),
+        ),
+    ]
+
+    default_out = consolidate(records)
+    assert default_out.meta.create_time is None
+    assert atif.validate_document(default_out) == []
+
+    explicit_out = consolidate(records, create_time="2026-10-30T18:00:07Z")
+    assert explicit_out.meta.create_time == "2026-10-30T18:00:07Z"
+    assert atif.validate_document(explicit_out) == []

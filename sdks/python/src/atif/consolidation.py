@@ -782,15 +782,133 @@ class _StepDraft:
     truncated_fields: dict[str, Any] | None = None
     extensions: dict[str, dict[str, Any]] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
-    touched_by_suffix: bool = False
 
 
 @dataclass(slots=True)
-class _FoldResult:
-    trajectory_patch: TrajectoryPatch
-    steps: list[_StepDraft]
-    header_event_ids: set[str]
-    event_timestamps: list[str]
+class _FoldState:
+    """Mutable turn-FSM state with copy-on-write sharing of pre-fork ``_StepDraft``s."""
+
+    turn_state: _TurnState = "IDLE"
+    steps: list[_StepDraft] = field(default_factory=list)
+    current_step_idx: int | None = None
+    actions_by_id: dict[str, int] = field(default_factory=dict)
+    steps_by_response_id: dict[str, int] = field(default_factory=dict)
+    traj_patch: TrajectoryPatch = field(default_factory=TrajectoryPatch)
+    header_event_ids: set[str] = field(default_factory=set)
+    event_timestamps: list[str] = field(default_factory=list)
+    shared_step_count: int = 0
+    cloned_steps: set[int] = field(default_factory=set)
+    touched_step_indices: set[int] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class _FoldCheckpoint:
+    """Immutable fork-node checkpoint enabling O(suffix) branch folding with zero aliasing."""
+
+    turn_state: _TurnState
+    steps: tuple[_StepDraft, ...]
+    current_step_idx: int | None
+    actions_by_id: dict[str, int]
+    steps_by_response_id: dict[str, int]
+    traj_patch: TrajectoryPatch
+    header_event_ids: frozenset[str]
+    event_timestamps: tuple[str, ...]
+
+
+def _clone_action_draft(src: _ActionDraft) -> _ActionDraft:
+    return _ActionDraft(
+        action_id=src.action_id,
+        event_ids=list(src.event_ids),
+        data=_deep_copy_model(src.data),
+        output=[_deep_copy_model(part) for part in src.output],
+    )
+
+
+def _clone_step_draft(src: _StepDraft) -> _StepDraft:
+    return _StepDraft(
+        opening_event_id=src.opening_event_id,
+        source=src.source,
+        event_ids=list(src.event_ids),
+        response_id=src.response_id,
+        original_trajectory_id=src.original_trajectory_id,
+        original_trajectory_reason=src.original_trajectory_reason,
+        agent_name=src.agent_name,
+        start_time=src.start_time,
+        end_time=src.end_time,
+        model=_deep_copy_model(src.model) if src.model is not None else None,
+        compaction=_deep_copy_model(src.compaction) if src.compaction is not None else None,
+        content=[_deep_copy_model(part) for part in src.content],
+        actions=[_clone_action_draft(act) for act in src.actions],
+        citations=[_deep_copy_model(c) for c in src.citations],
+        error=src.error,
+        stop_reason=src.stop_reason,
+        metrics=_deep_copy_model(src.metrics) if src.metrics is not None else None,
+        truncated_fields=(
+            {k: _deep_copy_value(v) for k, v in src.truncated_fields.items()}
+            if src.truncated_fields is not None
+            else None
+        ),
+        extensions=(
+            {k: _deep_copy_value(v) for k, v in src.extensions.items()}
+            if src.extensions is not None
+            else None
+        ),
+        extra={k: _deep_copy_value(v) for k, v in src.extra.items()},
+    )
+
+
+def _ensure_mutable_step(fs: _FoldState, idx: int) -> _StepDraft:
+    """Copy-on-write clone ``fs.steps[idx]`` before mutating a checkpoint-shared step."""
+    if idx < fs.shared_step_count and idx not in fs.cloned_steps:
+        fs.steps[idx] = _clone_step_draft(fs.steps[idx])
+        fs.cloned_steps.add(idx)
+    return fs.steps[idx]
+
+
+def _find_action_in_step(draft: _StepDraft, action_id: str) -> _ActionDraft | None:
+    for candidate in draft.actions:
+        if candidate.action_id == action_id:
+            return candidate
+    return None
+
+
+def _snapshot_fold_state(fs: _FoldState) -> _FoldCheckpoint:
+    """Freeze all current ``_StepDraft``s as CoW-shared and return an immutable checkpoint."""
+    fs.shared_step_count = len(fs.steps)
+    fs.cloned_steps.clear()
+    return _FoldCheckpoint(
+        turn_state=fs.turn_state,
+        steps=tuple(fs.steps),
+        current_step_idx=fs.current_step_idx,
+        actions_by_id=dict(fs.actions_by_id),
+        steps_by_response_id=dict(fs.steps_by_response_id),
+        traj_patch=_deep_copy_model(fs.traj_patch),
+        header_event_ids=frozenset(fs.header_event_ids),
+        event_timestamps=tuple(fs.event_timestamps),
+    )
+
+
+def _fork_fold_state(cp: _FoldCheckpoint, *, reset_fork_summary_fields: bool) -> _FoldState:
+    """Initialize a fresh child :class:`_FoldState` starting from fork checkpoint ``cp``."""
+    traj_patch = _deep_copy_model(cp.traj_patch)
+    if reset_fork_summary_fields:
+        traj_patch.status = None
+        traj_patch.model_fields_set.discard("status")
+        traj_patch.final_metrics = None
+        traj_patch.model_fields_set.discard("final_metrics")
+    return _FoldState(
+        turn_state=cp.turn_state,
+        steps=list(cp.steps),
+        current_step_idx=cp.current_step_idx,
+        actions_by_id=dict(cp.actions_by_id),
+        steps_by_response_id=dict(cp.steps_by_response_id),
+        traj_patch=traj_patch,
+        header_event_ids=set(cp.header_event_ids),
+        event_timestamps=list(cp.event_timestamps),
+        shared_step_count=len(cp.steps),
+        cloned_steps=set(),
+        touched_step_indices=set(),
+    )
 
 
 def _merge_action_draft(
@@ -935,21 +1053,22 @@ def _should_coalesce_system_compaction(prev_step: _StepDraft, incoming: StepEven
 
 def _merge_step_event_into_draft(
     draft: _StepDraft,
+    step_idx: int,
     step_ev: StepEvent,
     *,
     event_id: str,
     event_timestamp: str,
     response_id: str | None,
     is_opening: bool,
-    actions_by_id: dict[str, tuple[_ActionDraft, _StepDraft]],
-    steps_by_response_id: dict[str, _StepDraft],
+    actions_by_id: dict[str, int],
+    steps_by_response_id: dict[str, int],
 ) -> None:
     draft.event_ids.append(event_id)
 
     if response_id is not None:
         if draft.response_id is None:
             draft.response_id = response_id
-        steps_by_response_id.setdefault(response_id, draft)
+        steps_by_response_id.setdefault(response_id, step_idx)
 
     if step_ev.original_trajectory_id is not None:
         draft.original_trajectory_id = step_ev.original_trajectory_id
@@ -986,18 +1105,14 @@ def _merge_step_event_into_draft(
         _append_content_part(draft.content, part)
 
     for inc_action in step_ev.actions:
-        existing_in_step: _ActionDraft | None = None
-        for candidate in draft.actions:
-            if candidate.action_id == inc_action.action_id:
-                existing_in_step = candidate
-                break
+        existing_in_step = _find_action_in_step(draft, inc_action.action_id)
         if existing_in_step is None:
             action_draft = _ActionDraft(
                 action_id=inc_action.action_id,
                 data=ActionEvent(action_id=inc_action.action_id),
             )
             draft.actions.append(action_draft)
-            actions_by_id[inc_action.action_id] = (action_draft, draft)
+            actions_by_id[inc_action.action_id] = step_idx
         else:
             action_draft = existing_in_step
         _merge_action_draft(
@@ -1044,21 +1159,22 @@ def _merge_step_event_into_draft(
 
 def _merge_standalone_action_into_draft(
     draft: _StepDraft,
+    step_idx: int,
     action_ev: ActionEvent,
     *,
     event_id: str,
     event_timestamp: str,
     response_id: str | None,
     is_opening: bool,
-    actions_by_id: dict[str, tuple[_ActionDraft, _StepDraft]],
-    steps_by_response_id: dict[str, _StepDraft],
+    actions_by_id: dict[str, int],
+    steps_by_response_id: dict[str, int],
 ) -> None:
     draft.event_ids.append(event_id)
 
     if response_id is not None:
         if draft.response_id is None:
             draft.response_id = response_id
-        steps_by_response_id.setdefault(response_id, draft)
+        steps_by_response_id.setdefault(response_id, step_idx)
 
     if is_opening:
         draft.start_time = event_timestamp
@@ -1072,7 +1188,7 @@ def _merge_standalone_action_into_draft(
         data=ActionEvent(action_id=action_ev.action_id),
     )
     draft.actions.append(action_draft)
-    actions_by_id[action_ev.action_id] = (action_draft, draft)
+    actions_by_id[action_ev.action_id] = step_idx
 
     advanced = _merge_action_draft(
         action_draft,
@@ -1086,236 +1202,239 @@ def _merge_standalone_action_into_draft(
         draft.end_time = _max_ts(draft.end_time, action_draft.data.end_time)
 
 
-def _fold_event_path(
-    path: Sequence[_NormalizedEvent],
+def _fold_single_event(
+    fs: _FoldState,
+    norm: _NormalizedEvent,
     *,
-    suffix_start_index: int = 0,
-    reset_fork_summary_fields: bool = False,
-) -> _FoldResult:
-    """Purely fold a linear root-to-leaf event path with the 3-state turn FSM (``R1``–``R10``).
+    in_suffix: bool,
+) -> None:
+    """Apply one normalized event to ``fs`` under strict ``R1``–``R10`` turn-FSM precedence."""
+    ev = norm.record.event
+    event_id = ev.event_id
+    ts = ev.timestamp
+    resp_id = ev.response_id
+    fs.event_timestamps.append(ts)
 
-    When ``reset_fork_summary_fields`` is ``True`` and ``suffix_start_index > 0``, pre-fork
-    ``status`` and ``final_metrics`` patches are cleared right before folding the off-trunk
-    suffix so a displaced child does not inherit the parent's pre-fork status or summary
-    metrics unless explicitly set again after the fork.
-    """
-    state: _TurnState = "IDLE"
-    steps: list[_StepDraft] = []
-    current_step: _StepDraft | None = None
-    actions_by_id: dict[str, tuple[_ActionDraft, _StepDraft]] = {}
-    steps_by_response_id: dict[str, _StepDraft] = {}
-    traj_patch = TrajectoryPatch()
-    header_event_ids: set[str] = set()
-    event_timestamps: list[str] = []
+    if norm.payload_kind == "unknown_minor":
+        if not fs.steps:
+            fs.header_event_ids.add(event_id)
+        return
 
-    for idx, norm in enumerate(path):
-        if reset_fork_summary_fields and idx == suffix_start_index and suffix_start_index > 0:
-            traj_patch.status = None
-            traj_patch.model_fields_set.discard("status")
-            traj_patch.final_metrics = None
-            traj_patch.model_fields_set.discard("final_metrics")
-        in_suffix = idx >= suffix_start_index
-        ev = norm.record.event
-        event_id = ev.event_id
-        ts = ev.timestamp
-        resp_id = ev.response_id
-        event_timestamps.append(ts)
+    # R1: { trajectory }
+    if norm.payload_kind == "trajectory":
+        assert ev.trajectory is not None
+        _merge_trajectory_patch(fs.traj_patch, ev.trajectory)
+        if not fs.steps:
+            fs.header_event_ids.add(event_id)
+        return
 
-        if norm.payload_kind == "unknown_minor":
-            if not steps:
-                header_event_ids.add(event_id)
-            continue
+    # R2: { action } whose action_id is already in actions_by_id
+    if norm.payload_kind == "action":
+        assert ev.action is not None
+        owner_idx = fs.actions_by_id.get(ev.action.action_id)
+        if owner_idx is not None:
+            owner_step = _ensure_mutable_step(fs, owner_idx)
+            target_action = _find_action_in_step(owner_step, ev.action.action_id)
+            assert target_action is not None
+            advanced = _merge_action_draft(
+                target_action,
+                ev.action,
+                event_id=event_id,
+                event_timestamp=ts,
+                is_r2=True,
+                is_standalone=False,
+            )
+            if advanced and target_action.data.end_time is not None:
+                owner_step.end_time = _max_ts(owner_step.end_time, target_action.data.end_time)
+            if in_suffix:
+                fs.touched_step_indices.add(owner_idx)
+            if owner_idx == fs.current_step_idx:
+                fs.turn_state = "OBSERVED"
+            return
 
-        # R1: { trajectory }
-        if norm.payload_kind == "trajectory":
-            assert ev.trajectory is not None
-            _merge_trajectory_patch(traj_patch, ev.trajectory)
-            if not steps:
-                header_event_ids.add(event_id)
-            continue
-
-        # R2: { action } whose action_id is already in actions_by_id
-        if norm.payload_kind == "action":
-            assert ev.action is not None
-            existing = actions_by_id.get(ev.action.action_id)
-            if existing is not None:
-                target_action, owner_step = existing
-                advanced = _merge_action_draft(
-                    target_action,
-                    ev.action,
-                    event_id=event_id,
-                    event_timestamp=ts,
-                    is_r2=True,
-                    is_standalone=False,
-                )
-                if advanced and target_action.data.end_time is not None:
-                    owner_step.end_time = _max_ts(owner_step.end_time, target_action.data.end_time)
-                if in_suffix:
-                    owner_step.touched_by_suffix = True
-                if owner_step is current_step:
-                    state = "OBSERVED"
-                continue
-
-        # R3 / R4: { step } with source in ("user", "system")
-        if norm.payload_kind == "step":
-            assert ev.step is not None
-            if ev.step.source in ("user", "system"):
-                if state in ("GENERATING", "OBSERVED"):
-                    current_step = None
-                    state = "IDLE"
-                if steps and _should_coalesce_system_compaction(steps[-1], ev.step):
-                    target = steps[-1]
-                    _merge_step_event_into_draft(
-                        target,
-                        ev.step,
-                        event_id=event_id,
-                        event_timestamp=ts,
-                        response_id=resp_id,
-                        is_opening=False,
-                        actions_by_id=actions_by_id,
-                        steps_by_response_id=steps_by_response_id,
-                    )
-                    if in_suffix:
-                        target.touched_by_suffix = True
-                else:
-                    new_step = _StepDraft(opening_event_id=event_id, source=ev.step.source)
-                    _merge_step_event_into_draft(
-                        new_step,
-                        ev.step,
-                        event_id=event_id,
-                        event_timestamp=ts,
-                        response_id=resp_id,
-                        is_opening=True,
-                        actions_by_id=actions_by_id,
-                        steps_by_response_id=steps_by_response_id,
-                    )
-                    if in_suffix:
-                        new_step.touched_by_suffix = True
-                    steps.append(new_step)
-                continue
-
-        # From here on, payload is either `{ step }` (agent / non-user-system) or new `{ action }`.
-        # R5: response_id matches an existing step_k (and not R2).
-        if resp_id is not None and resp_id in steps_by_response_id:
-            step_k = steps_by_response_id[resp_id]
-            if norm.payload_kind == "step":
-                assert ev.step is not None
+    # R3 / R4: { step } with source in ("user", "system")
+    if norm.payload_kind == "step":
+        assert ev.step is not None
+        if ev.step.source in ("user", "system"):
+            if fs.turn_state in ("GENERATING", "OBSERVED"):
+                fs.current_step_idx = None
+                fs.turn_state = "IDLE"
+            if fs.steps and _should_coalesce_system_compaction(fs.steps[-1], ev.step):
+                target_idx = len(fs.steps) - 1
+                target = _ensure_mutable_step(fs, target_idx)
                 _merge_step_event_into_draft(
-                    step_k,
+                    target,
+                    target_idx,
                     ev.step,
                     event_id=event_id,
                     event_timestamp=ts,
                     response_id=resp_id,
                     is_opening=False,
-                    actions_by_id=actions_by_id,
-                    steps_by_response_id=steps_by_response_id,
+                    actions_by_id=fs.actions_by_id,
+                    steps_by_response_id=fs.steps_by_response_id,
                 )
+                if in_suffix:
+                    fs.touched_step_indices.add(target_idx)
             else:
-                assert ev.action is not None
-                _merge_standalone_action_into_draft(
-                    step_k,
-                    ev.action,
+                new_idx = len(fs.steps)
+                new_step = _StepDraft(opening_event_id=event_id, source=ev.step.source)
+                _merge_step_event_into_draft(
+                    new_step,
+                    new_idx,
+                    ev.step,
                     event_id=event_id,
                     event_timestamp=ts,
                     response_id=resp_id,
-                    is_opening=False,
-                    actions_by_id=actions_by_id,
-                    steps_by_response_id=steps_by_response_id,
+                    is_opening=True,
+                    actions_by_id=fs.actions_by_id,
+                    steps_by_response_id=fs.steps_by_response_id,
                 )
-            if in_suffix:
-                step_k.touched_by_suffix = True
-            continue
+                fs.steps.append(new_step)
+                if in_suffix:
+                    fs.touched_step_indices.add(new_idx)
+            return
 
-        # R9: { step } (agent) with ONLY metrics and/or stop_reason.
-        if norm.payload_kind == "step":
-            assert ev.step is not None
-            if _is_r9_late_metrics_or_stop(ev.step):
-                target_agent: _StepDraft | None = None
-                if current_step is not None and current_step.source == "agent":
-                    target_agent = current_step
-                else:
-                    for candidate in reversed(steps):
-                        if candidate.source == "agent":
-                            target_agent = candidate
-                            break
-                if target_agent is not None:
-                    _merge_step_event_into_draft(
-                        target_agent,
-                        ev.step,
-                        event_id=event_id,
-                        event_timestamp=ts,
-                        response_id=resp_id,
-                        is_opening=False,
-                        actions_by_id=actions_by_id,
-                        steps_by_response_id=steps_by_response_id,
-                    )
-                    if in_suffix:
-                        target_agent.touched_by_suffix = True
-                continue
-            if ev.step.source == "agent" and _is_empty_agent_step_event(ev.step):
-                continue
-
-        # R6 (IDLE), R7 (GENERATING coalesce), R8 (GENERATING open new), R10 (OBSERVED open new).
-        open_new = False
-        if state == "IDLE":
-            # R6
-            open_new = True
-        elif state == "GENERATING":
-            assert current_step is not None
-            coalesce_r7 = (resp_id is not None and resp_id == current_step.response_id) or (
-                resp_id is None and current_step.stop_reason is None
-            )
-            open_new = not coalesce_r7
-        else:
-            # R10 (OBSERVED)
-            open_new = True
-
-        if open_new:
-            step_source = ev.step.source if norm.payload_kind == "step" and ev.step else "agent"
-            target_step = _StepDraft(opening_event_id=event_id, source=step_source)
-            steps.append(target_step)
-            current_step = target_step
-            is_opening = True
-        else:
-            assert current_step is not None
-            target_step = current_step
-            is_opening = False
-
+    # From here on, payload is either `{ step }` (agent / non-user-system) or new `{ action }`.
+    # R5: response_id matches an existing step_k (and not R2).
+    if resp_id is not None and resp_id in fs.steps_by_response_id:
+        step_k_idx = fs.steps_by_response_id[resp_id]
+        step_k = _ensure_mutable_step(fs, step_k_idx)
         if norm.payload_kind == "step":
             assert ev.step is not None
             _merge_step_event_into_draft(
-                target_step,
+                step_k,
+                step_k_idx,
                 ev.step,
                 event_id=event_id,
                 event_timestamp=ts,
                 response_id=resp_id,
-                is_opening=is_opening,
-                actions_by_id=actions_by_id,
-                steps_by_response_id=steps_by_response_id,
+                is_opening=False,
+                actions_by_id=fs.actions_by_id,
+                steps_by_response_id=fs.steps_by_response_id,
             )
         else:
             assert ev.action is not None
             _merge_standalone_action_into_draft(
-                target_step,
+                step_k,
+                step_k_idx,
                 ev.action,
                 event_id=event_id,
                 event_timestamp=ts,
                 response_id=resp_id,
-                is_opening=is_opening,
-                actions_by_id=actions_by_id,
-                steps_by_response_id=steps_by_response_id,
+                is_opening=False,
+                actions_by_id=fs.actions_by_id,
+                steps_by_response_id=fs.steps_by_response_id,
             )
-
         if in_suffix:
-            target_step.touched_by_suffix = True
-        state = "GENERATING"
+            fs.touched_step_indices.add(step_k_idx)
+        return
 
-    return _FoldResult(
-        trajectory_patch=traj_patch,
-        steps=steps,
-        header_event_ids=header_event_ids,
-        event_timestamps=event_timestamps,
-    )
+    # R9: { step } (agent) with ONLY metrics and/or stop_reason.
+    if norm.payload_kind == "step":
+        assert ev.step is not None
+        if _is_r9_late_metrics_or_stop(ev.step):
+            target_agent_idx: int | None = None
+            if fs.current_step_idx is not None and fs.steps[fs.current_step_idx].source == "agent":
+                target_agent_idx = fs.current_step_idx
+            else:
+                for cand_idx in range(len(fs.steps) - 1, -1, -1):
+                    if fs.steps[cand_idx].source == "agent":
+                        target_agent_idx = cand_idx
+                        break
+            if target_agent_idx is not None:
+                target_agent = _ensure_mutable_step(fs, target_agent_idx)
+                _merge_step_event_into_draft(
+                    target_agent,
+                    target_agent_idx,
+                    ev.step,
+                    event_id=event_id,
+                    event_timestamp=ts,
+                    response_id=resp_id,
+                    is_opening=False,
+                    actions_by_id=fs.actions_by_id,
+                    steps_by_response_id=fs.steps_by_response_id,
+                )
+                if in_suffix:
+                    fs.touched_step_indices.add(target_agent_idx)
+            return
+        if ev.step.source == "agent" and _is_empty_agent_step_event(ev.step):
+            return
+
+    # R6 (IDLE), R7 (GENERATING coalesce), R8 (GENERATING open new), R10 (OBSERVED open new).
+    open_new = False
+    if fs.turn_state == "IDLE":
+        # R6
+        open_new = True
+    elif fs.turn_state == "GENERATING":
+        assert fs.current_step_idx is not None
+        cur_step = fs.steps[fs.current_step_idx]
+        coalesce_r7 = (resp_id is not None and resp_id == cur_step.response_id) or (
+            resp_id is None and cur_step.stop_reason is None
+        )
+        open_new = not coalesce_r7
+    else:
+        # R10 (OBSERVED)
+        open_new = True
+
+    if open_new:
+        step_source = ev.step.source if norm.payload_kind == "step" and ev.step else "agent"
+        target_idx = len(fs.steps)
+        target_step = _StepDraft(opening_event_id=event_id, source=step_source)
+        fs.steps.append(target_step)
+        fs.current_step_idx = target_idx
+        is_opening = True
+    else:
+        assert fs.current_step_idx is not None
+        target_idx = fs.current_step_idx
+        target_step = _ensure_mutable_step(fs, target_idx)
+        is_opening = False
+
+    if norm.payload_kind == "step":
+        assert ev.step is not None
+        _merge_step_event_into_draft(
+            target_step,
+            target_idx,
+            ev.step,
+            event_id=event_id,
+            event_timestamp=ts,
+            response_id=resp_id,
+            is_opening=is_opening,
+            actions_by_id=fs.actions_by_id,
+            steps_by_response_id=fs.steps_by_response_id,
+        )
+    else:
+        assert ev.action is not None
+        _merge_standalone_action_into_draft(
+            target_step,
+            target_idx,
+            ev.action,
+            event_id=event_id,
+            event_timestamp=ts,
+            response_id=resp_id,
+            is_opening=is_opening,
+            actions_by_id=fs.actions_by_id,
+            steps_by_response_id=fs.steps_by_response_id,
+        )
+
+    if in_suffix:
+        fs.touched_step_indices.add(target_idx)
+    fs.turn_state = "GENERATING"
+
+
+def _fold_events_into_state(
+    fs: _FoldState,
+    events: Sequence[_NormalizedEvent],
+    *,
+    in_suffix: bool,
+    fork_event_ids: set[str],
+    checkpoints: dict[str, _FoldCheckpoint],
+) -> None:
+    """Fold ``events`` into ``fs``, capturing immutable checkpoints at every fork event."""
+    for norm in events:
+        _fold_single_event(fs, norm, in_suffix=in_suffix)
+        eid = norm.record.event.event_id
+        if eid in fork_event_ids:
+            checkpoints[eid] = _snapshot_fold_state(fs)
 
 
 # ---------------------------------------------------------------------------
@@ -1384,7 +1503,13 @@ def _build_action(draft: _ActionDraft) -> tuple[Action, bool]:
     return action, has_valid_name
 
 
-def _build_step(draft: _StepDraft, *, step_id: int) -> tuple[Step, list[str]]:
+def _build_step(
+    draft: _StepDraft,
+    *,
+    step_id: int,
+    original_trajectory_id: str | None = None,
+    original_trajectory_reason: str | None = None,
+) -> tuple[Step, list[str]]:
     """Convert ``_StepDraft`` to a consolidated ``Step``, returning action IDs missing ``name``."""
     kwargs: dict[str, Any] = {
         "step_id": step_id,
@@ -1400,9 +1525,24 @@ def _build_step(draft: _StepDraft, *, step_id: int) -> tuple[Step, list[str]]:
     if draft.event_ids:
         fields_set.add("event_ids")
 
+    eff_orig_tid = (
+        draft.original_trajectory_id
+        if draft.original_trajectory_id is not None
+        else original_trajectory_id
+    )
+    eff_orig_reason = (
+        draft.original_trajectory_reason
+        if draft.original_trajectory_reason is not None
+        else original_trajectory_reason
+    )
+    if eff_orig_tid is not None:
+        kwargs["original_trajectory_id"] = eff_orig_tid
+        fields_set.add("original_trajectory_id")
+    if eff_orig_reason is not None:
+        kwargs["original_trajectory_reason"] = eff_orig_reason
+        fields_set.add("original_trajectory_reason")
+
     for name in (
-        "original_trajectory_id",
-        "original_trajectory_reason",
         "agent_name",
         "start_time",
         "end_time",
@@ -1616,17 +1756,6 @@ def _resolve_header_compaction_refs(
                 comp.model_fields_set.add("step_id_end")
 
 
-def _longest_equal_prefix(parent_steps: Sequence[Step], child_steps: Sequence[Step]) -> int:
-    """Return length ``p`` of the longest matching leading step prefix ignoring provenance."""
-    limit = min(len(parent_steps), len(child_steps))
-    prefix = 0
-    while prefix < limit and _steps_equal_ignoring_provenance(
-        parent_steps[prefix], child_steps[prefix]
-    ):
-        prefix += 1
-    return prefix
-
-
 def _order_trajectories_topologically(
     entries: Sequence[tuple[int, TrajectoryWithSteps]],
 ) -> list[TrajectoryWithSteps]:
@@ -1773,8 +1902,9 @@ class StreamConsolidator:
         """Run Phases 1–3 purely over all fed records and return a hydrated document.
 
         Args:
-            create_time: Optional RFC 3339 override for ``meta.create_time`` (defaults to
-                preserving the input ``meta.create_time`` when present).
+            create_time: Optional RFC 3339 timestamp for the consolidated output document's
+                ``meta.create_time`` (left unset when omitted so consolidation remains
+                deterministic and never copies the input event file's ``meta.create_time``).
             self_contained: When ``False`` (default), emit displaced branches in Delta Mode
                 (omitting unchanged shared prefix steps and setting ``parent_steps_excluded=True``
                 when prefix steps are omitted). When ``True``, retain copied prefix steps stamped
@@ -1801,11 +1931,7 @@ class StreamConsolidator:
                 )
             )
         is_newer_minor = bool(_NEWER_V2_MINOR_RE.match(schema_version))
-        effective_create_time = (
-            create_time
-            if create_time is not None
-            else (self._meta.create_time if self._meta is not None else None)
-        )
+        effective_create_time = create_time
 
         out_meta = DocumentMeta(
             schema_version=schema_version,
@@ -2110,26 +2236,72 @@ class StreamConsolidator:
                 dag.head = ev.event_id
 
         # ------------------------------------------------------------------
-        # Phase 1 (cont.) & Phase 2: Path Extraction, Pure Fold & Trimming
+        # Phase 1 (cont.) & Phase 2: Path Extraction, DAG-Shared Fold & Trimming
         # ------------------------------------------------------------------
         ranked_trajectories: list[tuple[int, TrajectoryWithSteps]] = []
+        explicit_traj_ids: set[str] = set(dags_order)
         used_trajectory_ids: set[str] = set(dags_order)
         branch_counters: dict[tuple[str, str], int] = {}
+        displaced_descendants: dict[str, list[str]] = {}
 
         for tid in dags_order:
             dag = dags_by_id[tid]
             owner_of_event: dict[str, str] = {}
             full_steps_by_traj: dict[str, list[Step]] = {}
+            step_drafts_by_traj: dict[str, list[_StepDraft]] = {}
+            checkpoints: dict[str, _FoldCheckpoint] = {}
 
-            # 2a. Trunk path & pure fold.
+            # 2a. Pre-pass topology discovery: identify all fork nodes & parent-child branch
+            # relationships in O(events) so each event in the DAG is folded at most once.
             trunk_path = _reconstruct_path(dag, dag.head)
+            branch_owner_of_event: dict[str, int] = {
+                norm.record.event.event_id: -1 for norm in trunk_path
+            }
             for norm in trunk_path:
                 owner_of_event[norm.record.event.event_id] = tid
 
-            trunk_fold = _fold_event_path(trunk_path, suffix_start_index=0)
+            displaced_specs: list[tuple[str | None, list[_NormalizedEvent], str | None, int]] = []
+            fork_event_ids: set[str] = set()
+            parent_branches_with_children: set[int] = set()
+
+            for leaf_id, branch_reason in dag.displaced_tips:
+                if leaf_id in branch_owner_of_event:
+                    continue
+                suffix_rev: list[_NormalizedEvent] = []
+                curr: str | None = leaf_id
+                while curr is not None and curr not in branch_owner_of_event:
+                    suffix_rev.append(dag.nodes[curr])
+                    curr = dag.prev[curr]
+                fork_event_id: str | None = curr
+                suffix = list(reversed(suffix_rev))
+
+                # Skip chains containing no step or action events (SPEC Phase 1.3).
+                if not any(item.payload_kind in ("step", "action") for item in suffix):
+                    continue
+
+                parent_branch_idx = (
+                    branch_owner_of_event[fork_event_id] if fork_event_id is not None else -1
+                )
+                my_branch_idx = len(displaced_specs)
+                for item in suffix:
+                    branch_owner_of_event[item.record.event.event_id] = my_branch_idx
+                if fork_event_id is not None:
+                    fork_event_ids.add(fork_event_id)
+                    parent_branches_with_children.add(parent_branch_idx)
+                displaced_specs.append((fork_event_id, suffix, branch_reason, parent_branch_idx))
+
+            # 2b. Trunk fold (capturing immutable CoW checkpoints at every fork node).
+            trunk_state = _FoldState()
+            _fold_events_into_state(
+                trunk_state,
+                trunk_path,
+                in_suffix=True,
+                fork_event_ids=fork_event_ids,
+                checkpoints=checkpoints,
+            )
             trunk_steps: list[Step] = []
             trunk_missing_actions: list[tuple[int, str]] = []
-            for idx, step_draft in enumerate(trunk_fold.steps, start=1):
+            for idx, step_draft in enumerate(trunk_state.steps, start=1):
                 built_step, missing_acts = _build_step(step_draft, step_id=idx)
                 trunk_steps.append(built_step)
                 for act_id in missing_acts:
@@ -2137,20 +2309,22 @@ class StreamConsolidator:
 
             _resolve_header_compaction_refs(
                 trunk_steps,
-                header_event_ids=trunk_fold.header_event_ids,
+                header_event_ids=trunk_state.header_event_ids,
                 aliases=dag.aliases,
             )
             full_steps_by_traj[tid] = trunk_steps
+            step_drafts_by_traj[tid] = trunk_state.steps
+            branch_idx_to_tid: dict[int, str] = {-1: tid}
 
             fallback_start: str | None = None
             fallback_end: str | None = None
-            if not trunk_steps and trunk_fold.event_timestamps:
-                for ts in trunk_fold.event_timestamps:
+            if not trunk_steps and trunk_state.event_timestamps:
+                for ts in trunk_state.event_timestamps:
                     fallback_start = _min_ts(fallback_start, ts)
                     fallback_end = _max_ts(fallback_end, ts)
 
             trunk_traj, has_agent_name, agent_missing_path = _build_trajectory(
-                trunk_fold.trajectory_patch,
+                trunk_state.traj_patch,
                 is_displaced_child=False,
                 fallback_start_time=fallback_start,
                 fallback_end_time=fallback_end,
@@ -2195,35 +2369,33 @@ class StreamConsolidator:
                 )
             )
 
-            # 2b. Extract off-trunk displaced tips in chronological displacement order.
-            for leaf_id, branch_reason in dag.displaced_tips:
-                if leaf_id in owner_of_event:
-                    continue
+            # 2c. Fold off-trunk displaced branches directly from their fork-node checkpoints.
+            for my_branch_idx, (
+                fork_event_id,
+                suffix,
+                branch_reason,
+                parent_branch_idx,
+            ) in enumerate(displaced_specs):
+                parent_tid = branch_idx_to_tid[parent_branch_idx]
+                if fork_event_id is not None:
+                    fork_cp = checkpoints[fork_event_id]
+                    pre_fork_step_count = len(fork_cp.steps)
+                    child_state = _fork_fold_state(fork_cp, reset_fork_summary_fields=True)
+                else:
+                    pre_fork_step_count = 0
+                    child_state = _FoldState()
 
-                suffix_rev: list[_NormalizedEvent] = []
-                curr: str | None = leaf_id
-                while curr is not None and curr not in owner_of_event:
-                    suffix_rev.append(dag.nodes[curr])
-                    curr = dag.prev[curr]
-                fork_event_id: str | None = curr
-                suffix = list(reversed(suffix_rev))
-
-                # Skip chains containing no step or action events (SPEC Phase 1.3).
-                if not any(item.payload_kind in ("step", "action") for item in suffix):
-                    continue
-
-                prefix = _reconstruct_path(dag, fork_event_id)
-                prefix_event_ids = {item.record.event.event_id for item in prefix}
-                full_path = [*prefix, *suffix]
-
-                parent_tid = owner_of_event[fork_event_id] if fork_event_id is not None else tid
-                child_fold = _fold_event_path(
-                    full_path,
-                    suffix_start_index=len(prefix),
-                    reset_fork_summary_fields=fork_event_id is not None,
+                _fold_events_into_state(
+                    child_state,
+                    suffix,
+                    in_suffix=True,
+                    fork_event_ids=fork_event_ids,
+                    checkpoints=checkpoints,
                 )
 
-                touched_steps = [s for s in child_fold.steps if s.touched_by_suffix]
+                touched_steps = [
+                    child_state.steps[idx0] for idx0 in sorted(child_state.touched_step_indices)
+                ]
                 if branch_reason is not None:
                     parent_reason = branch_reason
                 elif len(touched_steps) == 1 and touched_steps[0].source == "agent":
@@ -2239,60 +2411,115 @@ class StreamConsolidator:
                     child_tid = f"{parent_tid}#{parent_reason}-{next_k}"
                 branch_counters[counter_key] = next_k
                 used_trajectory_ids.add(child_tid)
+                branch_idx_to_tid[my_branch_idx] = child_tid
+                displaced_descendants.setdefault(tid, []).append(child_tid)
 
                 for item in suffix:
                     owner_of_event[item.record.event.event_id] = child_tid
 
-                # Stamp steps opened at or before fork_event_id with their originating trajectory.
-                has_pre_fork_steps = False
-                last_pre_fork_step_id: int | None = None
-                for step_idx, step_draft in enumerate(child_fold.steps, start=1):
-                    if step_draft.opening_event_id in prefix_event_ids:
-                        has_pre_fork_steps = True
-                        last_pre_fork_step_id = step_idx
-                        if step_draft.original_trajectory_id is None:
-                            step_draft.original_trajectory_id = owner_of_event[
-                                step_draft.opening_event_id
-                            ]
-                            step_draft.original_trajectory_reason = parent_reason
-
-                child_full_steps: list[Step] = []
-                child_missing_by_step: dict[int, list[str]] = {}
-                for idx, step_draft in enumerate(child_fold.steps, start=1):
-                    built_step, missing_acts = _build_step(step_draft, step_id=idx)
-                    child_full_steps.append(built_step)
-                    if missing_acts:
-                        child_missing_by_step[idx] = missing_acts
-
-                _resolve_header_compaction_refs(
-                    child_full_steps,
-                    header_event_ids=child_fold.header_event_ids,
-                    aliases=dag.aliases,
+                has_pre_fork_steps = pre_fork_step_count > 0
+                last_pre_fork_step_id: int | None = (
+                    pre_fork_step_count if has_pre_fork_steps else None
                 )
-                full_steps_by_traj[child_tid] = child_full_steps
+
+                built_cache: dict[int, tuple[Step, list[str]]] = {}
+
+                def _get_child_step(
+                    idx0: int,
+                    *,
+                    _state: _FoldState = child_state,
+                    _pre_count: int = pre_fork_step_count,
+                    _reason: str = parent_reason,
+                    _cache: dict[int, tuple[Step, list[str]]] = built_cache,
+                    _aliases: dict[str, str | None] = dag.aliases,
+                    _owners: dict[str, str] = owner_of_event,
+                ) -> tuple[Step, list[str]]:
+                    cached = _cache.get(idx0)
+                    if cached is not None:
+                        return cached
+                    draft = _state.steps[idx0]
+                    orig_tid: str | None = None
+                    orig_reason: str | None = None
+                    if idx0 < _pre_count and draft.original_trajectory_id is None:
+                        orig_tid = _owners[draft.opening_event_id]
+                        orig_reason = _reason
+                    built, missing = _build_step(
+                        draft,
+                        step_id=idx0 + 1,
+                        original_trajectory_id=orig_tid,
+                        original_trajectory_reason=orig_reason,
+                    )
+                    _resolve_header_compaction_refs(
+                        (built,),
+                        header_event_ids=_state.header_event_ids,
+                        aliases=_aliases,
+                    )
+                    res = (built, missing)
+                    _cache[idx0] = res
+                    return res
 
                 parent_full_steps = full_steps_by_traj[parent_tid]
+                parent_drafts = step_drafts_by_traj[parent_tid]
+                step_drafts_by_traj[child_tid] = child_state.steps
+
                 if not self_contained and fork_event_id is not None:
-                    prefix_drop = _longest_equal_prefix(parent_full_steps, child_full_steps)
-                    emitted_steps = child_full_steps[prefix_drop:]
+                    # Fast O(1)-per-unchanged-step prefix comparison via CoW _StepDraft identity,
+                    # falling back to full build + comparison whenever either parent (late update)
+                    # or child (mid-step fork) cloned and modified that step.
+                    prefix_drop = 0
+                    limit = min(len(parent_full_steps), len(child_state.steps))
+                    while prefix_drop < limit:
+                        if (
+                            prefix_drop < pre_fork_step_count
+                            and parent_drafts[prefix_drop] is child_state.steps[prefix_drop]
+                        ):
+                            prefix_drop += 1
+                            continue
+                        built_c, _ = _get_child_step(prefix_drop)
+                        if _steps_equal_ignoring_provenance(
+                            parent_full_steps[prefix_drop], built_c
+                        ):
+                            prefix_drop += 1
+                        else:
+                            break
+                    emitted_steps = [
+                        _get_child_step(idx0)[0]
+                        for idx0 in range(prefix_drop, len(child_state.steps))
+                    ]
                     parent_steps_excluded: bool | None = True if prefix_drop > 0 else None
+                    if my_branch_idx in parent_branches_with_children:
+                        child_full: list[Step] = []
+                        for idx0 in range(len(child_state.steps)):
+                            if (
+                                idx0 < prefix_drop
+                                and idx0 < pre_fork_step_count
+                                and parent_drafts[idx0] is child_state.steps[idx0]
+                            ):
+                                child_full.append(parent_full_steps[idx0])
+                            else:
+                                child_full.append(_get_child_step(idx0)[0])
+                        full_steps_by_traj[child_tid] = child_full
                 else:
-                    emitted_steps = child_full_steps
+                    emitted_steps = [
+                        _get_child_step(idx0)[0] for idx0 in range(len(child_state.steps))
+                    ]
                     parent_steps_excluded = False if has_pre_fork_steps else None
+                    if my_branch_idx in parent_branches_with_children:
+                        full_steps_by_traj[child_tid] = emitted_steps
 
                 child_fallback_start: str | None = None
                 child_fallback_end: str | None = None
                 if not emitted_steps:
                     suffix_timestamps = [item.record.event.timestamp for item in suffix]
                     fallback_pool = (
-                        suffix_timestamps if suffix_timestamps else child_fold.event_timestamps
+                        suffix_timestamps if suffix_timestamps else child_state.event_timestamps
                     )
                     for ts in fallback_pool:
                         child_fallback_start = _min_ts(child_fallback_start, ts)
                         child_fallback_end = _max_ts(child_fallback_end, ts)
 
                 child_traj, child_has_agent_name, child_agent_missing_path = _build_trajectory(
-                    child_fold.trajectory_patch,
+                    child_state.traj_patch,
                     is_displaced_child=True,
                     parent_trajectory_id=parent_tid,
                     parent_reason=parent_reason,
@@ -2316,7 +2543,8 @@ class StreamConsolidator:
                         )
                     )
                 for emitted_step in emitted_steps:
-                    for act_id in child_missing_by_step.get(emitted_step.step_id, ()):
+                    _, missing_acts = built_cache[emitted_step.step_id - 1]
+                    for act_id in missing_acts:
                         findings.append(
                             Finding(
                                 rule_id="consolidation-missing-action-name",
@@ -2346,6 +2574,45 @@ class StreamConsolidator:
                         ),
                     )
                 )
+
+        # Re-target explicit child trajectories whose spawning `parent_action_id` was
+        # displaced off the declared `parent_trajectory_id` trunk onto a displaced branch.
+        native_actions_by_traj: dict[str, set[str]] = {}
+        all_actions_by_traj: dict[str, set[str]] = {}
+        for _, tws in ranked_trajectories:
+            native_acts: set[str] = set()
+            all_acts: set[str] = set()
+            for step in tws.steps:
+                for act in step.actions:
+                    all_acts.add(act.action_id)
+                    if step.original_trajectory_id is None:
+                        native_acts.add(act.action_id)
+            native_actions_by_traj[tws.trajectory_id] = native_acts
+            all_actions_by_traj[tws.trajectory_id] = all_acts
+
+        for _, tws in ranked_trajectories:
+            if tws.trajectory_id not in explicit_traj_ids:
+                continue
+            declared_parent = tws.trajectory.parent_trajectory_id
+            parent_aid = tws.trajectory.parent_action_id
+            if declared_parent is None or parent_aid is None:
+                continue
+            if parent_aid in all_actions_by_traj.get(declared_parent, ()):
+                continue
+            descendants = displaced_descendants.get(declared_parent, ())
+            retargeted_owner: str | None = None
+            for cand_tid in descendants:
+                if parent_aid in native_actions_by_traj.get(cand_tid, ()):
+                    retargeted_owner = cand_tid
+                    break
+            if retargeted_owner is None:
+                for cand_tid in descendants:
+                    if parent_aid in all_actions_by_traj.get(cand_tid, ()):
+                        retargeted_owner = cand_tid
+                        break
+            if retargeted_owner is not None:
+                tws.trajectory.parent_trajectory_id = retargeted_owner
+                tws.trajectory.model_fields_set.add("parent_trajectory_id")
 
         # ------------------------------------------------------------------
         # Phase 3: Deterministic ordering & delegation to hydration.hydrate()
