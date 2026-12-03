@@ -11,6 +11,7 @@ import pytest
 
 import atif
 from atif import v2
+from tests.v2._conformance import parse_ndjson, semantic_value_equal
 
 _OPTIONAL_CASE_FILES = frozenset({"case.json", "NOTES.md"})
 _ALLOWED_META_KEYS = frozenset({"description", "rules", "allow_unknown_meta_fields"})
@@ -84,24 +85,6 @@ def _load_reader_cases() -> list[_ReaderCase]:
     return cases
 
 
-def _json_equal_strict(left: Any, right: Any) -> bool:
-    if type(left) is bool or type(right) is bool:
-        return type(left) is type(right) and left is right
-    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return left == right
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        if left.keys() != right.keys():
-            return False
-        return all(_json_equal_strict(left[k], right[k]) for k in left)
-    if isinstance(left, list):
-        if len(left) != len(right):
-            return False
-        return all(_json_equal_strict(a, b) for a, b in zip(left, right, strict=True))
-    return bool(left == right)
-
-
 _CASES = _load_reader_cases()
 
 
@@ -160,17 +143,14 @@ def test_v2_reader_conformance_vector(case: _ReaderCase) -> None:
     else:
         assert not doc.meta.model_extra, f"{case.case_id}: unexpected unknown meta fields"
 
-    actual_lines = [
-        json.loads(line) for line in atif.dumps(doc).decode("utf-8").splitlines() if line.strip()
-    ]
-    expected_lines = [
-        json.loads(line)
-        for line in case.expected_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    actual_lines = parse_ndjson(atif.dumps(doc))
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
 
     assert len(actual_lines) == len(expected_lines), case.case_id
     for idx, (actual, expected) in enumerate(zip(actual_lines, expected_lines, strict=True), 1):
-        assert _json_equal_strict(actual, expected), (
-            f"{case.case_id} line {idx}: {actual} != {expected}"
-        )
+        assert semantic_value_equal(
+            actual,
+            expected,
+            absent_equals_empty_list=False,
+            compare_timestamps=False,
+        ), f"{case.case_id} line {idx}: {actual} != {expected}"

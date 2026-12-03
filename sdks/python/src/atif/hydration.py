@@ -464,6 +464,30 @@ def _step_llm_calls(step: Step) -> int:
     return step_calls + action_calls
 
 
+def _rollup_token_totals(
+    entries: Sequence[StepMetrics | GranularTokenUsage],
+    *,
+    use_total_prefix: bool,
+) -> dict[str, int]:
+    """Sum token counters across ``entries`` whenever at least one entry reports them.
+
+    Valid ATIF v2.0 metrics always include ``input_tokens`` whenever
+    ``cache_read_tokens`` or ``cache_write_tokens`` is set, and ``output_tokens``
+    whenever ``reasoning_tokens`` is set, so plain integer addition preserves the
+    inclusive-token invariant across ``Trajectory.final_metrics``,
+    ``Session.final_metrics``, ``GranularTokenUsage``, and ``meta.manifest``.
+    """
+    out: dict[str, int] = {}
+    for src_field, dst_field in _TOKEN_FIELDS:
+        vals = [getattr(e, src_field) for e in entries if getattr(e, src_field) is not None]
+        if vals:
+            total = 0
+            for v in vals:
+                total += v
+            out[dst_field if use_total_prefix else src_field] = total
+    return out
+
+
 def _rollup_granular(metrics_list: Sequence[StepMetrics]) -> list[GranularTokenUsage]:
     """Group ``GranularTokenUsage`` entries by ``(model_name, modality)`` in appearance order."""
     buckets: dict[tuple[str | None, str | None], list[GranularTokenUsage]] = {}
@@ -479,13 +503,7 @@ def _rollup_granular(metrics_list: Sequence[StepMetrics]) -> list[GranularTokenU
             kwargs["model_name"] = model_name
         if modality is not None:
             kwargs["modality"] = modality
-        for src_field, _ in _TOKEN_FIELDS:
-            vals = [getattr(g, src_field) for g in items if getattr(g, src_field) is not None]
-            if vals:
-                total = 0
-                for v in vals:
-                    total += v
-                kwargs[src_field] = total
+        kwargs.update(_rollup_token_totals(items, use_total_prefix=False))
         item_costs = [g.cost_usd for g in items if g.cost_usd is not None]
         if len(item_costs) == len(items):
             kwargs["cost_usd"] = _left_fold_floats(item_costs)
@@ -518,14 +536,7 @@ def _compute_final_metrics(
         "total_steps": len(steps),
         "total_llm_calls": sum(_step_llm_calls(step) for step in steps),
     }
-
-    for src_field, dst_field in _TOKEN_FIELDS:
-        vals = [getattr(m, src_field) for m in metrics_list if getattr(m, src_field) is not None]
-        if vals:
-            total = 0
-            for v in vals:
-                total += v
-            kwargs[dst_field] = total
+    kwargs.update(_rollup_token_totals(metrics_list, use_total_prefix=True))
 
     costs = [m.cost_usd for m in metrics_list if m.cost_usd is not None]
     if len(costs) == len(metrics_list):

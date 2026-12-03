@@ -1495,3 +1495,135 @@ def test_document_equality_ignores_origin_and_matches_canonical_emission_order()
     interleaved = atif.loads("\n".join(interleaved_lines) + "\n", format="v2_trajectories")
     assert isinstance(interleaved, AtifTrajectoriesDocument)
     assert interleaved != built
+
+
+def test_partial_step_token_rollup_and_orphan_subset_validation() -> None:
+    """Valid partial per-step token reporting rolls up; orphan subset tokens fail validation."""
+    session = SessionRecord(session_id="s1", session=Session(title="partial-tokens"))
+    t1 = TrajectoryWithSteps(
+        session_id="s1",
+        trajectory_id="t1",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                metrics=StepMetrics(
+                    input_tokens=2,
+                    output_tokens=2,
+                    granular=[
+                        GranularTokenUsage(
+                            model_name="m1",
+                            modality="text",
+                            input_tokens=2,
+                            output_tokens=2,
+                        )
+                    ],
+                ),
+            ),
+            Step(
+                step_id=2,
+                source="agent",
+                metrics=StepMetrics(
+                    input_tokens=5,
+                    cache_read_tokens=5,
+                    output_tokens=5,
+                    reasoning_tokens=5,
+                    granular=[
+                        GranularTokenUsage(
+                            model_name="m1",
+                            modality="text",
+                            input_tokens=5,
+                            cache_read_tokens=5,
+                            output_tokens=5,
+                            reasoning_tokens=5,
+                        )
+                    ],
+                ),
+            ),
+        ],
+    )
+    # Cross-trajectory partial reporting at the Session level:
+    # t2 reports only input/output tokens, while t3 reports inclusive cache_write + reasoning.
+    t2 = TrajectoryWithSteps(
+        session_id="s2",
+        trajectory_id="t2",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                metrics=StepMetrics(input_tokens=10, output_tokens=4),
+            )
+        ],
+    )
+    t3 = TrajectoryWithSteps(
+        session_id="s2",
+        trajectory_id="t3",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                metrics=StepMetrics(
+                    input_tokens=20,
+                    cache_write_tokens=20,
+                    output_tokens=7,
+                    reasoning_tokens=7,
+                ),
+            )
+        ],
+    )
+    session2 = SessionRecord(session_id="s2", session=Session(title="cross-traj-partial"))
+
+    hydrated = hydrate(_make_doc([t1, t2, t3], sessions=[session, session2]))
+
+    # Hydrated document passes strict validation across trajectory, session, granular, and manifest.
+    assert atif.validate_document(hydrated) == []
+    assert atif.validate_bytes(atif.dumps(hydrated)) == []
+
+    # Plain addition sums all reported inclusive and subset counters accurately.
+    out_t1 = hydrated.get_trajectory("t1")
+    assert out_t1 is not None and out_t1.trajectory.final_metrics is not None
+    fm1 = out_t1.trajectory.final_metrics
+    assert fm1.total_input_tokens == 7
+    assert fm1.total_output_tokens == 7
+    assert fm1.total_cache_read_tokens == 5
+    assert fm1.total_reasoning_tokens == 5
+    assert len(fm1.granular) == 1
+    assert fm1.granular[0].input_tokens == 7
+    assert fm1.granular[0].output_tokens == 7
+    assert fm1.granular[0].cache_read_tokens == 5
+    assert fm1.granular[0].reasoning_tokens == 5
+
+    s1_fm = hydrated.sessions[0].session.final_metrics
+    assert s1_fm is not None
+    assert s1_fm.total_input_tokens == 7
+    assert s1_fm.total_output_tokens == 7
+    assert s1_fm.total_cache_read_tokens == 5
+    assert s1_fm.total_reasoning_tokens == 5
+
+    s2_fm = hydrated.sessions[1].session.final_metrics
+    assert s2_fm is not None
+    assert s2_fm.total_input_tokens == 30
+    assert s2_fm.total_output_tokens == 11
+    assert s2_fm.total_cache_write_tokens == 20
+    assert s2_fm.total_reasoning_tokens == 7
+
+    # Hydration remains idempotent.
+    assert hydrate(hydrated) == hydrated
+
+    # Orphan subset tokens without enclosing input_tokens/output_tokens fail strict validation.
+    orphan = TrajectoryWithSteps(
+        trajectory_id="t-orphan",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                metrics=StepMetrics(cache_read_tokens=5, reasoning_tokens=3),
+            )
+        ],
+    )
+    orphan_findings = atif.validate_bytes(atif.dumps(_make_doc([orphan])))
+    assert {f.rule_id for f in orphan_findings} >= {"non-inclusive-tokens"}

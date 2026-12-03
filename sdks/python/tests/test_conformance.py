@@ -13,6 +13,13 @@ import pytest
 import atif
 from atif.findings import Severity, has_errors
 from atif.v2.documents import AtifTrajectoriesDocument
+from tests.v2._conformance import (
+    OPAQUE_OBJECT_KEYS,
+    assert_trajectories_semantically_equal,
+    optional_session_ids_for_trajectories_input,
+    parse_ndjson,
+    semantic_value_equal,
+)
 
 ValidationKind = Literal["v1_trajectory", "v2_events", "v2_trajectories"]
 
@@ -33,19 +40,7 @@ _VALIDATION_KINDS: frozenset[ValidationKind] = frozenset(
     {"v1_trajectory", "v2_events", "v2_trajectories"}
 )
 _NEWER_V2_MINOR_RE = re.compile(r"^ATIF-v2\.([1-9][0-9]*)\Z", re.ASCII)
-_OPAQUE_OBJECT_KEYS: frozenset[str] = frozenset(
-    {
-        "annotations",
-        "arguments",
-        "data",
-        "extensions",
-        "headers",
-        "input_schema",
-        "output_schema",
-        "parameters",
-        "requested_schema",
-    }
-)
+_OPAQUE_OBJECT_KEYS = OPAQUE_OBJECT_KEYS
 
 
 def json_equal(
@@ -53,53 +48,13 @@ def json_equal(
     right: Any,
     *,
     absent_equals_empty_list: bool = False,
-    _opaque: bool = False,
 ) -> bool:
-    """Compare parsed JSON values per the ``conformance/README.md`` comparator contract.
-
-    Ignores object key order, compares numbers by value with ``bool`` strictly distinct from
-    ``int``/``float``, preserves list order, and optionally treats absent non-opaque optional
-    array keys as equal to ``[]``.
-    """
-    if type(left) is bool or type(right) is bool:
-        return type(left) is type(right) and left is right
-    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return left == right
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        for key in left.keys() | right.keys():
-            in_left = key in left
-            in_right = key in right
-            child_opaque = _opaque or key in _OPAQUE_OBJECT_KEYS
-            if in_left and in_right:
-                if not json_equal(
-                    left[key],
-                    right[key],
-                    absent_equals_empty_list=absent_equals_empty_list,
-                    _opaque=child_opaque,
-                ):
-                    return False
-            elif absent_equals_empty_list and not _opaque:
-                val = left[key] if in_left else right[key]
-                if not (type(val) is list and len(val) == 0):
-                    return False
-            else:
-                return False
-        return True
-    if isinstance(left, list):
-        if len(left) != len(right):
-            return False
-        return all(
-            json_equal(
-                a,
-                b,
-                absent_equals_empty_list=absent_equals_empty_list,
-                _opaque=_opaque,
-            )
-            for a, b in zip(left, right, strict=True)
-        )
-    return bool(left == right)
+    """Compare parsed JSON values using the shared semantic conformance comparator."""
+    return semantic_value_equal(
+        left,
+        right,
+        absent_equals_empty_list=absent_equals_empty_list,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,20 +307,16 @@ def test_conformance_hydration_vector(case: _HydrationCase) -> None:
     actual_bytes = atif.dumps(hydrated)
     assert atif.validate_bytes(actual_bytes, format="v2_trajectories") == []
 
-    actual_lines = [json.loads(line) for line in actual_bytes.decode("utf-8").splitlines() if line]
-    expected_lines = [
-        json.loads(line)
-        for line in case.expected_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert len(actual_lines) == len(expected_lines), case.case_id
-    for idx, (actual, expected) in enumerate(zip(actual_lines, expected_lines, strict=True), 1):
-        assert json_equal(actual, expected, absent_equals_empty_list=True), (
-            f"{case.case_id} line {idx}: {actual} != {expected}"
-        )
-        assert json_equal(actual, expected, absent_equals_empty_list=False), (
-            f"{case.case_id} line {idx} (strict keys): {actual} != {expected}"
-        )
+    input_lines = parse_ndjson(case.input_path.read_text(encoding="utf-8"))
+    actual_lines = parse_ndjson(actual_bytes)
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
+    opt_sessions = optional_session_ids_for_trajectories_input(input_lines, expected_lines)
+    assert_trajectories_semantically_equal(
+        actual_lines,
+        expected_lines,
+        label=case.case_id,
+        optional_session_ids=opt_sessions,
+    )
 
     rehydrated = atif.hydrate(hydrated, recompute=case.recompute)
     assert atif.dumps(rehydrated) == actual_bytes, f"{case.case_id} not idempotent"
