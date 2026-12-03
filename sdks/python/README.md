@@ -45,6 +45,18 @@ if has_errors(findings):
 doc_findings = atif.validate_document(doc)
 ```
 
+### Large Records (`ReadLimits`)
+
+Streaming readers enforce a 16 MiB default line cap (`atif.ReadLimits()`) to guard against unbounded memory growth. Serializers (`dump()`, `dumps()`, `EventWriter`) do not truncate inline content in Wave 1, so if a producer emits records larger than 16 MiB (for example, a large inline tool output or base64 payload), coordinate an elevated `ReadLimits` when reading or validating:
+
+```python
+import atif
+
+large_limits = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
+doc = atif.load("large-run.atif.jsonl", limits=large_limits)
+findings = atif.validate("large-run.atif.jsonl", limits=large_limits)
+```
+
 ### Produce Events (`EventWriter`), Consolidate, & Hydrate
 
 ```python

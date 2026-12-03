@@ -20,7 +20,8 @@ import math
 import os
 import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -898,6 +899,7 @@ class _UpgradeContext:
     session_order: list[str] = field(default_factory=list)
     seen_sessions: set[str] = field(default_factory=set)
     trajectories: list[TrajectoryWithSteps] = field(default_factory=list)
+    resolved_external_children: dict[tuple[str, str | None], str] = field(default_factory=dict)
 
     def _call_resolver(self, ref: str) -> Any | None:
         if self.resolver is None:
@@ -959,9 +961,6 @@ class _UpgradeContext:
         segments: list[Any] = [head]
         visited_refs: set[str] = set(active_ext_refs)
         visited_obj_ids: set[int] = set(active_obj_ids) | {id(head)}
-        visited_tids: set[str] = set()
-        if head.trajectory_id:
-            visited_tids.add(head.trajectory_id)
         head_by_next_ref: dict[str, dict[str, Any]] = {}
         if head.continued_trajectory_ref:
             head_by_next_ref[head.continued_trajectory_ref] = head.to_json_dict()
@@ -1039,15 +1038,12 @@ class _UpgradeContext:
 
             next_next_ref = next_traj.continued_trajectory_ref
             is_obj_cycle = id(next_traj) in visited_obj_ids
-            is_tid_cycle = (
-                next_traj.trajectory_id is not None and next_traj.trajectory_id in visited_tids
-            )
             is_root_echo_cycle = (
                 next_next_ref is not None
                 and next_next_ref in head_by_next_ref
                 and next_traj.to_json_dict() == head_by_next_ref[next_next_ref]
             )
-            if is_obj_cycle or is_tid_cycle or is_root_echo_cycle:
+            if is_obj_cycle or is_root_echo_cycle:
                 _emit(
                     self.on_finding,
                     Finding(
@@ -1066,8 +1062,6 @@ class _UpgradeContext:
 
             visited_refs.add(ref)
             visited_obj_ids.add(id(next_traj))
-            if next_traj.trajectory_id:
-                visited_tids.add(next_traj.trajectory_id)
             if next_next_ref:
                 head_by_next_ref[next_next_ref] = next_traj.to_json_dict()
             segments.append(next_traj)
@@ -1411,41 +1405,51 @@ class _UpgradeContext:
                                 pref_tid = (
                                     ref.trajectory_id or ext_sub.trajectory_id or ext_sub.session_id
                                 )
-                                child_tid, was_renamed = self.allocate_child_trajectory_id(
-                                    pref_tid,
-                                    parent_id=tid,
-                                    sub_index=next_sub_index,
-                                )
-                                next_sub_index += 1
-                                child_sid = ext_sub.session_id if ext_sub.session_id else session_id
-                                child_omitted_sid = ext_sub.session_id is None
-                                spawned_children.append(
-                                    (
-                                        ext_sub,
-                                        {
-                                            "tid": child_tid,
-                                            "session_id": child_sid,
-                                            "omitted_session_id": child_omitted_sid,
-                                            "omitted_trajectory_id": ext_sub.trajectory_id is None,
-                                            "original_trajectory_id": (
-                                                ext_sub.trajectory_id
-                                                if (was_renamed and ext_sub.trajectory_id)
-                                                else None
-                                            ),
-                                            "parent_trajectory_id": tid,
-                                            "parent_reason": child_reason,
-                                            "parent_action_id": child_parent_action_id,
-                                            "parent_step_id": child_step_id,
-                                            "embedded_subagent": False,
-                                            "embedded_subagent_index": None,
-                                            "embedded_segment_index": None,
-                                            "external_trajectory_path": ext_path,
-                                            "active_ext_refs": chain_ext_refs | {ext_path},
-                                            "active_obj_ids": chain_obj_ids,
-                                        },
+                                ext_key = (ext_path, pref_tid)
+                                existing_tid = self.resolved_external_children.get(ext_key)
+                                if existing_tid is not None:
+                                    resolved_tid = existing_tid
+                                else:
+                                    child_tid, was_renamed = self.allocate_child_trajectory_id(
+                                        pref_tid,
+                                        parent_id=tid,
+                                        sub_index=next_sub_index,
                                     )
-                                )
-                                resolved_tid = child_tid
+                                    next_sub_index += 1
+                                    child_sid = (
+                                        ext_sub.session_id if ext_sub.session_id else session_id
+                                    )
+                                    child_omitted_sid = ext_sub.session_id is None
+                                    self.resolved_external_children[ext_key] = child_tid
+                                    spawned_children.append(
+                                        (
+                                            ext_sub,
+                                            {
+                                                "tid": child_tid,
+                                                "session_id": child_sid,
+                                                "omitted_session_id": child_omitted_sid,
+                                                "omitted_trajectory_id": (
+                                                    ext_sub.trajectory_id is None
+                                                ),
+                                                "original_trajectory_id": (
+                                                    ext_sub.trajectory_id
+                                                    if (was_renamed and ext_sub.trajectory_id)
+                                                    else None
+                                                ),
+                                                "parent_trajectory_id": tid,
+                                                "parent_reason": child_reason,
+                                                "parent_action_id": child_parent_action_id,
+                                                "parent_step_id": child_step_id,
+                                                "embedded_subagent": False,
+                                                "embedded_subagent_index": None,
+                                                "embedded_segment_index": None,
+                                                "external_trajectory_path": ext_path,
+                                                "active_ext_refs": chain_ext_refs | {ext_path},
+                                                "active_obj_ids": chain_obj_ids,
+                                            },
+                                        )
+                                    )
+                                    resolved_tid = child_tid
 
                     canonical_sub = CanonicalSubagent(
                         trajectory_id=resolved_tid or (ref.trajectory_id or None),
@@ -1667,6 +1671,19 @@ class _UpgradeContext:
                                 }
                                 for res_idx, res in null_source_results
                             ]
+
+                    if summary is None and v1_step.observation is not None:
+                        for _, res in null_source_results:
+                            obs_text = _extract_obs_result_text(res.content)
+                            if obs_text is not None:
+                                summary = obs_text
+                                break
+                        if summary is None:
+                            for res in v1_step.observation.results:
+                                obs_text = _extract_obs_result_text(res.content)
+                                if obs_text is not None:
+                                    summary = obs_text
+                                    break
 
                     if summary is None:
                         summary = _extract_step_message_text(v1_step.message)
@@ -2320,6 +2337,18 @@ def _bump_v1_schema_version(
     return traj
 
 
+@contextmanager
+def _v1_schema_version_scope(version: str) -> Generator[None]:
+    """Propagate target v1 ``schema_version`` to nested Pydantic validators during downgrade."""
+    from atif.v1.subagent_trajectory_ref import _ACTIVE_V1_SCHEMA_VERSION
+
+    token = _ACTIVE_V1_SCHEMA_VERSION.set(version)
+    try:
+        yield
+    finally:
+        _ACTIVE_V1_SCHEMA_VERSION.reset(token)
+
+
 def _downgrade_subagent_refs(
     raw_refs: list[dict[str, Any]] | None,
     canonical: CanonicalAction | None,
@@ -2329,17 +2358,21 @@ def _downgrade_subagent_refs(
     action_id: str | None,
     on_finding: FindingCallback | None,
     known_embedded_ids: frozenset[str] | None = None,
+    v1_schema_version: str = "ATIF-v1.8",
 ) -> tuple[list[Any] | None, bool]:
     """Restore ``SubagentTrajectoryRef`` entries and report whether ``canonical`` was lossless."""
     from atif.v1.subagent_trajectory_ref import SubagentTrajectoryRef as V1SubagentTrajectoryRef
 
+    v1_ctx = {"atif_v1_schema_version": v1_schema_version}
     if raw_refs is not None:
         restored: list[Any] = []
         for item in raw_refs:
             if not isinstance(item, dict):
                 continue
             try:
-                restored.append(V1SubagentTrajectoryRef.model_validate(_deep_copy_value(item)))
+                restored.append(
+                    V1SubagentTrajectoryRef.model_validate(_deep_copy_value(item), context=v1_ctx)
+                )
             except ValidationError:
                 _emit_lossy(
                     on_finding,
@@ -2687,6 +2720,32 @@ def _downgrade_step(
     trajectory_id: str,
     on_finding: FindingCallback | None,
     known_embedded_ids: frozenset[str] | None = None,
+    force_copied_context: bool = False,
+    v1_schema_version: str = "ATIF-v1.8",
+) -> Any:
+    with _v1_schema_version_scope(v1_schema_version):
+        return _downgrade_step_in_scope(
+            v2_step,
+            target_step_id=target_step_id,
+            has_v1_origin=has_v1_origin,
+            trajectory_id=trajectory_id,
+            on_finding=on_finding,
+            known_embedded_ids=known_embedded_ids,
+            force_copied_context=force_copied_context,
+            v1_schema_version=v1_schema_version,
+        )
+
+
+def _downgrade_step_in_scope(
+    v2_step: Step,
+    *,
+    target_step_id: int,
+    has_v1_origin: bool,
+    trajectory_id: str,
+    on_finding: FindingCallback | None,
+    known_embedded_ids: frozenset[str] | None = None,
+    force_copied_context: bool = False,
+    v1_schema_version: str = "ATIF-v1.8",
 ) -> Any:
     from atif.v1.observation import Observation as V1Observation
     from atif.v1.observation_result import ObservationResult as V1ObservationResult
@@ -2718,25 +2777,10 @@ def _downgrade_step(
             field_path="source",
         )
 
-    # Restore original v1 timestamp if valid, otherwise UTC RFC 3339 Z from start_time.
+    # Always derive v1 Step.timestamp in UTC RFC 3339 Z from the current v2 Step.start_time;
+    # ``com.harborframework.v1.original_timestamp`` is preserved strictly for archival inspection.
     timestamp: str | None = None
-    orig_ts = step_v1.get("original_timestamp")
-    if isinstance(orig_ts, str):
-        try:
-            datetime.fromisoformat(orig_ts.replace("Z", "+00:00"))
-            timestamp = orig_ts
-        except ValueError:
-            timestamp = (
-                _ensure_v1_valid_timestamp(
-                    _safe_v2_timestamp_to_utc_z(v2_step.start_time),
-                    trajectory_id=trajectory_id,
-                    step_id=target_step_id,
-                    on_finding=on_finding,
-                )
-                if v2_step.start_time is not None
-                else None
-            )
-    elif v2_step.start_time is not None:
+    if v2_step.start_time is not None:
         timestamp = _ensure_v1_valid_timestamp(
             _safe_v2_timestamp_to_utc_z(v2_step.start_time),
             trajectory_id=trajectory_id,
@@ -2974,6 +3018,7 @@ def _downgrade_step(
                 action_id=act.action_id,
                 on_finding=on_finding,
                 known_embedded_ids=known_embedded_ids,
+                v1_schema_version=v1_schema_version,
             )
             if act.canonical is not None and not canon_lossless:
                 _emit_lossy(
@@ -3041,6 +3086,7 @@ def _downgrade_step(
                 action_id=act.action_id,
                 on_finding=on_finding,
                 known_embedded_ids=known_embedded_ids,
+                v1_schema_version=v1_schema_version,
             )
             obs_content = _convert_output_slice(
                 act.output,
@@ -3103,6 +3149,7 @@ def _downgrade_step(
                 step_id=target_step_id,
                 action_id=act.action_id,
                 on_finding=on_finding,
+                v1_schema_version=v1_schema_version,
             )
             if act.canonical is not None and not canon_lossless:
                 _emit_lossy(
@@ -3139,6 +3186,7 @@ def _downgrade_step(
                     step_id=target_step_id,
                     action_id=act.action_id,
                     on_finding=on_finding,
+                    v1_schema_version=v1_schema_version,
                 )
                 res_extra = (
                     _deep_copy_value(item["extra"]) if isinstance(item.get("extra"), dict) else None
@@ -3175,6 +3223,7 @@ def _downgrade_step(
                 action_id=act.action_id,
                 on_finding=on_finding,
                 known_embedded_ids=known_embedded_ids,
+                v1_schema_version=v1_schema_version,
             )
             if act.canonical is not None and not canon_lossless:
                 _emit_lossy(
@@ -3243,7 +3292,8 @@ def _downgrade_step(
                     fallback_order += 1
                     try:
                         restored_res = V1ObservationResult.model_validate(
-                            _deep_copy_value(entry_obj["result"])
+                            _deep_copy_value(entry_obj["result"]),
+                            context={"atif_v1_schema_version": v1_schema_version},
                         )
                         indexed_obs_results.append(
                             (sort_idx, len(indexed_obs_results), restored_res)
@@ -3264,6 +3314,7 @@ def _downgrade_step(
                 step_id=target_step_id,
                 action_id=None,
                 on_finding=on_finding,
+                v1_schema_version=v1_schema_version,
             )
             if comp_refs:
                 indexed_obs_results.append(
@@ -3341,7 +3392,9 @@ def _downgrade_step(
         )
         llm_call_count = None
 
-    is_copied_context = True if v2_step.original_trajectory_id is not None else None
+    is_copied_context = (
+        True if (force_copied_context or v2_step.original_trajectory_id is not None) else None
+    )
 
     return V1Step(
         step_id=target_step_id,
@@ -3437,8 +3490,10 @@ def _downgrade_entry(
             field_path="parent_trajectory_id",
         )
 
-    # Resolve Delta Mode steps if needed.
+    # Resolve Delta Mode steps if needed, preserving inherited-prefix provenance across
+    # single-hop and nested Delta chains so inherited steps map to ``is_copied_context=True``.
     effective_v2_steps: list[Step]
+    inherited_prefix_count = 0
     if traj.parent_steps_excluded is True:
         _emit_lossy(
             on_finding,
@@ -3448,10 +3503,14 @@ def _downgrade_entry(
         )
         try:
             effective_v2_steps = doc.resolve_delta_steps(tid)
+            inherited_prefix_count = max(0, len(effective_v2_steps) - len(entry.steps))
         except (KeyError, ValueError):
             effective_v2_steps = list(entry.steps)
     else:
         effective_v2_steps = list(entry.steps)
+    inherited_step_ids: frozenset[int] = frozenset(
+        step.step_id for step in effective_v2_steps[:inherited_prefix_count]
+    )
 
     # Collect child trajectories: embedded subagents vs external refs vs native v2 branches.
     embedded_children_by_seg: dict[int, list[tuple[int, int, TrajectoryWithSteps]]] = {}
@@ -3578,12 +3637,13 @@ def _downgrade_entry(
             total_seg_steps = len(kept_v2_steps) + len(dropped_map)
             seg_v1_steps: list[Any] = []
             kept_idx = 0
+            seg_v1_ctx = {"atif_v1_schema_version": seg_sv}
             for pos in range(total_seg_steps):
                 target_sid = len(seg_v1_steps) + 1
                 if pos in dropped_map:
                     step_payload = _deep_copy_value(dropped_map.pop(pos))
                     step_payload["step_id"] = target_sid
-                    seg_v1_steps.append(V1Step.model_validate(step_payload))
+                    seg_v1_steps.append(V1Step.model_validate(step_payload, context=seg_v1_ctx))
                 elif kept_idx < len(kept_v2_steps):
                     v2_s = kept_v2_steps[kept_idx]
                     kept_idx += 1
@@ -3595,21 +3655,26 @@ def _downgrade_entry(
                             trajectory_id=tid,
                             on_finding=on_finding,
                             known_embedded_ids=seg_embedded_ids,
+                            force_copied_context=v2_s.step_id in inherited_step_ids,
+                            v1_schema_version=seg_sv,
                         )
                     )
             for leftover_pos in sorted(dropped_map):
                 step_payload = _deep_copy_value(dropped_map[leftover_pos])
                 step_payload["step_id"] = len(seg_v1_steps) + 1
-                seg_v1_steps.append(V1Step.model_validate(step_payload))
+                seg_v1_steps.append(V1Step.model_validate(step_payload, context=seg_v1_ctx))
             while kept_idx < len(kept_v2_steps):
+                v2_s = kept_v2_steps[kept_idx]
                 seg_v1_steps.append(
                     _downgrade_step(
-                        kept_v2_steps[kept_idx],
+                        v2_s,
                         target_step_id=len(seg_v1_steps) + 1,
                         has_v1_origin=True,
                         trajectory_id=tid,
                         on_finding=on_finding,
                         known_embedded_ids=seg_embedded_ids,
+                        force_copied_context=v2_s.step_id in inherited_step_ids,
+                        v1_schema_version=seg_sv,
                     )
                 )
                 kept_idx += 1
@@ -3656,24 +3721,27 @@ def _downgrade_entry(
                 if isinstance(seg_desc.get("continued_trajectory_ref"), str)
                 else None
             )
-            restored_seg = V1TrajectoryCls(
-                schema_version=seg_sv,
-                session_id=(
-                    seg_desc["session_id"] if isinstance(seg_desc.get("session_id"), str) else None
-                ),
-                trajectory_id=(
-                    seg_desc["trajectory_id"]
-                    if isinstance(seg_desc.get("trajectory_id"), str)
-                    else None
-                ),
-                agent=seg_agent,
-                steps=seg_v1_steps,
-                notes=seg_notes,
-                final_metrics=seg_fm,
-                continued_trajectory_ref=seg_cont_ref,
-                extra=seg_extra,
-                subagent_trajectories=seg_subs,
-            )
+            with _v1_schema_version_scope(seg_sv):
+                restored_seg = V1TrajectoryCls(
+                    schema_version=seg_sv,
+                    session_id=(
+                        seg_desc["session_id"]
+                        if isinstance(seg_desc.get("session_id"), str)
+                        else None
+                    ),
+                    trajectory_id=(
+                        seg_desc["trajectory_id"]
+                        if isinstance(seg_desc.get("trajectory_id"), str)
+                        else None
+                    ),
+                    agent=seg_agent,
+                    steps=seg_v1_steps,
+                    notes=seg_notes,
+                    final_metrics=seg_fm,
+                    continued_trajectory_ref=seg_cont_ref,
+                    extra=seg_extra,
+                    subagent_trajectories=seg_subs,
+                )
             restored_chain.append(
                 _bump_v1_schema_version(restored_seg, trajectory_id=tid, on_finding=on_finding)
             )
@@ -3698,6 +3766,8 @@ def _downgrade_entry(
                 trajectory_id=tid,
                 on_finding=on_finding,
                 known_embedded_ids=known_embedded_ids,
+                force_copied_context=idx < inherited_prefix_count,
+                v1_schema_version=schema_version,
             )
         )
     if renumbered_non_v1:
@@ -3749,18 +3819,19 @@ def _downgrade_entry(
         _deep_copy_value(traj_v1["extra"]) if isinstance(traj_v1.get("extra"), dict) else None
     )
 
-    out_traj = V1TrajectoryCls(
-        schema_version=schema_version,
-        session_id=out_session_id,
-        trajectory_id=out_trajectory_id,
-        agent=head_agent,
-        steps=v1_steps,
-        notes=traj.notes,
-        final_metrics=out_final_metrics,
-        continued_trajectory_ref=out_cont_ref,
-        extra=out_extra,
-        subagent_trajectories=out_subs,
-    )
+    with _v1_schema_version_scope(schema_version):
+        out_traj = V1TrajectoryCls(
+            schema_version=schema_version,
+            session_id=out_session_id,
+            trajectory_id=out_trajectory_id,
+            agent=head_agent,
+            steps=v1_steps,
+            notes=traj.notes,
+            final_metrics=out_final_metrics,
+            continued_trajectory_ref=out_cont_ref,
+            extra=out_extra,
+            subagent_trajectories=out_subs,
+        )
     return [_bump_v1_schema_version(out_traj, trajectory_id=tid, on_finding=on_finding)]
 
 
