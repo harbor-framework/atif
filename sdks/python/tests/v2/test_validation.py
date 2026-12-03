@@ -32,6 +32,7 @@ from atif.v2 import (
     CanonicalMultiAction,
     CanonicalShellCommand,
     ContentPart,
+    ContentPartEvent,
     DocumentMeta,
     EventRecord,
     Step,
@@ -159,7 +160,7 @@ def test_differential_mutations_match_jsonschema_draft_2020_12() -> None:
                         "parent_trajectory_id",
                         "response_id",
                         "actions",
-                    ):
+                    ) or (pkey == "branch" and "step" in payload):
                         continue
                     mut_drop = copy.deepcopy(rec)
                     del mut_drop[rec_type][pkey]
@@ -195,8 +196,14 @@ def test_differential_mutations_match_jsonschema_draft_2020_12() -> None:
                 mut_eid["event"]["event_id"] = ""
                 mutations.append(("empty:event.event_id", mut_eid))
 
-                # Quoted int, integral float 1.0, and bool for int on event.seq
-                for label, val in (("quoted_int", "1200"), ("float_int", 1.0), ("bool_int", True)):
+                # Quoted int, integral float (preserving monotonic seq), and bool on event.seq
+                orig_seq = ev.get("seq")
+                float_seq = float(orig_seq) if isinstance(orig_seq, int) else 1.0
+                for label, val in (
+                    ("quoted_int", "1200"),
+                    ("float_int", float_seq),
+                    ("bool_int", True),
+                ):
                     mut_seq = copy.deepcopy(rec)
                     mut_seq["event"]["seq"] = val
                     mutations.append((f"{label}:event.seq", mut_seq))
@@ -1402,3 +1409,466 @@ def test_v2_minor_known_content_part_type_with_unknown_payload_downgrades_to_inf
         ("unknown-field", Severity.INFO),
         ("invalid-content-part", Severity.INFO),
     }
+
+
+def test_delta_inherited_step_coverage_rejects_gap_and_allows_late_tool_fork() -> None:
+    """Delta child must inherit contiguous 1..prefix_end without banning late-tool forks."""
+    # Parent [1, 2] + Delta child parent_step_id=1, first_step_id=5 -> non-contiguous-step-id.
+    gap_doc = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "parent",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 2, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "parent", "step": {"step_id": 1, "source": "user"}},
+            {"type": "step", "trajectory_id": "parent", "step": {"step_id": 2, "source": "agent"}},
+            {
+                "type": "trajectory",
+                "trajectory_id": "child",
+                "trajectory": {
+                    "agent": {"name": "a"},
+                    "parent_trajectory_id": "parent",
+                    "parent_step_id": 1,
+                    "parent_steps_excluded": True,
+                    "step_count": 1,
+                    "first_step_id": 5,
+                },
+            },
+            {"type": "step", "trajectory_id": "child", "step": {"step_id": 5, "source": "agent"}},
+        ]
+    )
+    gap_findings = validate_bytes(gap_doc)
+    assert [(f.rule_id, f.severity) for f in gap_findings] == [
+        ("non-contiguous-step-id", Severity.ERROR)
+    ]
+
+    # Valid late-tool fork: parent [1, 2], parent_step_id=1, child first_step_id=3 -> 0 errors.
+    late_tool_doc = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "parent",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 2, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "parent", "step": {"step_id": 1, "source": "user"}},
+            {"type": "step", "trajectory_id": "parent", "step": {"step_id": 2, "source": "agent"}},
+            {
+                "type": "trajectory",
+                "trajectory_id": "child",
+                "trajectory": {
+                    "agent": {"name": "a"},
+                    "parent_trajectory_id": "parent",
+                    "parent_step_id": 1,
+                    "parent_steps_excluded": True,
+                    "step_count": 1,
+                    "first_step_id": 3,
+                },
+            },
+            {"type": "step", "trajectory_id": "child", "step": {"step_id": 3, "source": "agent"}},
+        ]
+    )
+    assert validate_bytes(late_tool_doc) == []
+
+    # Empty Delta child (step_count=0) claiming parent_step_id=4 when parent only has 1..2 -> ERROR.
+    empty_gap_doc = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "parent",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 2, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "parent", "step": {"step_id": 1, "source": "user"}},
+            {"type": "step", "trajectory_id": "parent", "step": {"step_id": 2, "source": "agent"}},
+            {
+                "type": "trajectory",
+                "trajectory_id": "empty-bad",
+                "trajectory": {
+                    "agent": {"name": "a"},
+                    "parent_trajectory_id": "parent",
+                    "parent_step_id": 4,
+                    "parent_steps_excluded": True,
+                    "step_count": 0,
+                },
+            },
+        ]
+    )
+    assert [f.rule_id for f in validate_bytes(empty_gap_doc)] == ["non-contiguous-step-id"]
+
+
+def test_branch_rewind_restores_open_step_and_action_ownership() -> None:
+    """Rewinding to an event that left an agent step open merges inline action updates."""
+    raw = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {"source": "user", "content": [{"text": "go"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"action_id": "a1"}],
+                        "actions": [{"action_id": "a1", "name": "Bash"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "step": {"source": "agent", "stop_reason": "cancelled"},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e4",
+                    "timestamp": "2026-10-30T10:00:04Z",
+                    "branch": {"after_event_id": "e2", "reason": "retry"},
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "arguments": {"command": "ls"}}],
+                        "stop_reason": "tools",
+                    },
+                },
+            },
+        ]
+    )
+    assert validate_bytes(raw) == []
+
+    # Root branch (after_event_id omitted) resets open step & action ownership cleanly.
+    root_branch = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "name": "Bash"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "branch": {"reason": "retry"},
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "name": "Bash"}],
+                    },
+                },
+            },
+        ]
+    )
+    assert validate_bytes(root_branch) == []
+
+
+def test_events_action_content_part_requires_declaration_in_same_logical_step() -> None:
+    """Action marker in response_id A fails if declared only in response_id B."""
+    cross_step = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "response_id": "resp-A",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                        "stop_reason": "tools",
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "response_id": "resp-B",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "name": "Bash"}],
+                        "stop_reason": "tools",
+                    },
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(cross_step)
+    assert [(f.line, f.rule_id, f.severity) for f in findings] == [
+        (2, "unresolved-action-ref", Severity.ERROR)
+    ]
+
+    # Same logical step via bare R2 action event (matching response_id) resolves cleanly.
+    same_step_r2 = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "response_id": "resp-A",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "response_id": "resp-A",
+                    "action": {"action_id": "a1", "name": "Bash"},
+                },
+            },
+        ]
+    )
+    assert validate_bytes(same_step_r2) == []
+
+
+def test_events_monotonic_seq_validation() -> None:
+    """Decreasing event.seq fails with schema-violation even across omitted seqs."""
+    decreasing = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "seq": 2,
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {"source": "user", "content": [{"text": "a"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {"source": "agent", "content": [{"text": "b"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "seq": 1,
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "step": {"source": "user", "content": [{"text": "c"}]},
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(decreasing)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in findings] == [
+        (4, "schema-violation", "event.seq", Severity.ERROR)
+    ]
+
+    # Non-decreasing seqs (including omitted seqs) pass.
+    non_decreasing = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "seq": 1,
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {"source": "user", "content": [{"text": "a"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {"source": "agent", "content": [{"text": "b"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "seq": 2,
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "step": {"source": "user", "content": [{"text": "c"}]},
+                },
+            },
+        ]
+    )
+    assert validate_bytes(non_decreasing) == []
+
+
+def test_root_trajectory_contradictory_lineage_fields_rejected() -> None:
+    """Root trajectories declaring trajectory_depth != 0 or non-empty ancestors fail validation."""
+    raw = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "root",
+                "trajectory": {
+                    "agent": {"name": "a"},
+                    "trajectory_depth": 3,
+                    "ancestor_trajectory_ids": ["bogus"],
+                    "step_count": 1,
+                    "first_step_id": 1,
+                },
+            },
+            {"type": "step", "trajectory_id": "root", "step": {"step_id": 1, "source": "user"}},
+        ]
+    )
+    findings = validate_bytes(raw)
+    assert [(f.rule_id, f.field_path, f.severity) for f in findings] == [
+        ("schema-violation", "trajectory.ancestor_trajectory_ids", Severity.ERROR),
+        ("schema-violation", "trajectory.trajectory_depth", Severity.ERROR),
+    ]
+
+
+def test_extension_namespace_validation_strict_vs_lenient_reader() -> None:
+    """Strict validation rejects invalid extension namespaces while lenient loads() accepts them."""
+    bad = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {
+                    "schema_version": "ATIF-v2.0",
+                    "document_type": "trajectories",
+                    "extensions": {"not a namespace!": {"k": 1}},
+                },
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 1, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "t1", "step": {"step_id": 1, "source": "user"}},
+            {
+                "type": "extension",
+                "trajectory_id": "t1",
+                "extension": {"namespace": "not a namespace!", "data": {"k": 2}},
+            },
+        ]
+    )
+    findings = validate_bytes(bad)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in findings] == [
+        (1, "schema-violation", "meta.extensions.not a namespace!", Severity.ERROR),
+        (4, "schema-violation", "extension.namespace", Severity.ERROR),
+    ]
+
+    # Lenient reader loads() remains tolerant of non-conforming namespaces.
+    loaded = atif.loads(bad)
+    assert isinstance(loaded, AtifTrajectoriesDocument)
+    assert loaded.meta.extensions == {"not a namespace!": {"k": 1}}
+    assert loaded.extensions[0].extension.namespace == "not a namespace!"
+
+    # Valid reverse-DNS domains and RFC 3986 URIs pass strict validation cleanly.
+    good = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {
+                    "schema_version": "ATIF-v2.0",
+                    "document_type": "trajectories",
+                    "extensions": {
+                        "com.harborframework.v1": {"ok": True},
+                        "com.anthropic.claude-code": {"ok": True},
+                        "org.example.my-ext_1": {"ok": True},
+                        "https://example.com/ext/v1": {"ok": True},
+                        "urn:example:ext": {"ok": True},
+                    },
+                },
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 1, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "t1", "step": {"step_id": 1, "source": "user"}},
+            {
+                "type": "extension",
+                "trajectory_id": "t1",
+                "extension": {"namespace": "https://example.com/ext/standalone", "data": {}},
+            },
+        ]
+    )
+    assert validate_bytes(good) == []
+
+
+def test_event_writer_resumed_file_passes_strict_validation(tmp_path: Path) -> None:
+    """Resuming an EventWriter file in default mode='a' yields a strictly valid stream."""
+    path = tmp_path / "resumed.atif-e.jsonl"
+    ev1 = EventRecord(
+        trajectory_id="t1",
+        event=TrajectoryEvent(
+            event_id="e1",
+            seq=1,
+            timestamp="2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="hi")]),
+        ),
+    )
+    ev2 = EventRecord(
+        trajectory_id="t1",
+        event=TrajectoryEvent(
+            event_id="e2",
+            seq=2,
+            timestamp="2026-10-30T10:00:02Z",
+            step=StepEvent(source="agent", content=[ContentPartEvent(text="hello")]),
+        ),
+    )
+    with atif.EventWriter(path) as w1:
+        w1.write(ev1)
+    with atif.EventWriter(path) as w2:
+        w2.write(ev2)
+    assert validate(path) == []
