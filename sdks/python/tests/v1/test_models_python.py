@@ -428,3 +428,74 @@ class TestPythonModelTypeAndCompatibilityChecks:
             Step.model_validate(
                 {"step_id": 1, "source": "agent", "message": "x", "llm_call_count": 1.5}
             )
+
+    def test_v1_6_subagent_ref_session_id_only_loads_while_v1_7_and_standalone_reject(
+        self,
+    ) -> None:
+        def _payload(version: str, *, session_id: str = "worker") -> dict[str, object]:
+            return {
+                "schema_version": version,
+                "session_id": "parent",
+                "agent": {"name": "a", "version": "1.0.0"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "agent",
+                        "message": "delegate",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "call_1",
+                                "function_name": "delegate",
+                                "arguments": {},
+                            }
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "call_1",
+                                    "subagent_trajectory_ref": [{"session_id": session_id}],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+
+        # ATIF-v1.6 (and earlier) allows session_id-only subagent refs.
+        v16 = Trajectory.model_validate(_payload("ATIF-v1.6"))
+        assert v16.steps[0].observation is not None
+        refs = v16.steps[0].observation.results[0].subagent_trajectory_ref
+        assert refs is not None and refs[0].session_id == "worker"
+        assert refs[0].trajectory_id is None and refs[0].trajectory_path is None
+
+        # Round-trip through JSON dict preserves the legacy v1.6 ref.
+        v16_rt = Trajectory.model_validate(v16.to_json_dict())
+        assert v16_rt.to_json_dict() == v16.to_json_dict()
+
+        # Explicit empty session_id is still rejected even in v1.6.
+        with pytest.raises(ValidationError, match="SubagentTrajectoryRef must be resolvable"):
+            Trajectory.model_validate(_payload("ATIF-v1.6", session_id=""))
+
+        # ATIF-v1.7+ continues to require trajectory_id or trajectory_path.
+        with pytest.raises(ValidationError, match="SubagentTrajectoryRef must be resolvable"):
+            Trajectory.model_validate(_payload("ATIF-v1.7"))
+
+        # Nested subagent_trajectories enforce their own schema_version
+        # (they must not inherit a parent's ATIF-v1.6 leniency).
+        nested = _payload("ATIF-v1.6")
+        nested["subagent_trajectories"] = [
+            {**_payload("ATIF-v1.7"), "trajectory_id": "child-v17"},
+        ]
+        with pytest.raises(ValidationError, match="SubagentTrajectoryRef must be resolvable"):
+            Trajectory.model_validate(nested)
+
+        # Standalone SubagentTrajectoryRef without <= v1.6 context remains strict.
+        with pytest.raises(ValidationError, match="SubagentTrajectoryRef must be resolvable"):
+            SubagentTrajectoryRef(session_id="worker")
+
+        # Explicit pre-v1.7 validation context also works standalone.
+        ctx_ref = SubagentTrajectoryRef.model_validate(
+            {"session_id": "worker"},
+            context={"atif_v1_schema_version": "ATIF-v1.6"},
+        )
+        assert ctx_ref.session_id == "worker"

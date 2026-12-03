@@ -1,8 +1,30 @@
 """Subagent trajectory reference model for ATIF trajectories."""
 
+from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, model_validator
+
+_PRE_V1_7_SCHEMA_VERSIONS: frozenset[str] = frozenset(
+    {
+        "ATIF-v1.0",
+        "ATIF-v1.1",
+        "ATIF-v1.2",
+        "ATIF-v1.3",
+        "ATIF-v1.4",
+        "ATIF-v1.5",
+        "ATIF-v1.6",
+    }
+)
+
+# Active enclosing Trajectory.schema_version during model validation so
+# ATIF-v1.0..v1.6 documents can load legacy session_id-only subagent refs
+# without relaxing standalone SubagentTrajectoryRef or ATIF-v1.7+ validation.
+_ACTIVE_V1_SCHEMA_VERSION: ContextVar[str | None] = ContextVar(
+    "_atif_v1_active_schema_version",
+    default=None,
+)
 
 
 class SubagentTrajectoryRef(BaseModel):
@@ -66,15 +88,29 @@ class SubagentTrajectoryRef(BaseModel):
     model_config = {"extra": "forbid"}
 
     @model_validator(mode="after")
-    def validate_is_resolvable(self) -> "SubagentTrajectoryRef":
+    def validate_is_resolvable(self, info: ValidationInfo) -> "SubagentTrajectoryRef":
         """A ref must be resolvable: set `trajectory_id` or `trajectory_path`.
 
-        `session_id` alone is not sufficient because it is run-scoped and
-        MAY collide across siblings (see `Trajectory.session_id`), so it
-        cannot unambiguously identify which subagent trajectory a ref
-        points at.
+        `session_id` alone is not sufficient in ATIF-v1.7+ because it is
+        run-scoped and MAY collide across siblings (see `Trajectory.session_id`),
+        so it cannot unambiguously identify which subagent trajectory a ref
+        points at. For historical `ATIF-v1.0`..`ATIF-v1.6` documents (where
+        `trajectory_id` did not yet exist), a non-empty `session_id` is
+        accepted when validated inside a pre-v1.7 `Trajectory` or with
+        `context={"atif_v1_schema_version": "ATIF-v1.6"}`.
         """
         if self.trajectory_id is None and self.trajectory_path is None:
+            active_version = _ACTIVE_V1_SCHEMA_VERSION.get()
+            if active_version is None and isinstance(info.context, Mapping):
+                ctx_version = info.context.get("atif_v1_schema_version")
+                if isinstance(ctx_version, str):
+                    active_version = ctx_version
+            if (
+                active_version in _PRE_V1_7_SCHEMA_VERSIONS
+                and isinstance(self.session_id, str)
+                and len(self.session_id) > 0
+            ):
+                return self
             raise ValueError(
                 "SubagentTrajectoryRef must be resolvable: set either "
                 "`trajectory_id` (for embedded references) or "

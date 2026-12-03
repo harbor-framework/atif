@@ -1,12 +1,14 @@
 """Trajectory model for ATIF (Agent Trajectory Interchange Format)."""
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ModelWrapValidatorHandler, model_validator
 
 from atif.v1.agent import Agent
 from atif.v1.final_metrics import FinalMetrics
 from atif.v1.step import Step
+from atif.v1.subagent_trajectory_ref import _ACTIVE_V1_SCHEMA_VERSION
 
 
 class Trajectory(BaseModel):
@@ -105,6 +107,37 @@ class Trajectory(BaseModel):
     )
 
     model_config = {"extra": "forbid"}
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _propagate_schema_version_context(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler["Trajectory"],
+    ) -> "Trajectory":
+        """Propagate this trajectory's declared ``schema_version`` to nested validators.
+
+        ``ATIF-v1.0``..``ATIF-v1.6`` allowed ``SubagentTrajectoryRef`` entries
+        identifying a worker by ``session_id`` alone, while ``ATIF-v1.7+``
+        requires ``trajectory_id`` or ``trajectory_path``. Scoped per trajectory
+        so nested ``subagent_trajectories`` entries use their own declared
+        ``schema_version``.
+        """
+        active_version: str | None
+        if isinstance(data, Mapping):
+            raw_version = data.get("schema_version", "ATIF-v1.8")
+            active_version = raw_version if isinstance(raw_version, str) else ""
+        elif isinstance(data, cls):
+            active_version = data.schema_version
+        else:
+            active_version = None
+        if active_version is None:
+            return handler(data)
+        token = _ACTIVE_V1_SCHEMA_VERSION.set(active_version)
+        try:
+            return handler(data)
+        finally:
+            _ACTIVE_V1_SCHEMA_VERSION.reset(token)
 
     def to_json_dict(self, exclude_none: bool = True) -> dict[str, Any]:
         """Export trajectory to a dictionary suitable for JSON serialization.

@@ -113,9 +113,9 @@ def test_conformance_v1_layout_has_expected_entries() -> None:
 
     valid_cases = [case for case in _V1_CASES if case.expect_valid]
     invalid_cases = [case for case in _V1_CASES if not case.expect_valid]
-    assert len(valid_cases) == 21
+    assert len(valid_cases) == 22
     assert len(invalid_cases) == 28
-    assert len(_V1_CASES) == 49
+    assert len(_V1_CASES) == 50
 
     case_ids = {case.case_id for case in _V1_CASES}
     assert case_ids >= _KNOWN_LEGACY_ACCEPTANCES

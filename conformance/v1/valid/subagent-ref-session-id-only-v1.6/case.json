@@ -1,0 +1,3 @@
+{
+  "description": "Valid ATIF-v1.6 SubagentTrajectoryRef specifying only session_id before ATIF-v1.7 introduced trajectory_id and required trajectory_id or trajectory_path."
+}
