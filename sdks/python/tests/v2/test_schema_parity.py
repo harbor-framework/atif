@@ -56,6 +56,7 @@ from atif.v2 import (
     DocumentManifest,
     DocumentMeta,
     EnvironmentDefinition,
+    ErrorInfo,
     EventBranch,
     EventRecord,
     ExtensionPayload,
@@ -70,6 +71,9 @@ from atif.v2 import (
     MessageParticipant,
     MetaRecord,
     ModelMetadata,
+    OutputContentPart,
+    OutputContentPartEvent,
+    Principal,
     ReasoningContent,
     Role,
     SandboxConfig,
@@ -110,6 +114,8 @@ _NON_STRUCT_DEFS: dict[str, set[str]] = {
 
 _SCHEMA_DEF_TO_MODEL: dict[str, dict[str, type[BaseModel]]] = {
     "common-defs.schema.json": {
+        "Principal": Principal,
+        "ErrorInfo": ErrorInfo,
         "BlobReference": BlobReference,
         "TruncationInfo": TruncationInfo,
         "MediaSource": MediaSource,
@@ -117,6 +123,9 @@ _SCHEMA_DEF_TO_MODEL: dict[str, dict[str, type[BaseModel]]] = {
         "ContentPartBase": ContentPartEvent,
         "ContentPart": ContentPart,
         "ContentPartEvent": ContentPartEvent,
+        "OutputContentPartBase": OutputContentPartEvent,
+        "OutputContentPart": OutputContentPart,
+        "OutputContentPartEvent": OutputContentPartEvent,
         "Citation": Citation,
         "CompactionInfo": CompactionInfo,
         "GranularTokenUsage": GranularTokenUsage,
@@ -330,16 +339,16 @@ def test_structural_field_parity_across_all_v2_json_schemas() -> None:
     assert list(AgentMetadata.model_fields)[0] == "name"
     assert list(AgentMetadataPatch.model_fields) == list(AgentMetadata.model_fields)
     assert list(Action.model_fields)[0] == "action_id"
-    assert list(Action.model_fields)[9] == "name"
+    assert list(Action.model_fields)[10] == "name"
     assert list(ActionEvent.model_fields) == list(Action.model_fields)
     assert list(Step.model_fields)[0] == "step_id"
     assert list(Step.model_fields)[4] == "source"
     assert list(StepEvent.model_fields) == list(Step.model_fields)
     assert list(Trajectory.model_fields)[0] == "parent_trajectory_id"
-    assert list(Trajectory.model_fields)[15] == "agent"
+    assert list(Trajectory.model_fields)[16] == "agent"
     assert list(ManifestTrajectory.model_fields) == list(Trajectory.model_fields)
     assert list(TrajectoryPatch.model_fields)[0] == "parent_trajectory_id"
-    assert list(TrajectoryPatch.model_fields)[9] == "agent"
+    assert list(TrajectoryPatch.model_fields)[10] == "agent"
 
 
 def test_every_v2_string_field_declares_redaction_role() -> None:

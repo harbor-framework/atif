@@ -31,6 +31,7 @@ from atif.v2.primitives import (
     JsonObject,
     McpTransport,
     Modality,
+    OutputContentPartType,
     ReasoningEffort,
     Role,
     Sha256Urn,
@@ -48,6 +49,21 @@ from atif.v2.primitives import (
 
 if TYPE_CHECKING:
     from atif.v2.records import ManifestTrajectoryRecord, SessionRecord
+
+
+class Principal(WireModel):
+    """Minimal caller or actor identity attached to sessions and trajectories."""
+
+    identifier: Annotated[str | None, Role.IDENTITY] = None
+    extensions: Extensions | None = None
+
+
+class ErrorInfo(WireModel):
+    """Structured error payload shared by trajectories, steps, and actions."""
+
+    code: Annotated[str | None, Role.METADATA] = None
+    message: Annotated[str | None, Role.CONTENT] = None
+    extensions: Extensions | None = None
 
 
 class BlobReference(WireModel):
@@ -109,6 +125,31 @@ class ContentPart(_ContentPartTailMixin, _ContentPartTypeRequired):
 
 class ContentPartEvent(_ContentPartTailMixin, _ContentPartTypeOptional):
     """Streaming multimodal content block inside an ``events`` stream (``type`` optional)."""
+
+
+class _OutputContentPartTypeRequired(WireModel):
+    type: Annotated[OutputContentPartType, Role.IDENTITY]
+
+
+class _OutputContentPartTypeOptional(WireModel):
+    type: Annotated[OutputContentPartType | None, Role.IDENTITY] = None
+
+
+class _OutputContentPartTailMixin(WireModel):
+    text: Annotated[str | None, Role.CONTENT] = None
+    reasoning: ReasoningContent | None = None
+    data: JsonObject | None = None
+    source: MediaSource | None = None
+    truncated_fields: TruncatedFieldsMap | None = None
+    extensions: Extensions | None = None
+
+
+class OutputContentPart(_OutputContentPartTailMixin, _OutputContentPartTypeRequired):
+    """Consolidated ``Action.output`` block (excludes ``action`` parts; ``type`` required)."""
+
+
+class OutputContentPartEvent(_OutputContentPartTailMixin, _OutputContentPartTypeOptional):
+    """Streaming ``Action.output`` content block (excludes ``action`` parts; ``type`` optional)."""
 
 
 class Citation(WireModel):
@@ -388,6 +429,7 @@ class Session(WireModel):
     """Consolidated session metadata grouping one or more trajectories."""
 
     title: Annotated[str | None, Role.CONTENT] = None
+    principal: Principal | None = None
     start_time: Annotated[Timestamp | None, Role.METADATA] = None
     end_time: Annotated[Timestamp | None, Role.METADATA] = None
     final_metrics: FinalMetrics | None = None
@@ -399,6 +441,7 @@ class SessionPatch(WireModel):
     """Streaming session metadata patch carried inside an ``EventRecord``."""
 
     title: Annotated[str | None, Role.CONTENT] = None
+    principal: Principal | None = None
     tags: Annotated[list[str], Role.METADATA] = Field(default_factory=list)
     final_metrics: FinalMetrics | None = None
     extensions: Extensions | None = None
@@ -429,8 +472,9 @@ class _TrajectoryAncestryMixin(WireModel):
 class _TrajectoryMetaHeadMixin(WireModel):
     version: Annotated[str | None, Role.METADATA] = None
     title: Annotated[str | None, Role.CONTENT] = None
+    principal: Principal | None = None
     status: Annotated[TrajectoryStatus | None, Role.METADATA] = None
-    error: Annotated[str | None, Role.CONTENT] = None
+    error: ErrorInfo | None = None
 
 
 class _TrajectoryTimesMixin(WireModel):
@@ -530,6 +574,7 @@ class _ActionHeadMixin(WireModel):
     task_id: Annotated[str | None, Role.IDENTITY] = None
     task_detached: bool | None = None
     errored: bool | None = None
+    error: ErrorInfo | None = None
 
 
 class _ActionNameRequired(WireModel):
@@ -632,7 +677,7 @@ class _StepBodyEvent(WireModel):
 
 class _StepTailMixin(WireModel):
     citations: list[Citation] = Field(default_factory=list)
-    error: Annotated[str | None, Role.CONTENT] = None
+    error: ErrorInfo | None = None
     stop_reason: Annotated[StopReason | None, Role.METADATA] = None
     metrics: StepMetrics | None = None
     truncated_fields: TruncatedFieldsMap | None = None
@@ -716,6 +761,7 @@ __all__ = [
     "DocumentManifest",
     "DocumentMeta",
     "EnvironmentDefinition",
+    "ErrorInfo",
     "EventBranch",
     "ExtensionPayload",
     "FinalMetrics",
@@ -724,6 +770,9 @@ __all__ = [
     "McpServerDefinition",
     "MediaSource",
     "ModelMetadata",
+    "OutputContentPart",
+    "OutputContentPartEvent",
+    "Principal",
     "ReasoningContent",
     "SandboxConfig",
     "SandboxMetadata",
