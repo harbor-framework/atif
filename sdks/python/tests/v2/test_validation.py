@@ -1872,3 +1872,557 @@ def test_event_writer_resumed_file_passes_strict_validation(tmp_path: Path) -> N
     with atif.EventWriter(path) as w2:
         w2.write(ev2)
     assert validate(path) == []
+
+    # Reopening EventWriter(..., auto_seq=True) on both plain and gzip passes strict validation.
+    for suffix in (".atif-e.jsonl", ".atif-e.jsonl.gz"):
+        seq_path = tmp_path / f"auto-seq-resumed{suffix}"
+        with atif.EventWriter(seq_path, auto_seq=True) as aw1:
+            aw1.write(
+                EventRecord(
+                    trajectory_id="t1",
+                    event=TrajectoryEvent(
+                        event_id="a1",
+                        timestamp="2026-10-30T10:00:01Z",
+                        step=StepEvent(source="user", content=[ContentPartEvent(text="one")]),
+                    ),
+                )
+            )
+            aw1.write(
+                EventRecord(
+                    trajectory_id="t1",
+                    event=TrajectoryEvent(
+                        event_id="a2",
+                        timestamp="2026-10-30T10:00:02Z",
+                        step=StepEvent(source="agent", content=[ContentPartEvent(text="two")]),
+                    ),
+                )
+            )
+        with atif.EventWriter(seq_path, auto_seq=True) as aw2:
+            aw2.write(
+                EventRecord(
+                    trajectory_id="t1",
+                    event=TrajectoryEvent(
+                        event_id="a3",
+                        timestamp="2026-10-30T10:00:03Z",
+                        step=StepEvent(source="user", content=[ContentPartEvent(text="three")]),
+                    ),
+                )
+            )
+        assert validate(seq_path) == []
+
+
+def test_branch_rewind_restores_action_declarations_and_pending_refs() -> None:
+    """Rewind past an action hides it on the replacement branch and checks displaced refs."""
+    # Case 1: e1 opens agent step, e2 declares a1, e3 rewinds to e1 and references a1 -> error.
+    orphaned_replacement = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "seq": 1,
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {"source": "agent", "content": [{"text": "open"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "seq": 2,
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "type": "tool", "name": "Bash"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "seq": 3,
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "branch": {"after_event_id": "e1", "reason": "retry"},
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                        "stop_reason": "completed",
+                    },
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(orphaned_replacement)
+    assert [(f.line, f.rule_id, f.action_id, f.severity) for f in findings] == [
+        (4, "unresolved-action-ref", "a1", Severity.ERROR)
+    ]
+
+    # Case 2: abandoned displaced branch has an unresolved ref declared only on replacement.
+    displaced_unresolved = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "seq": 1,
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {"source": "agent", "content": [{"text": "open"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "seq": 2,
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "seq": 3,
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "branch": {"after_event_id": "e1", "reason": "retry"},
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "type": "tool", "name": "Bash"}],
+                        "content": [{"type": "action", "action_id": "a1"}],
+                    },
+                },
+            },
+        ]
+    )
+    findings_displaced = validate_bytes(displaced_unresolved)
+    assert [(f.line, f.rule_id, f.action_id, f.severity) for f in findings_displaced] == [
+        (3, "unresolved-action-ref", "a1", Severity.ERROR)
+    ]
+
+    # Case 3: pre-fork forward ref resolved on displaced branch, omitted on replacement -> fails.
+    prefork_unresolved_on_replacement = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "seq": 1,
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "seq": 2,
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "type": "tool", "name": "Bash"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "seq": 3,
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "branch": {"after_event_id": "e1", "reason": "retry"},
+                    "step": {"source": "agent", "content": [{"text": "no action here"}]},
+                },
+            },
+        ]
+    )
+    findings_prefork = validate_bytes(prefork_unresolved_on_replacement)
+    assert [(f.line, f.rule_id, f.action_id, f.severity) for f in findings_prefork] == [
+        (2, "unresolved-action-ref", "a1", Severity.ERROR)
+    ]
+
+
+def test_r9_late_metrics_new_response_id_aliases_last_agent_step() -> None:
+    """R9 metrics-only agent event aliases its response_id to the last agent step."""
+    valid_r9 = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "seq": 1,
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "response_id": "resp-A",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a1", "type": "tool", "name": "Bash"}],
+                        "stop_reason": "tools",
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "seq": 2,
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {"source": "user", "content": [{"text": "continue"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "seq": 3,
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "response_id": "late",
+                    "step": {
+                        "source": "agent",
+                        "metrics": {"input_tokens": 10, "output_tokens": 5},
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e4",
+                    "seq": 4,
+                    "timestamp": "2026-10-30T10:00:04Z",
+                    "response_id": "late",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                    },
+                },
+            },
+        ]
+    )
+    assert validate_bytes(valid_r9) == []
+
+    # Rewinding before e3 drops the "late" alias so e5 opens a fresh step and fails on a1.
+    rewound_r9 = (
+        valid_r9
+        + json.dumps(
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e5",
+                    "seq": 5,
+                    "timestamp": "2026-10-30T10:00:05Z",
+                    "branch": {"after_event_id": "e2", "reason": "retry"},
+                    "response_id": "late",
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a1"}],
+                    },
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    findings = validate_bytes(rewound_r9)
+    assert [(f.line, f.rule_id, f.action_id, f.severity) for f in findings] == [
+        (6, "unresolved-action-ref", "a1", Severity.ERROR)
+    ]
+
+
+def test_extension_namespace_uri_percent_encoding() -> None:
+    """RFC 3986 URI namespaces reject malformed % escapes while allowing valid %XX escapes."""
+    bad_uri = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {
+                    "schema_version": "ATIF-v2.0",
+                    "document_type": "trajectories",
+                    "extensions": {
+                        "https://example.com/%ZZ": {"k": 1},
+                        "https://example.com/%2": {"k": 2},
+                        "https://example.com/%": {"k": 3},
+                    },
+                },
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 1, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "t1", "step": {"step_id": 1, "source": "user"}},
+            {
+                "type": "extension",
+                "trajectory_id": "t1",
+                "extension": {"namespace": "https://example.com/%ZZ", "data": {"k": 4}},
+            },
+        ]
+    )
+    findings = validate_bytes(bad_uri)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in findings] == [
+        (1, "schema-violation", "meta.extensions.https://example.com/%", Severity.ERROR),
+        (1, "schema-violation", "meta.extensions.https://example.com/%2", Severity.ERROR),
+        (1, "schema-violation", "meta.extensions.https://example.com/%ZZ", Severity.ERROR),
+        (4, "schema-violation", "extension.namespace", Severity.ERROR),
+    ]
+
+    # Lenient reader loads() still tolerates malformed URI percent escapes without raising.
+    loaded = atif.loads(bad_uri)
+    assert isinstance(loaded, AtifTrajectoriesDocument)
+    assert loaded.meta.extensions is not None
+    assert "https://example.com/%ZZ" in loaded.meta.extensions
+    assert loaded.extensions[0].extension.namespace == "https://example.com/%ZZ"
+
+    # Valid %20 escape passes in both extensions map keys and standalone extension.namespace.
+    good_uri = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {
+                    "schema_version": "ATIF-v2.0",
+                    "document_type": "trajectories",
+                    "extensions": {"https://example.com/%20": {"ok": True}},
+                },
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "a"}, "step_count": 1, "first_step_id": 1},
+            },
+            {"type": "step", "trajectory_id": "t1", "step": {"step_id": 1, "source": "user"}},
+            {
+                "type": "extension",
+                "trajectory_id": "t1",
+                "extension": {"namespace": "https://example.com/%20#part%2F1", "data": {}},
+            },
+        ]
+    )
+    assert validate_bytes(good_uri) == []
+
+
+def test_inclusive_tokens_require_enclosing_totals() -> None:
+    """Subset tokens require enclosing totals on StepMetrics, FinalMetrics, and GranularUsage."""
+    traj_bad = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {
+                    "agent": {"name": "a"},
+                    "step_count": 2,
+                    "first_step_id": 1,
+                    "final_metrics": {
+                        "total_cache_read_tokens": 50,
+                        "total_reasoning_tokens": 10,
+                        "granular": [
+                            {"cache_write_tokens": 5},
+                            {"reasoning_tokens": 3},
+                        ],
+                    },
+                },
+            },
+            {
+                "type": "step",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 1,
+                    "source": "agent",
+                    "metrics": {
+                        "cache_write_tokens": 12,
+                        "reasoning_tokens": 4,
+                        "granular": [{"cache_read_tokens": 7}],
+                    },
+                },
+            },
+            {
+                "type": "step",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 2,
+                    "source": "agent",
+                    "metrics": {
+                        "input_tokens": 20,
+                        "cache_read_tokens": 10,
+                        "cache_write_tokens": 5,
+                        "output_tokens": 8,
+                        "reasoning_tokens": 8,
+                    },
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(traj_bad)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in findings] == [
+        (
+            2,
+            "non-inclusive-tokens",
+            "trajectory.final_metrics.granular[0].input_tokens",
+            Severity.ERROR,
+        ),
+        (
+            2,
+            "non-inclusive-tokens",
+            "trajectory.final_metrics.granular[1].output_tokens",
+            Severity.ERROR,
+        ),
+        (2, "non-inclusive-tokens", "trajectory.final_metrics.total_input_tokens", Severity.ERROR),
+        (2, "non-inclusive-tokens", "trajectory.final_metrics.total_output_tokens", Severity.ERROR),
+        (3, "non-inclusive-tokens", "step.metrics.granular[0].input_tokens", Severity.ERROR),
+        (3, "non-inclusive-tokens", "step.metrics.input_tokens", Severity.ERROR),
+        (3, "non-inclusive-tokens", "step.metrics.output_tokens", Severity.ERROR),
+    ]
+
+    events_bad = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "session_id": "s1",
+                "event": {
+                    "event_id": "e0",
+                    "timestamp": "2026-10-30T10:00:00Z",
+                    "session": {"final_metrics": {"total_cache_write_tokens": 1}},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {
+                        "source": "agent",
+                        "metrics": {"cache_read_tokens": 5},
+                        "actions": [{"action_id": "a1", "name": "bash"}],
+                    },
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "action": {
+                        "action_id": "a1",
+                        "metrics": {"reasoning_tokens": 2},
+                    },
+                },
+            },
+        ]
+    )
+    ev_findings = validate_bytes(events_bad)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in ev_findings] == [
+        (
+            2,
+            "non-inclusive-tokens",
+            "event.session.final_metrics.total_input_tokens",
+            Severity.ERROR,
+        ),
+        (3, "non-inclusive-tokens", "event.step.metrics.input_tokens", Severity.ERROR),
+        (4, "non-inclusive-tokens", "event.action.metrics.output_tokens", Severity.ERROR),
+    ]
+
+
+def test_canonical_multi_partial_actions_require_full_variant_fields() -> None:
+    """CanonicalMultiActionPartial.actions[] requires variant fields while keeping type optional."""
+    bad_event = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [
+                            {
+                                "action_id": "a1",
+                                "name": "batch",
+                                "canonical": {
+                                    "multi": {
+                                        "actions": [
+                                            {"shell_command": {"exit_code": 0}},
+                                        ]
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(bad_event)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in findings] == [
+        (
+            2,
+            "invalid-canonical-action",
+            "event.step.actions[0].canonical.multi.actions[0].shell_command.command",
+            Severity.ERROR,
+        )
+    ]
+
+    good_event = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [
+                            {
+                                "action_id": "a1",
+                                "name": "batch",
+                                "canonical": {
+                                    "multi": {
+                                        "actions": [
+                                            {
+                                                "shell_command": {
+                                                    "command": "pytest",
+                                                    "exit_code": 0,
+                                                }
+                                            },
+                                        ]
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                },
+            },
+        ]
+    )
+    assert validate_bytes(good_event) == []

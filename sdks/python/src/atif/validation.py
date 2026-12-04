@@ -77,12 +77,18 @@ _VALID_FORMAT_KINDS: frozenset[str] = frozenset({"v1_trajectory", "v2_events", "
 _RECORD_UNION_TAGS: frozenset[str] = _KNOWN_RECORD_TYPES | {"unknown"}
 
 # Reverse-DNS domain (at least two dot-separated labels, e.g. "com.harborframework.v1",
-# "com.anthropic.claude-code") or RFC 3986 URI (scheme ":" followed by non-whitespace,
-# non-control characters, e.g. "https://example.com/ext", "urn:example:ext").
+# "com.anthropic.claude-code") or RFC 3986 URI (scheme ":" followed by valid RFC 3986
+# URI characters with strict %XX hexadecimal percent-encoding, e.g. "https://example.com/ext",
+# "https://example.com/%20", "urn:example:ext").
 _EXT_NAMESPACE_RDNS_RE = re.compile(
     r"^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\Z", re.ASCII
 )
-_EXT_NAMESPACE_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+\Z")
+_EXT_NAMESPACE_URI_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9+.-]*:"
+    r"(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9\-._~:/?\[\]@!$&'()*+,;=])+"
+    r"(?:#(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9\-._~:/?@!$&'()*+,;=])*)?\Z",
+    re.ASCII,
+)
 
 
 def _is_valid_extension_namespace(ns: str) -> bool:
@@ -243,6 +249,7 @@ class _ObjectSpec:
             "content_part_strict",
             "content_part_event",
             "canonical_strict",
+            "canonical_full",
             "canonical_partial",
             "trajectory_event",
             "event_record",
@@ -861,6 +868,10 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
             fields={**canonical_shared, "multi": _obj("CanonicalMultiActionStrict")},
             special="canonical_strict",
         ),
+        "CanonicalAction": _ObjectSpec(
+            fields={**canonical_shared, "multi": _obj("CanonicalMultiAction")},
+            special="canonical_full",
+        ),
         "CanonicalActionPartial": _ObjectSpec(
             fields={**canonical_shared, "multi": _obj("CanonicalMultiActionPartial")},
             special="canonical_partial",
@@ -868,8 +879,11 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "CanonicalMultiActionStrict": _ObjectSpec(
             fields={"actions": _obj_list("CanonicalActionStrict")},
         ),
+        "CanonicalMultiAction": _ObjectSpec(
+            fields={"actions": _obj_list("CanonicalAction")},
+        ),
         "CanonicalMultiActionPartial": _ObjectSpec(
-            fields={"actions": _obj_list("CanonicalActionPartial")},
+            fields={"actions": _obj_list("CanonicalAction")},
         ),
         "CanonicalMcpProvenance": _ObjectSpec(
             fields={
@@ -1114,23 +1128,28 @@ class _EventStepSnapshot:
     current_step_response_id: str | None
     current_step_has_stop_reason: bool
     current_step_observed: bool
+    last_agent_step_token: int | None = None
     added_actions: tuple[tuple[str, int], ...] = ()
     added_response: tuple[str, int] | None = None
+    added_action_refs: tuple[tuple[int | None, int, str, str], ...] = ()
 
 
 @dataclass(slots=True)
 class _EventTrajectoryState:
-    """Bounded per-trajectory R2/R5/R7 step-coalescing tracker for ``events`` streams."""
+    """Bounded per-trajectory R2/R5/R7/R9 step-coalescing tracker for ``events`` streams."""
 
     action_owner_step: dict[str, int] = field(default_factory=dict)
     step_declared_actions: dict[int, set[str]] = field(default_factory=dict)
     response_id_to_step: dict[str, int] = field(default_factory=dict)
+    pending_action_refs: list[tuple[int | None, int, str, str]] = field(default_factory=list)
+    frozen_unresolved_refs: list[tuple[int | None, str, str]] = field(default_factory=list)
     next_step_token: int = 1
     current_step_token: int | None = None
     current_step_source: str | None = None
     current_step_response_id: str | None = None
     current_step_has_stop_reason: bool = False
     current_step_observed: bool = False
+    last_agent_step_token: int | None = None
     head_event_id: str | None = None
     snapshots: dict[str, _EventStepSnapshot] = field(default_factory=dict)
 
@@ -1275,8 +1294,8 @@ _DEFAULT_RULE_SPECS: tuple[tuple[str, str], ...] = (
     ("lineage-cycle", "parent_trajectory_id lineage edges must form an acyclic DAG."),
     (
         "non-inclusive-tokens",
-        "Token accounting must be inclusive (input >= cache_read + cache_write, output >= "
-        "reasoning).",
+        "Token accounting must be inclusive (cache_read/cache_write require input_tokens >= "
+        "cache_read + cache_write; reasoning_tokens requires output_tokens >= reasoning_tokens).",
     ),
     (
         "integer-out-of-range",
@@ -1481,7 +1500,19 @@ def _check_token_inclusivity(
     inp = _as_exact_int(obj.get(input_key))
     cr = _as_exact_int(obj.get(cache_read_key))
     cw = _as_exact_int(obj.get(cache_write_key))
-    if inp is not None and inp >= 0:
+    has_cache = obj.get(cache_read_key) is not None or obj.get(cache_write_key) is not None
+    if has_cache and obj.get(input_key) is None:
+        emit(
+            "non-inclusive-tokens",
+            Severity.ERROR,
+            f"{input_key} is required when {cache_read_key} or {cache_write_key} is set.",
+            line=line,
+            trajectory_id=trajectory_id,
+            step_id=step_id,
+            action_id=action_id,
+            field_path=_join_path(prefix, input_key),
+        )
+    elif inp is not None and inp >= 0:
         cache_sum = (cr if cr is not None and cr >= 0 else 0) + (
             cw if cw is not None and cw >= 0 else 0
         )
@@ -1499,7 +1530,18 @@ def _check_token_inclusivity(
             )
     out = _as_exact_int(obj.get(output_key))
     reas = _as_exact_int(obj.get(reasoning_key))
-    if out is not None and reas is not None and out >= 0 and reas >= 0 and out < reas:
+    if obj.get(reasoning_key) is not None and obj.get(output_key) is None:
+        emit(
+            "non-inclusive-tokens",
+            Severity.ERROR,
+            f"{output_key} is required when {reasoning_key} is set.",
+            line=line,
+            trajectory_id=trajectory_id,
+            step_id=step_id,
+            action_id=action_id,
+            field_path=_join_path(prefix, output_key),
+        )
+    elif out is not None and reas is not None and out >= 0 and reas >= 0 and out < reas:
         emit(
             "non-inclusive-tokens",
             Severity.ERROR,
@@ -2121,7 +2163,7 @@ def _validate_v2_object_tree(
                                 field_path=_join_path(path, "source.media_type"),
                             )
 
-        elif special in ("canonical_strict", "canonical_partial"):
+        elif special in ("canonical_strict", "canonical_full", "canonical_partial"):
             if cdepth > _MAX_CANONICAL_DEPTH:
                 emit(
                     "invalid-json",
@@ -2136,6 +2178,7 @@ def _validate_v2_object_tree(
                 )
                 continue
             is_strict_canon = special == "canonical_strict"
+            requires_variant_fields = special in ("canonical_strict", "canonical_full")
             if is_strict_canon and "type" not in obj:
                 emit(
                     "invalid-canonical-action",
@@ -2208,14 +2251,14 @@ def _validate_v2_object_tree(
                         action_id=aid,
                         field_path=_join_path(path, "type"),
                     )
-                if is_strict_canon and type(obj.get(vk)) is dict:
+                if requires_variant_fields and type(obj.get(vk)) is dict:
                     variant_obj = obj[vk]
                     for req_field in _CANONICAL_STRICT_REQUIRED[vk]:
                         if req_field not in variant_obj:
                             emit(
                                 "invalid-canonical-action",
                                 Severity.ERROR,
-                                f"Consolidated CanonicalAction variant {vk!r} missing required "
+                                f"CanonicalAction variant {vk!r} missing required "
                                 f"field {req_field!r}.",
                                 line=line,
                                 trajectory_id=tid,
@@ -2366,7 +2409,11 @@ def _validate_v2_object_tree(
                     child_depth = (
                         cdepth + 1
                         if fspec.ref
-                        in ("CanonicalMultiActionStrict", "CanonicalMultiActionPartial")
+                        in (
+                            "CanonicalMultiActionStrict",
+                            "CanonicalMultiAction",
+                            "CanonicalMultiActionPartial",
+                        )
                         else cdepth
                     )
                     next_children.append((val, fspec.ref, fpath, tid, sid, aid, child_depth))
@@ -3021,16 +3068,46 @@ def _process_v2_raw_record(
             emit.findings.extend(rule.check_record(ctx, line, record_for_rules))
 
 
+_R9_ALLOWED_STEP_KEYS: frozenset[str] = frozenset(
+    {"source", "metrics", "stop_reason", "step_id", "event_ids"}
+)
+_R9_EMPTY_LIST_OK_KEYS: frozenset[str] = frozenset({"content", "actions", "citations"})
+
+
+def _is_r9_late_metrics_or_stop_dict(step_ev: dict[str, Any]) -> bool:
+    """Return ``True`` when an ``agent`` ``StepEvent`` carries ONLY ``metrics``/``stop_reason``."""
+    if step_ev.get("source") != "agent":
+        return False
+    if step_ev.get("metrics") is None and step_ev.get("stop_reason") is None:
+        return False
+    for k, v in step_ev.items():
+        if k in _R9_ALLOWED_STEP_KEYS:
+            continue
+        if k in _R9_EMPTY_LIST_OK_KEYS and isinstance(v, list) and len(v) == 0:
+            continue
+        return False
+    return True
+
+
 def _restore_branch_state(ev_state: _EventTrajectoryState, after_id: str | None) -> None:
-    """Restore open-step cursor and action/response ownership as of ``after_id`` (or root)."""
+    """Finalize displaced branch refs and restore step/action/response state as of ``after_id``."""
+    # Freeze any unresolved action refs on the just-displaced branch before switching views
+    # so abandoned branches are still validated against their own declared actions.
+    for ref_line, ref_step_token, ref_aid, ref_path in ev_state.pending_action_refs:
+        if ref_aid not in ev_state.step_declared_actions.get(ref_step_token, set()):
+            ev_state.frozen_unresolved_refs.append((ref_line, ref_aid, ref_path))
+
     ev_state.action_owner_step.clear()
+    ev_state.step_declared_actions.clear()
     ev_state.response_id_to_step.clear()
+    ev_state.pending_action_refs.clear()
     if after_id is None:
         ev_state.current_step_token = None
         ev_state.current_step_source = None
         ev_state.current_step_response_id = None
         ev_state.current_step_has_stop_reason = False
         ev_state.current_step_observed = False
+        ev_state.last_agent_step_token = None
         ev_state.head_event_id = None
         return
     snap = ev_state.snapshots.get(after_id)
@@ -3040,6 +3117,7 @@ def _restore_branch_state(ev_state: _EventTrajectoryState, after_id: str | None)
         ev_state.current_step_response_id = None
         ev_state.current_step_has_stop_reason = False
         ev_state.current_step_observed = False
+        ev_state.last_agent_step_token = None
         ev_state.head_event_id = None
         return
     ev_state.current_step_token = snap.current_step_token
@@ -3047,6 +3125,7 @@ def _restore_branch_state(ev_state: _EventTrajectoryState, after_id: str | None)
     ev_state.current_step_response_id = snap.current_step_response_id
     ev_state.current_step_has_stop_reason = snap.current_step_has_stop_reason
     ev_state.current_step_observed = snap.current_step_observed
+    ev_state.last_agent_step_token = snap.last_agent_step_token
     ev_state.head_event_id = after_id
 
     chain: list[_EventStepSnapshot] = []
@@ -3062,9 +3141,12 @@ def _restore_branch_state(ev_state: _EventTrajectoryState, after_id: str | None)
     for node in reversed(chain):
         for aid, tok in node.added_actions:
             ev_state.action_owner_step[aid] = tok
+            ev_state.step_declared_actions.setdefault(tok, set()).add(aid)
         if node.added_response is not None:
             rid, tok = node.added_response
             ev_state.response_id_to_step[rid] = tok
+        for ref in node.added_action_refs:
+            ev_state.pending_action_refs.append(ref)
 
 
 def _update_event_state(
@@ -3157,11 +3239,12 @@ def _update_event_state(
     parent_for_snap = ev_state.head_event_id
     added_actions: list[tuple[str, int]] = []
     added_response: tuple[str, int] | None = None
+    added_action_refs: list[tuple[int | None, int, str, str]] = []
 
     raw_resp_id = ev.get("response_id")
     resp_id = raw_resp_id if (type(raw_resp_id) is str and len(raw_resp_id) > 0) else None
 
-    def _resolve_agent_step_token() -> int:
+    def _resolve_agent_step_token(step_source: str = "agent") -> int:
         nonlocal added_response
         if resp_id is not None and resp_id in ev_state.response_id_to_step:
             return ev_state.response_id_to_step[resp_id]
@@ -3178,10 +3261,12 @@ def _update_event_state(
         token = ev_state.next_step_token
         ev_state.next_step_token += 1
         ev_state.current_step_token = token
-        ev_state.current_step_source = "agent"
+        ev_state.current_step_source = step_source
         ev_state.current_step_response_id = resp_id
         ev_state.current_step_has_stop_reason = False
         ev_state.current_step_observed = False
+        if step_source == "agent":
+            ev_state.last_agent_step_token = token
         if resp_id is not None:
             ev_state.response_id_to_step[resp_id] = token
             added_response = (resp_id, token)
@@ -3190,6 +3275,7 @@ def _update_event_state(
     step_ev = ev.get("step")
     if type(step_ev) is dict:
         source = step_ev.get("source")
+        step_token: int | None
         if source in ("user", "system"):
             step_token = ev_state.next_step_token
             ev_state.next_step_token += 1
@@ -3198,8 +3284,29 @@ def _update_event_state(
             ev_state.current_step_response_id = None
             ev_state.current_step_has_stop_reason = False
             ev_state.current_step_observed = False
+        elif resp_id is not None and resp_id in ev_state.response_id_to_step:
+            step_token = ev_state.response_id_to_step[resp_id]
+            if (
+                step_token == ev_state.current_step_token
+                and type(step_ev.get("stop_reason")) is str
+            ):
+                ev_state.current_step_has_stop_reason = True
+        elif _is_r9_late_metrics_or_stop_dict(step_ev):
+            # R9: late agent metrics/stop_reason attaches to the most recent agent step
+            # without opening a new step token and aliases its response_id to that step.
+            step_token = ev_state.last_agent_step_token
+            if step_token is not None:
+                if resp_id is not None and resp_id not in ev_state.response_id_to_step:
+                    ev_state.response_id_to_step[resp_id] = step_token
+                    added_response = (resp_id, step_token)
+                if (
+                    step_token == ev_state.current_step_token
+                    and type(step_ev.get("stop_reason")) is str
+                ):
+                    ev_state.current_step_has_stop_reason = True
         else:
-            step_token = _resolve_agent_step_token()
+            step_source = source if type(source) is str else "agent"
+            step_token = _resolve_agent_step_token(step_source=step_source)
             if resp_id is not None:
                 if resp_id not in ev_state.response_id_to_step:
                     ev_state.response_id_to_step[resp_id] = step_token
@@ -3215,45 +3322,51 @@ def _update_event_state(
             ):
                 ev_state.current_step_has_stop_reason = True
 
-        all_acts = ctx.event_all_action_ids.setdefault(env_tid, set())
-        step_acts = ev_state.step_declared_actions.setdefault(step_token, set())
-        seen_in_event: set[str] = set()
-        actions = step_ev.get("actions")
-        if type(actions) is list:
-            for idx, act in enumerate(actions):
-                if type(act) is not dict:
-                    continue
-                act_id = act.get("action_id")
-                if type(act_id) is str and len(act_id) > 0:
-                    owner = ev_state.action_owner_step.get(act_id)
-                    if act_id in seen_in_event or (owner is not None and owner != step_token):
-                        emit(
-                            "duplicate-action-id",
-                            Severity.ERROR,
-                            f"Duplicate action_id {act_id!r} declared across distinct steps in "
-                            f"trajectory {env_tid!r}.",
-                            line=line,
-                            trajectory_id=env_tid,
-                            action_id=act_id,
-                            field_path=f"event.step.actions[{idx}].action_id",
+        if step_token is not None:
+            all_acts = ctx.event_all_action_ids.setdefault(env_tid, set())
+            step_acts = ev_state.step_declared_actions.setdefault(step_token, set())
+            seen_in_event: set[str] = set()
+            actions = step_ev.get("actions")
+            if type(actions) is list:
+                for idx, act in enumerate(actions):
+                    if type(act) is not dict:
+                        continue
+                    act_id = act.get("action_id")
+                    if type(act_id) is str and len(act_id) > 0:
+                        owner = ev_state.action_owner_step.get(act_id)
+                        if act_id in seen_in_event or (owner is not None and owner != step_token):
+                            emit(
+                                "duplicate-action-id",
+                                Severity.ERROR,
+                                f"Duplicate action_id {act_id!r} declared across distinct steps "
+                                f"in trajectory {env_tid!r}.",
+                                line=line,
+                                trajectory_id=env_tid,
+                                action_id=act_id,
+                                field_path=f"event.step.actions[{idx}].action_id",
+                            )
+                        else:
+                            if owner is None:
+                                added_actions.append((act_id, step_token))
+                            ev_state.action_owner_step[act_id] = step_token
+                            step_acts.add(act_id)
+                        seen_in_event.add(act_id)
+                        all_acts.add(act_id)
+            content = step_ev.get("content")
+            if type(content) is list:
+                for idx, part in enumerate(content):
+                    if type(part) is not dict:
+                        continue
+                    ref_aid = part.get("action_id")
+                    if type(ref_aid) is str and len(ref_aid) > 0 and ref_aid not in step_acts:
+                        ref_entry = (
+                            line,
+                            step_token,
+                            ref_aid,
+                            f"event.step.content[{idx}].action_id",
                         )
-                    else:
-                        if owner is None:
-                            added_actions.append((act_id, step_token))
-                        ev_state.action_owner_step[act_id] = step_token
-                        step_acts.add(act_id)
-                    seen_in_event.add(act_id)
-                    all_acts.add(act_id)
-        content = step_ev.get("content")
-        if type(content) is list:
-            for idx, part in enumerate(content):
-                if type(part) is not dict:
-                    continue
-                ref_aid = part.get("action_id")
-                if type(ref_aid) is str and len(ref_aid) > 0 and ref_aid not in step_acts:
-                    ctx.pending_event_action_refs.setdefault(env_tid, []).append(
-                        (line, step_token, ref_aid, f"event.step.content[{idx}].action_id")
-                    )
+                        ev_state.pending_action_refs.append(ref_entry)
+                        added_action_refs.append(ref_entry)
 
     act_ev = ev.get("action")
     if type(act_ev) is dict:
@@ -3265,10 +3378,10 @@ def _update_event_state(
                     ev_state.current_step_observed = True
                 ev_state.step_declared_actions.setdefault(owner, set()).add(act_id)
             else:
-                step_token = _resolve_agent_step_token()
-                ev_state.action_owner_step[act_id] = step_token
-                ev_state.step_declared_actions.setdefault(step_token, set()).add(act_id)
-                added_actions.append((act_id, step_token))
+                act_step_token = _resolve_agent_step_token(step_source="agent")
+                ev_state.action_owner_step[act_id] = act_step_token
+                ev_state.step_declared_actions.setdefault(act_step_token, set()).add(act_id)
+                added_actions.append((act_id, act_step_token))
             ctx.event_all_action_ids.setdefault(env_tid, set()).add(act_id)
 
     if ev_id_str is not None and not is_duplicate_ev and ev_id_str not in ev_state.snapshots:
@@ -3279,23 +3392,41 @@ def _update_event_state(
             current_step_response_id=ev_state.current_step_response_id,
             current_step_has_stop_reason=ev_state.current_step_has_stop_reason,
             current_step_observed=ev_state.current_step_observed,
+            last_agent_step_token=ev_state.last_agent_step_token,
             added_actions=tuple(added_actions),
             added_response=added_response,
+            added_action_refs=tuple(added_action_refs),
         )
         ev_state.head_event_id = ev_id_str
 
 
 def _finish_v2(ctx: ValidationContext, emit: _Emitter, custom_rules: Sequence[Rule]) -> None:
-    # unresolved-action-ref: event.step.content[].action_id must resolve within the same step.
-    for tid, refs in ctx.pending_event_action_refs.items():
-        ev_state = ctx.event_trajectories.get(tid)
-        for ref_line, ref_step_token, ref_aid, ref_path in refs:
-            step_acts = (
-                ev_state.step_declared_actions.get(ref_step_token, set())
-                if ev_state is not None
-                else set()
+    # unresolved-action-ref: event.step.content[].action_id must resolve within the same step
+    # (checked across both finalized displaced branches and the final active branch).
+    for tid, ev_state in ctx.event_trajectories.items():
+        emitted_refs: set[tuple[int | None, str, str]] = set()
+        for ref_line, ref_aid, ref_path in ev_state.frozen_unresolved_refs:
+            key = (ref_line, ref_aid, ref_path)
+            if key in emitted_refs:
+                continue
+            emitted_refs.add(key)
+            emit(
+                "unresolved-action-ref",
+                Severity.ERROR,
+                f"ContentPart action_id {ref_aid!r} does not resolve to any Action in the "
+                f"same logical step of trajectory {tid!r}.",
+                line=ref_line,
+                trajectory_id=tid,
+                action_id=ref_aid,
+                field_path=ref_path,
             )
+        for ref_line, ref_step_token, ref_aid, ref_path in ev_state.pending_action_refs:
+            step_acts = ev_state.step_declared_actions.get(ref_step_token, set())
             if ref_aid not in step_acts:
+                key = (ref_line, ref_aid, ref_path)
+                if key in emitted_refs:
+                    continue
+                emitted_refs.add(key)
                 emit(
                     "unresolved-action-ref",
                     Severity.ERROR,
