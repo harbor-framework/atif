@@ -266,6 +266,11 @@ class _BoundedGzipReader(_ByteReader):
             return b"".join(chunks)
         return self._read_chunk(size)
 
+    def read1(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        return self._read_chunk(_CHUNK_SIZE if size < 0 else size)
+
     def _read_chunk(self, max_out: int) -> bytes:
         if self._pending_eof:
             self._pending_eof = False
@@ -295,7 +300,7 @@ class _BoundedGzipReader(_ByteReader):
                     raw = self._carry
                     self._carry = b""
                 else:
-                    raw = self._inner.read(_CHUNK_SIZE)
+                    raw = _read_some(self._inner, _CHUNK_SIZE)
 
                 if not raw:
                     if self._started_member:
@@ -319,7 +324,7 @@ class _BoundedGzipReader(_ByteReader):
             # Between members: discard any NUL padding and ensure >= 2 bytes before sniffing magic.
             self._carry = self._carry.lstrip(b"\x00")
             while len(self._carry) < 2:
-                more = self._inner.read(_CHUNK_SIZE)
+                more = _read_some(self._inner, _CHUNK_SIZE)
                 if not more:
                     self._finished = True
                     if not self._carry:
@@ -338,22 +343,26 @@ class _BoundedGzipReader(_ByteReader):
             raise zlib.error("Trailing garbage after gzip stream")
 
 
+def _prefix_is_json(buf: bytes | bytearray) -> bool:
+    """Return ``True`` once ``buf`` unambiguously starts a UTF-8 JSON/NDJSON stream."""
+    if b"\x00" in buf:
+        return False
+    view = bytes(buf)
+    if view.startswith(_UTF8_BOM):
+        view = view[len(_UTF8_BOM) :]
+    view = view.lstrip(b" \t\r\n")
+    return view.startswith((b"{", b"["))
+
+
 def _peek_magic(reader: _ByteReader) -> bytes:
-    """Peek up to ``_MAGIC_PEEK_BYTES`` without stalling live NDJSON pipes on small headers."""
+    """Peek up to ``_MAGIC_PEEK_BYTES`` without stalling live pipes on gzip/zstd/JSON."""
     buf = bytearray()
     while len(buf) < _MAGIC_PEEK_BYTES:
         chunk = _read_some(reader, _MAGIC_PEEK_BYTES - len(buf))
         if not chunk:
             break
         buf.extend(chunk)
-        if (
-            len(buf) >= 4
-            and not buf.startswith(_GZIP_MAGIC)
-            and not buf.startswith(_ZSTD_MAGIC)
-            and b"\n" in buf
-            and b"\x00" not in buf
-            and buf.lstrip(_UTF8_BOM + b" \t\r\n").startswith(b"{")
-        ):
+        if buf.startswith(_GZIP_MAGIC) or buf.startswith(_ZSTD_MAGIC) or _prefix_is_json(buf):
             break
     return bytes(buf)
 
@@ -399,7 +408,7 @@ def _unwrap_compression(
         deferred_err: Exception | None = None
         while len(peek_buf) < peek_limit:
             try:
-                chunk = gz_reader.read(peek_limit - len(peek_buf))
+                chunk = gz_reader.read1(peek_limit - len(peek_buf))
             except EOFError as exc:
                 if not peek_buf:
                     raise AtifDecodeError(f"Truncated gzip stream: {exc}", line=1) from exc
@@ -415,6 +424,8 @@ def _unwrap_compression(
             if not chunk:
                 break
             peek_buf.extend(chunk)
+            if _prefix_is_json(peek_buf):
+                break
         peeked = bytes(peek_buf)
         _check_tar_magic(peeked)
         if deferred_err is not None:
@@ -1366,46 +1377,239 @@ def _stream_already_has_content(stream: BinaryIO | TextIO) -> bool:
     return isinstance(stream_mode, str) and "a" in stream_mode
 
 
-def _verify_existing_events_file(dest_path: Path, *, schema_version: str) -> None:
-    """Verify an existing uncompressed events file is safe to append without duplicating ``meta``.
+def _stream_is_readable_and_seekable(stream: BinaryIO | TextIO) -> bool:
+    readable_fn = getattr(stream, "readable", None)
+    seekable_fn = getattr(stream, "seekable", None)
+    return bool(callable(readable_fn) and readable_fn() and callable(seekable_fn) and seekable_fn())
 
-    Checks line 1 (bounded by ``DEFAULT_LIMITS.max_line_bytes``) for a compatible
-    ``MetaRecord`` (``document_type == "events"`` and matching ``schema_version``) and verifies
-    the file ends cleanly on ``b'\\n'`` so appending never embeds a crash-truncated partial line
-    in the middle of the stream.
+
+class _LimitedByteReader(_ByteReader):
+    """Reads at most ``remaining`` bytes from ``inner`` without over-reading past a prefix."""
+
+    def __init__(self, inner: _ByteReader, limit: int) -> None:
+        self._inner = inner
+        self._remaining = max(0, limit)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0 or size == 0:
+            return b""
+        to_read = self._remaining if size < 0 else min(size, self._remaining)
+        data = self._inner.read(to_read)
+        self._remaining -= len(data)
+        return data
+
+
+def _validate_existing_meta_line(
+    raw_line: bytes,
+    *,
+    label: str,
+    schema_version: str,
+    limits: ReadLimits,
+) -> None:
+    """Validate line 1 of an existing events stream before appending."""
+    line1 = _strip_optional_cr(raw_line)
+    if line1.startswith(_UTF8_BOM):
+        line1 = line1[len(_UTF8_BOM) :]
+    if len(line1) > limits.max_line_bytes:
+        raise LimitExceededError(
+            f"line 1: existing header exceeds max_line_bytes ({limits.max_line_bytes})"
+        )
+    parsed = _parse_record_internal(line1, line=1, on_finding=None)
+    if not isinstance(parsed, MetaRecord):
+        raise AtifDecodeError(
+            f"line 1: cannot append to {label}: expected line-1 'meta' record, got {parsed.type!r}",
+            line=1,
+        )
+    if parsed.meta.document_type != "events":
+        raise AtifDecodeError(
+            f"line 1: cannot append to {label}: expected meta.document_type 'events', "
+            f"got {parsed.meta.document_type!r}",
+            line=1,
+        )
+    if parsed.meta.schema_version != schema_version:
+        raise AtifDecodeError(
+            f"line 1: cannot append to {label}: conflicting meta.schema_version "
+            f"{parsed.meta.schema_version!r} (expected {schema_version!r})",
+            line=1,
+        )
+
+
+def _inspect_existing_events_reader(
+    reader: _ByteReader,
+    *,
+    label: str,
+    schema_version: str,
+    scan_max_seq: bool,
+    limits: ReadLimits = DEFAULT_LIMITS,
+) -> tuple[bool, int | None]:
+    """Decode-verify an existing events stream and optionally recover max explicit ``event.seq``.
+
+    Returns ``(has_content, max_seq)``. Raises :class:`AtifDecodeError` on header conflicts or
+    corrupt compressed streams, :class:`LimitExceededError` when ``limits`` are exceeded, and
+    :class:`ValueError` (advising shard rotation) on truncated streams or missing trailing ``\\n``.
     """
+    byte_budget = min(limits.max_document_bytes, limits.max_total_bytes)
+    total_bytes = 0
+    last_byte: int | None = None
+    line_no = 0
+    checked_header = False
+    max_seq: int | None = None
+    buf = bytearray()
+
+    def _consume_line(raw_line: bytes, current_line: int) -> None:
+        nonlocal checked_header, max_seq
+        if not checked_header:
+            _validate_existing_meta_line(
+                raw_line,
+                label=label,
+                schema_version=schema_version,
+                limits=limits,
+            )
+            checked_header = True
+            return
+        if not scan_max_seq:
+            return
+        cleaned = _strip_optional_cr(raw_line)
+        if len(cleaned) > limits.max_line_bytes:
+            raise LimitExceededError(
+                f"line {current_line}: line length ({len(cleaned)} bytes) exceeds "
+                f"max_line_bytes ({limits.max_line_bytes})"
+            )
+        if not cleaned.strip():
+            return
+        rec = _parse_record_internal(cleaned, line=current_line, on_finding=None)
+        if isinstance(rec, EventRecord) and rec.event.seq is not None:
+            max_seq = rec.event.seq if max_seq is None else max(max_seq, rec.event.seq)
+        elif isinstance(rec, MetaRecord) and (
+            rec.meta.document_type != "events" or rec.meta.schema_version != schema_version
+        ):
+            raise AtifDecodeError(
+                f"line {current_line}: cannot append to {label}: conflicting repeated 'meta' "
+                f"(document_type={rec.meta.document_type!r}, "
+                f"schema_version={rec.meta.schema_version!r})",
+                line=current_line,
+            )
+
+    def _drain_complete_lines() -> None:
+        nonlocal line_no
+        while True:
+            nl_idx = buf.find(b"\n")
+            if nl_idx == -1:
+                break
+            line_no += 1
+            raw = bytes(buf[:nl_idx])
+            del buf[: nl_idx + 1]
+            _consume_line(raw, line_no)
+            if checked_header and not scan_max_seq:
+                buf.clear()
+                break
+
+    while True:
+        if not checked_header or scan_max_seq:
+            _drain_complete_lines()
+            if not checked_header or scan_max_seq:
+                pending_bom = (
+                    len(_UTF8_BOM)
+                    if (not checked_header and bytes(buf).startswith(_UTF8_BOM))
+                    else 0
+                )
+                effective_len = len(buf) - pending_bom
+                if effective_len > limits.max_line_bytes + 1:
+                    raise LimitExceededError(
+                        f"line {line_no + 1}: line exceeds max_line_bytes ({limits.max_line_bytes})"
+                    )
+        else:
+            effective_len = 0
+
+        remaining = byte_budget - total_bytes
+        try:
+            if remaining <= 0:
+                probe = reader.read(1)
+                if probe:
+                    _raise_if_over_budget(total_bytes + len(probe), limits)
+                break
+            read_cap = min(_CHUNK_SIZE, remaining + 1)
+            if not checked_header or scan_max_seq:
+                read_cap = min(read_cap, limits.max_line_bytes - effective_len + 3)
+            chunk = reader.read(max(1, read_cap))
+        except EOFError as exc:
+            raise ValueError(
+                f"Cannot append to {label}: compressed stream is truncated ({exc}). "
+                "Rotate to a fresh event shard per restart (for example "
+                "events-002.atif-e.jsonl.gz) instead of appending into a truncated file."
+            ) from exc
+        except (zlib.error, gzip.BadGzipFile) as exc:
+            raise AtifDecodeError(
+                f"line {max(1, line_no)}: cannot append to {label}: corrupt gzip stream: {exc}",
+                line=max(1, line_no),
+            ) from exc
+
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        _raise_if_over_budget(total_bytes, limits)
+        last_byte = chunk[-1]
+        if not checked_header or scan_max_seq:
+            buf.extend(chunk)
+
+    if total_bytes == 0:
+        return False, None
+
+    if not checked_header:
+        _validate_existing_meta_line(
+            bytes(buf),
+            label=label,
+            schema_version=schema_version,
+            limits=limits,
+        )
+
+    if last_byte != ord("\n"):
+        raise ValueError(
+            f"Cannot append to {label}: file does not end with a newline "
+            "(possible crash-truncated tail). Rotate to a fresh event shard per restart "
+            "(for example events-002.atif-e.jsonl) instead of appending into a partial line."
+        )
+
+    return True, max_seq
+
+
+def _verify_existing_events_file(
+    dest_path: Path,
+    *,
+    schema_version: str,
+    compress_kind: CompressionKind,
+    scan_max_seq: bool,
+) -> tuple[bool, int | None]:
+    """Verify an existing plain or gzip events file is safe to append without duplicating ``meta``.
+
+    Checks line 1 (bounded by ``DEFAULT_LIMITS``) for a compatible ``MetaRecord``
+    (``document_type == "events"`` and matching ``schema_version``), verifies the decoded byte
+    stream ends cleanly on ``b'\\n'`` so appending never concatenates two JSON objects into one
+    line, and when ``scan_max_seq=True`` recovers the maximum explicit integer ``event.seq``.
+    """
+    if compress_kind == "gzip":
+        with dest_path.open("rb") as existing_fh:
+            gz_reader = _BoundedGzipReader(cast(_ByteReader, existing_fh))
+            return _inspect_existing_events_reader(
+                gz_reader,
+                label=str(dest_path),
+                schema_version=schema_version,
+                scan_max_seq=scan_max_seq,
+                limits=DEFAULT_LIMITS,
+            )
+
     max_read = DEFAULT_LIMITS.max_line_bytes + len(_UTF8_BOM) + 3
     with dest_path.open("rb") as existing_fh:
         raw_line1 = existing_fh.readline(max_read)
         if not raw_line1:
-            return
+            return False, None
         has_nl = raw_line1.endswith(b"\n")
-        line1 = _strip_optional_cr(raw_line1[:-1] if has_nl else raw_line1)
-        if line1.startswith(_UTF8_BOM):
-            line1 = line1[len(_UTF8_BOM) :]
-        if len(line1) > DEFAULT_LIMITS.max_line_bytes:
-            raise LimitExceededError(
-                f"line 1: existing header exceeds max_line_bytes ({DEFAULT_LIMITS.max_line_bytes})"
-            )
-        parsed = _parse_record_internal(line1, line=1, on_finding=None)
-        if not isinstance(parsed, MetaRecord):
-            raise AtifDecodeError(
-                f"line 1: cannot append to {dest_path}: expected line-1 'meta' record, "
-                f"got {parsed.type!r}",
-                line=1,
-            )
-        if parsed.meta.document_type != "events":
-            raise AtifDecodeError(
-                f"line 1: cannot append to {dest_path}: expected meta.document_type 'events', "
-                f"got {parsed.meta.document_type!r}",
-                line=1,
-            )
-        if parsed.meta.schema_version != schema_version:
-            raise AtifDecodeError(
-                f"line 1: cannot append to {dest_path}: conflicting meta.schema_version "
-                f"{parsed.meta.schema_version!r} (expected {schema_version!r})",
-                line=1,
-            )
+        _validate_existing_meta_line(
+            raw_line1[:-1] if has_nl else raw_line1,
+            label=str(dest_path),
+            schema_version=schema_version,
+            limits=DEFAULT_LIMITS,
+        )
         existing_fh.seek(-1, os.SEEK_END)
         if existing_fh.read(1) != b"\n":
             raise ValueError(
@@ -1413,6 +1617,16 @@ def _verify_existing_events_file(dest_path: Path, *, schema_version: str) -> Non
                 "(possible crash-truncated tail). Rotate to a fresh event shard per restart "
                 "(for example events-002.atif-e.jsonl) instead of appending into a partial line."
             )
+        if not scan_max_seq:
+            return True, None
+        existing_fh.seek(0)
+        return _inspect_existing_events_reader(
+            cast(_ByteReader, existing_fh),
+            label=str(dest_path),
+            schema_version=schema_version,
+            scan_max_seq=True,
+            limits=DEFAULT_LIMITS,
+        )
 
 
 class EventWriter:
@@ -1420,13 +1634,16 @@ class EventWriter:
 
     Write modes (``mode``):
         * ``"a"`` (default — safe resume/append): Creates the file and writes line-1 ``meta``
-          if the target path does not exist or is empty. On an existing non-empty uncompressed
-          path, verifies line-1 ``meta`` compatibility (``document_type == "events"`` and
-          matching ``schema_version``) and trailing newline termination, then appends without
-          emitting a duplicate ``meta``. On an existing non-empty gzip path, appends a fresh
-          gzip member without a duplicate ``meta`` (read seamlessly as multi-member gzip).
-          On a caller-owned stream that is already positioned past byte 0 or opened in append
-          mode, skips emitting a duplicate ``meta``.
+          if the target path does not exist or is empty. On an existing non-empty path (both
+          uncompressed ``.jsonl`` and gzip ``.jsonl.gz``), decode-verifies line-1 ``meta``
+          compatibility (``document_type == "events"`` and matching ``schema_version``) and
+          trailing newline termination (bounded by :data:`DEFAULT_LIMITS`), then appends
+          without emitting a duplicate ``meta`` (writing a fresh gzip member for ``.gz``).
+          When ``auto_seq=True``, also scans existing records to continue monotonically from
+          the maximum explicit ``event.seq``. On a caller-owned stream that is already
+          positioned past byte 0 or opened in append mode, skips emitting a duplicate ``meta``
+          (and requires an explicit ``start_seq`` when ``auto_seq=True`` on an unreadable or
+          non-seekable stream).
         * ``"w"`` (explicit overwrite): Truncates any existing file and writes a fresh line-1
           ``meta`` header.
         * ``"x"`` (exclusive create): Fails with :class:`FileExistsError` if the path already
@@ -1448,12 +1665,17 @@ class EventWriter:
         create_time: str | None = None,
         schema_version: str = "ATIF-v2.0",
         auto_seq: bool = False,
+        start_seq: int | None = None,
         extensions: Extensions | None = None,
         compress: CompressOption = "auto",
         mode: EventWriterMode = "a",
     ) -> None:
         if mode not in ("a", "w", "x"):
             raise ValueError(f"Invalid EventWriter mode {mode!r}; expected 'a', 'w', or 'x'.")
+        if start_seq is not None and (
+            isinstance(start_seq, bool) or not isinstance(start_seq, int) or start_seq < 1
+        ):
+            raise ValueError(f"start_seq must be an integer >= 1, got {start_seq!r}.")
         self._auto_seq = auto_seq
         self._seq = 0
         self._closed = False
@@ -1461,6 +1683,7 @@ class EventWriter:
         self._owned_raw: BinaryIO | None = None
         self._text_dest: TextIO | None = None
         self._bin_dest: BinaryIO | None = None
+        self._gzip_dest: gzip.GzipFile | None = None
 
         compress_kind = _resolve_compress(dest, compress)
         header = MetaRecord(
@@ -1473,6 +1696,19 @@ class EventWriter:
         )
         header_bytes = dump_record(header) + b"\n"
         write_header = True
+        recovered_max_seq: int | None = None
+
+        def _resolve_initial_seq(recovered: int | None) -> int:
+            if start_seq is not None:
+                if recovered is not None and start_seq <= recovered:
+                    raise ValueError(
+                        f"start_seq ({start_seq}) must be greater than existing maximum "
+                        f"event.seq ({recovered})."
+                    )
+                return start_seq - 1
+            if recovered is not None:
+                return max(0, recovered)
+            return 0
 
         try:
             if isinstance(dest, io.TextIOBase):
@@ -1480,7 +1716,35 @@ class EventWriter:
                     raise ValueError("Cannot write gzip-compressed bytes to a text stream.")
                 text_dest = cast(TextIO, dest)
                 if mode == "a" and _stream_already_has_content(text_dest):
-                    write_header = False
+                    if _stream_is_readable_and_seekable(text_dest):
+                        saved_pos = text_dest.tell()
+                        try:
+                            text_dest.seek(0)
+                            prefix_text = text_dest.read(
+                                saved_pos if isinstance(text_dest, io.StringIO) else -1
+                            )
+                            has_content, recovered_max_seq = _inspect_existing_events_reader(
+                                cast(
+                                    _ByteReader,
+                                    io.BytesIO(_encode_text_preserving_surrogates(prefix_text)),
+                                ),
+                                label="<text stream>",
+                                schema_version=schema_version,
+                                scan_max_seq=auto_seq,
+                                limits=DEFAULT_LIMITS,
+                            )
+                            write_header = not has_content
+                        finally:
+                            text_dest.seek(saved_pos)
+                    else:
+                        if auto_seq and start_seq is None:
+                            raise ValueError(
+                                "Cannot resume EventWriter(..., auto_seq=True) on an unreadable "
+                                "or non-seekable append stream without an explicit start_seq. "
+                                "Pass start_seq=<next_seq> or rotate to a fresh event shard."
+                            )
+                        write_header = False
+                self._seq = _resolve_initial_seq(recovered_max_seq)
                 self._text_dest = text_dest
             elif isinstance(dest, (str, Path)):
                 dest_path = Path(dest)
@@ -1491,27 +1755,61 @@ class EventWriter:
                 else:
                     existing_size = dest_path.stat().st_size if dest_path.exists() else 0
                     if existing_size > 0:
-                        if compress_kind == "none":
-                            _verify_existing_events_file(dest_path, schema_version=schema_version)
-                        write_header = False
+                        has_content, recovered_max_seq = _verify_existing_events_file(
+                            dest_path,
+                            schema_version=schema_version,
+                            compress_kind=compress_kind,
+                            scan_max_seq=auto_seq,
+                        )
+                        write_header = not has_content
                     open_mode = "ab"
+                self._seq = _resolve_initial_seq(recovered_max_seq)
                 raw_fh = self._stack.enter_context(dest_path.open(open_mode))  # noqa: SIM115
                 self._owned_raw = raw_fh
                 if compress_kind == "gzip":
                     gz = self._stack.enter_context(
                         gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0)
                     )
+                    self._gzip_dest = gz
                     self._bin_dest = cast(BinaryIO, gz)
                 else:
                     self._bin_dest = raw_fh
             else:
                 bin_fh = cast(BinaryIO, dest)
                 if mode == "a" and _stream_already_has_content(bin_fh):
-                    write_header = False
+                    if _stream_is_readable_and_seekable(bin_fh):
+                        saved_pos = bin_fh.tell()
+                        try:
+                            bin_fh.seek(0)
+                            prefix_reader: _ByteReader = _LimitedByteReader(
+                                cast(_ByteReader, bin_fh), saved_pos
+                            )
+                            if compress_kind == "gzip":
+                                prefix_reader = _BoundedGzipReader(prefix_reader)
+                            has_content, recovered_max_seq = _inspect_existing_events_reader(
+                                prefix_reader,
+                                label="<binary stream>",
+                                schema_version=schema_version,
+                                scan_max_seq=auto_seq,
+                                limits=DEFAULT_LIMITS,
+                            )
+                            write_header = not has_content
+                        finally:
+                            bin_fh.seek(saved_pos)
+                    else:
+                        if auto_seq and start_seq is None:
+                            raise ValueError(
+                                "Cannot resume EventWriter(..., auto_seq=True) on an unreadable "
+                                "or non-seekable append stream without an explicit start_seq. "
+                                "Pass start_seq=<next_seq> or rotate to a fresh event shard."
+                            )
+                        write_header = False
+                self._seq = _resolve_initial_seq(recovered_max_seq)
                 if compress_kind == "gzip":
                     gz = self._stack.enter_context(
                         gzip.GzipFile(filename="", mode="wb", fileobj=bin_fh, mtime=0)
                     )
+                    self._gzip_dest = gz
                     self._bin_dest = cast(BinaryIO, gz)
                 else:
                     self._bin_dest = bin_fh
@@ -1568,11 +1866,15 @@ class EventWriter:
         self.flush()
 
     def flush(self) -> None:
-        """Flush buffered output to the underlying stream."""
+        """Flush buffered output (including gzip sync-flush) to the underlying stream."""
         if self._closed:
             raise ValueError("I/O operation on closed EventWriter.")
         if self._text_dest is not None:
             self._text_dest.flush()
+        elif self._gzip_dest is not None:
+            self._gzip_dest.flush(zlib.Z_SYNC_FLUSH)
+            if self._owned_raw is not None:
+                self._owned_raw.flush()
         elif self._bin_dest is not None:
             self._bin_dest.flush()
             if self._owned_raw is not None and self._bin_dest is not self._owned_raw:
