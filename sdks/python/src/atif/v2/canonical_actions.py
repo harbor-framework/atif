@@ -174,6 +174,7 @@ class CanonicalShellCommand(WireModel):
     cwd: Annotated[str | None, Role.CONTENT] = None
     command: Annotated[str | None, Role.CONTENT] = None
     exit_code: WireInt | None = None
+    timeout_sec: float | None = None
 
 
 class CanonicalShellSendInput(WireModel):
@@ -211,6 +212,8 @@ class CanonicalFileWrite(WireModel):
     path: Annotated[str | None, Role.CONTENT] = None
     operation: Annotated[FileWriteOperation | None, Role.METADATA] = None
     diff: Annotated[str | None, Role.CONTENT] = None
+    lines_added: WireInt | None = None
+    lines_deleted: WireInt | None = None
     before_digest: Annotated[Sha256Urn | None, Role.IDENTITY] = None
     after_digest: Annotated[Sha256Urn | None, Role.IDENTITY] = None
 
@@ -230,7 +233,7 @@ class CanonicalFileList(WireModel):
     scope: Annotated[FileScope | None, Role.METADATA] = None
     directory: Annotated[str | None, Role.CONTENT] = None
     glob_pattern: Annotated[str | None, Role.CONTENT] = None
-    recursive: bool | None = None
+    recurse: bool | None = None
 
 
 class CanonicalFileMove(WireModel):
@@ -246,7 +249,7 @@ class CanonicalFileDelete(WireModel):
 
     scope: Annotated[FileScope | None, Role.METADATA] = None
     path: Annotated[str | None, Role.CONTENT] = None
-    recursive: bool | None = None
+    recurse: bool | None = None
     before_digest: Annotated[Sha256Urn | None, Role.IDENTITY] = None
 
 

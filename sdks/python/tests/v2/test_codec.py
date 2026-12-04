@@ -957,7 +957,7 @@ def test_mutated_document_lists_are_source_of_truth_in_to_records() -> None:
     assert isinstance(tdoc_rep, v2.AtifTrajectoriesDocument)
     t1 = tdoc_rep.get_trajectory("t1")
     assert t1 is not None
-    t1.steps[0] = t1.steps[0].model_copy(update={"error": "edited"})
+    t1.steps[0] = t1.steps[0].model_copy(update={"error": v2.ErrorInfo(message="edited")})
     rep_out = [json.loads(line) for line in atif.dumps(tdoc_rep).decode().splitlines()]
     assert [
         (r["type"], r.get("trajectory_id"), r.get("step", {}).get("step_id")) for r in rep_out
@@ -972,7 +972,7 @@ def test_mutated_document_lists_are_source_of_truth_in_to_records() -> None:
     ]
     assert rep_out[2]["session_id"] == "s1"
     assert "step_env" not in rep_out[2]
-    assert rep_out[2]["step"]["error"] == "edited"
+    assert rep_out[2]["step"]["error"] == {"message": "edited"}
 
     # Reversing tws.steps emits steps in reversed list order under t1.
     tdoc_srev = atif.loads(raw_traj)

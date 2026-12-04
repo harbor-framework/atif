@@ -433,7 +433,16 @@ TrajectoryStatus = (
 )
 StepSource = Literal["system", "user", "agent"] | str
 StopReason = (
-    Literal["completed", "tools", "cancelled", "max_tokens", "timed_out", "errored", "refused"]
+    Literal[
+        "completed",
+        "tools",
+        "cancelled",
+        "max_tokens",
+        "context_limit",
+        "timed_out",
+        "errored",
+        "refused",
+    ]
     | str
 )
 ActionExecutor = Literal["client", "environment", "provider", "external"] | str
@@ -441,6 +450,9 @@ ActionType = Literal["tool", "system", "user_interaction", "policy", "internal"]
 CostSource = Literal["reported", "estimated"] | str
 ContentPartType = (
     Literal["text", "reasoning", "data", "image", "audio", "video", "document", "action"] | str
+)
+OutputContentPartType = (
+    Literal["text", "reasoning", "data", "image", "audio", "video", "document"] | str
 )
 TruncationStrategy = Literal["head", "tail", "head_tail"] | str
 FileScope = Literal["workspace", "computer", "memory", "session", "scratch", "artifact"] | str
@@ -476,6 +488,7 @@ __all__ = [
     "JsonObject",
     "McpTransport",
     "Modality",
+    "OutputContentPartType",
     "ReasoningEffort",
     "Role",
     "SHA256_URN_RE",
