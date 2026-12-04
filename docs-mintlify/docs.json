@@ -53,8 +53,8 @@
         "header": "Specification",
         "items": [
           {
-            "label": "ATIF v2.0",
-            "href": "/spec/v2.0"
+            "label": "ATIF v1.8",
+            "href": "/spec/v1.8"
           },
           {
             "label": "Canonical Actions",
@@ -127,7 +127,7 @@
   "redirects": [
     {
       "source": "/spec",
-      "destination": "/spec/v2.0",
+      "destination": "/spec/v1.8",
       "permanent": false
     },
     {
@@ -163,7 +163,7 @@
     },
     "versions": [
       {
-        "version": "v2.0",
+        "version": "v1.8",
         "default": true,
         "tag": "Latest",
         "tabs": [
@@ -183,52 +183,10 @@
                 ]
               },
               {
-                "group": "Specification (v2.0)",
-                "pages": [
-                  "spec/v2.0/index",
-                  "spec/v2.0/changelog"
-                ]
-              },
-              {
-                "group": "v2.0 References",
-                "pages": [
-                  "spec/v2.0/references/canonical-actions",
-                  "spec/v2.0/references/extensions",
-                  "spec/v2.0/references/projections",
-                  "spec/v2.0/references/harness-examples",
-                  "spec/v2.0/references/v1-migration"
-                ]
-              }
-            ]
-          },
-          {
-            "tab": "Changelog",
-            "groups": [
-              {
-                "group": "Releases",
-                "pages": [
-                  "spec/changelog",
-                  "spec/v2.0/changelog",
-                  "spec/v1.8/changelog"
-                ]
-              }
-            ]
-          }
-        ]
-      },
-      {
-        "version": "v1.8",
-        "tag": "Legacy",
-        "tabs": [
-          {
-            "tab": "Docs",
-            "groups": [
-              {
                 "group": "Specification (v1.8)",
                 "pages": [
                   "spec/v1.8/index",
-                  "spec/v1.8/changelog",
-                  "guides/migrating-from-v1"
+                  "spec/v1.8/changelog"
                 ]
               },
               {
@@ -243,11 +201,22 @@
                   "spec/v1.1/index",
                   "spec/v1.0/index"
                 ]
+              }
+            ]
+          },
+          {
+            "tab": "Changelog",
+            "groups": [
+              {
+                "group": "Releases",
+                "pages": [
+                  "spec/changelog",
+                  "spec/v1.8/changelog"
+                ]
               },
               {
                 "group": "Archived changelogs",
                 "pages": [
-                  "spec/changelog",
                   "spec/v1.7/changelog",
                   "spec/v1.6/changelog",
                   "spec/v1.5/changelog",
@@ -256,6 +225,34 @@
                   "spec/v1.2/changelog",
                   "spec/v1.1/changelog",
                   "spec/v1.0/changelog"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "version": "v2.0",
+        "tag": "Draft",
+        "tabs": [
+          {
+            "tab": "Docs",
+            "groups": [
+              {
+                "group": "Working Draft (v2.0)",
+                "pages": [
+                  "spec/v2.0/index",
+                  "spec/v2.0/changelog"
+                ]
+              },
+              {
+                "group": "v2.0 References",
+                "pages": [
+                  "spec/v2.0/references/canonical-actions",
+                  "spec/v2.0/references/extensions",
+                  "spec/v2.0/references/projections",
+                  "spec/v2.0/references/harness-examples",
+                  "spec/v2.0/references/v1-migration"
                 ]
               }
             ]

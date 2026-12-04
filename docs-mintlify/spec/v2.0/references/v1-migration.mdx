@@ -6,6 +6,10 @@ description: "Normative format detection and lossless ATIF v1.0–v1.8 to v2.0 f
 
 {/* AUTO-GENERATED from spec/v2.0/references/v1-migration.md — do not edit directly. Run: node scripts/sync-mintlify.mjs */}
 
+<Info>
+  **Working draft** — ATIF v2.0 is under development. For production use, see the latest finalized specification: [ATIF v1.8](/spec/v1.8).
+</Info>
+
 *Normative companion to [ATIF v2.0 Specification](/spec/v2.0) · Legacy spec: [ATIF v1.8 Specification](/spec/v1.8) · Round-trip extension schema: [`com.harborframework.v1`](/spec/v2.0/references/extensions#comharborframeworkv1).*
 
 ---
@@ -44,9 +48,9 @@ Readers loading an arbitrary ATIF file without relying on file extensions MUST d
 | `Step.model_name` & `Step.reasoning_effort: str \| float` | `Step.model: ModelMetadata` | Set `step.model.name = model_name` (if set). Map string `reasoning_effort` to `step.model.reasoning_effort` and numeric `reasoning_effort` to `step.model.reasoning_budget`. |
 | `Step.message: str \| ContentPart[]` & `Step.reasoning_content` | `Step.content: ContentPart[]` | If `reasoning_content` is present, emit `{ type: "reasoning", reasoning: { text: reasoning_content } }` first. Convert string `message` to `{ type: "text", text: message }` (recording `message_was_string: true` in `com.harborframework.v1`), or preserve array `ContentPart` items in order, followed by `{ type: "action", action_id }` markers for each `tool_calls` entry. |
 | `ImageSource` (v1.6) & `AudioSource` (v1.8) | `ContentPart { type: "image" \| "audio", source: MediaSource }` | Preserve `type`, `source.media_type`, and `source.duration_sec`; rename `source.path` → `source.uri`. If the file is accessible at upgrade time, compute `source.digest: "urn:sha256:..."` and `source.size_bytes`; otherwise leave `digest` omitted and retain `source.uri`. |
-| `Step.is_copied_context` (v1.5) | `Step.original_trajectory_id` + `original_trajectory_reason` | When `true`, set `original_trajectory_id` to `trajectory.parent_trajectory_id` (or `"(unknown)"` if unavailable) and `original_trajectory_reason` to `trajectory.parent_reason` (defaulting to `"continuation"` for continuation files or `"fork"` for forks). Omit both when `false`/absent. On downgrade, any non-null `original_trajectory_id` maps back to `is_copied_context: true`. |
+| `Step.is_copied_context` (v1.5) | `Step.original_trajectory_id` + `original_trajectory_reason` | When `true`, set `original_trajectory_id` to `trajectory.parent_trajectory_id` (or `"(unknown)"` if unavailable) and `original_trajectory_reason` to `trajectory.parent_reason` (defaulting to `"continuation"` for continuation files or `"fork"` for forks). Omit both when `false`/absent. On downgrade, splice inherited parent prefix steps first for Delta Mode trajectories and mark them (and any step with non-null `original_trajectory_id`) `is_copied_context: true`. |
 | `Step.llm_call_count` (v1.7) | `Step.extensions["com.harborframework.v1"].llm_call_count` | Preserve explicit v1.7 `llm_call_count` (`0`, `1`, or `> 1`) for lossless round-tripping; in native v2.0 each `agent` `Step` with model content/metrics represents one LLM call. |
-| `Step.extra.context_management` (v1.7) | `Step.compaction: CompactionInfo` | Map `context_management.{type, boundary}` to `compaction.{trigger: type, boundary}`, compaction observation/message text to `compaction.summary`, and `tokens_before` / `tokens_after`. |
+| `Step.extra.context_management` (v1.7) | `Step.compaction: CompactionInfo` | Map `context_management.{type, boundary}` to `compaction.{trigger: type, boundary}`, observation text (falling back to message text) to `compaction.summary`, and `tokens_before` / `tokens_after`. |
 | `Step.tool_calls` + `Step.observation.results` | `Step.actions: Action[]` + `Action.canonical` | See [Tool Calls, Observations, and Subagent Refs](#tool-calls-observations-and-subagent-refs). |
 | `Step.metrics` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `cost_usd`, RL arrays, `extra`) | `Step.metrics: StepMetrics` | Map `prompt_tokens` → `input_tokens`, `completion_tokens` → `output_tokens`, `cached_tokens` → `cache_read_tokens`; copy `cost_usd`, `prompt_token_ids`, `completion_token_ids`, `logprobs`. Extract `metrics.extra` aliases: `cache_write_tokens` / `cache_write_input_tokens` / `cache_creation_input_tokens` / `cache_creation_tokens` → `cache_write_tokens`; `reasoning_tokens` / `reasoning_output_tokens` / `thoughts_tokens` / `thoughts` → `reasoning_tokens`; `cost_source` → `cost_source` (preserving the inclusive invariant). |
 | `Trajectory.final_metrics` | `Trajectory.final_metrics: FinalMetrics` | Map `total_prompt_tokens` → `total_input_tokens`, `total_completion_tokens` → `total_output_tokens`, `total_cached_tokens` → `total_cache_read_tokens`; copy `total_cost_usd` and `total_steps`; extract `total_cache_write_tokens`, `total_reasoning_tokens`, `total_duration_ms`, and `cost_source` from `final_metrics.extra`. |
@@ -58,7 +62,8 @@ Readers loading an arbitrary ATIF file without relying on file extensions MUST d
 
 ### Session and Trajectory Identifiers
 
-- **Root trajectory with `session_id` only (v1.0–v1.6)**: Set `trajectory_id = session_id`, preserve `session_id`, and record `omitted_trajectory_id: true` in `Trajectory.extensions["com.harborframework.v1"]`.
+- **Root trajectory with `session_id` only (v1.0–v1.6, or v1.7+ without `trajectory_id`)**: Set `trajectory_id = session_id`, preserve `session_id`, and record `omitted_trajectory_id: true` in `Trajectory.extensions["com.harborframework.v1"]`.
+- **Root trajectory with both `session_id` and `trajectory_id` (v1.7+)**: Preserve both `session_id` and `trajectory_id`.
 - **Root trajectory with `trajectory_id` only (v1.7+)**: Keep `trajectory_id` and leave `session_id` omitted (do not fabricate a `session_id`).
 - **Root trajectory omitting both**: Require the caller to supply an explicit `trajectory_id` (raise a validation error if none is provided) and record `omitted_trajectory_id: true`.
 - **Embedded `subagent_trajectories`**: Keep `trajectory_id` (or synthesize `"<parent_id>#sub-<index>"` if omitted) and inherit the parent's `session_id` only when the parent has one (recording `omitted_session_id: true` if originally omitted).
@@ -67,9 +72,9 @@ Readers loading an arbitrary ATIF file without relying on file extensions MUST d
 
 In ATIF v2.0, context compaction lives inside the trajectory via `Step.compaction: CompactionInfo`:
 
-1. When upgrading a chain of v1.x files linked by `continued_trajectory_ref`, concatenate the continuation segments into a **single trajectory** and renumber `step_id` contiguously `1..N`.
+1. When upgrading a chain of v1.x files linked by `continued_trajectory_ref`, concatenate the continuation segments into a **single trajectory** (dropping duplicate `is_copied_context` steps from subsequent segments) and renumber `step_id` contiguously `1..N`.
 2. Convert each handoff boundary step (`observation.results[].subagent_trajectory_ref`) into a `Step.compaction` step (`trigger: "subagent_handoff"`, `boundary: "replace"`, `step_id_start`, `step_id_end`, `compaction_trajectory_id`), preserving any multi-ref handoff metadata in `compaction.extensions["com.harborframework.v1"].subagent_trajectory_ref`.
-3. When upgrading a single v1 continuation file in isolation whose predecessor is unavailable, set `parent_trajectory_id` and `parent_reason: "continuation"`, and record `continued_trajectory_ref` in `extensions["com.harborframework.v1"].continued_trajectory_ref`.
+3. When upgrading a single v1 continuation file in isolation whose predecessor is unavailable, set `parent_trajectory_id` when known and `parent_reason: "continuation"`, and record `continued_trajectory_ref` in `extensions["com.harborframework.v1"].continued_trajectory_ref`.
 
 ### Embedded Subagents (`subagent_trajectories`)
 

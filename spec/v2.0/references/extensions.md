@@ -3,7 +3,7 @@ title: "ATIF v2.0 Official Extension Namespaces"
 description: "Normative schemas for standardized com.harborframework.* extension namespaces covering evaluation grading, RL rollouts, and v1.x round-trip compatibility."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "final"
+status: "draft"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 20
@@ -130,8 +130,11 @@ export interface HarborV1CompatExtension {
   extra?: Record<string, unknown>;
   tool_call_extra?: Record<string, unknown>;
   observation_extra?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 ```
+
+Converters MAY store additional lossless round-trip metadata keys under `com.harborframework.v1`.
 
 | Field | Type | Description |
 | :--- | :--- | :--- |

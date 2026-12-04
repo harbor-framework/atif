@@ -3,7 +3,7 @@ title: "ATIF v2.0 Canonical Actions Catalog"
 description: "Normative semantic action overlay catalog (Action.canonical) normalizing tool calls across agent harnesses."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "final"
+status: "draft"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 10

@@ -5,7 +5,7 @@ description: Agent Trajectory Interchange Format (ATIF v2.0) specification index
 
 # ATIF (Agent Trajectory Interchange Format)
 
-ATIF v2.0 is a unified NDJSON standard for AI agent interaction traces with two document modes sharing one `AtifRecord` envelope: append-only runtime **events** (`.atif-e.jsonl`, `document_type: "events"`) and consolidated **trajectories** (`.atif.jsonl` / `.atif.tar.zst`, `document_type: "trajectories"`).
+ATIF v2.0 (working draft) is a unified NDJSON standard for AI agent interaction traces with two document modes sharing one `AtifRecord` envelope: append-only runtime **events** (`.atif-e.jsonl`, `document_type: "events"`) and consolidated **trajectories** (`.atif.jsonl` / `.atif.tar.zst`, `document_type: "trajectories"`).
 Readers dispatch on line 1 `meta.document_type` (never filename alone), fold event streams deterministically into contiguous `1..N` steps via 3-phase consolidation, and validate lines against JSON Schema 2020-12.
 Every page on this site exposes a raw `.md` mirror (append `.md` or send `Accept: text/markdown`).
 
@@ -13,7 +13,7 @@ Every page on this site exposes a raw `.md` mirror (append `.md` or send `Accept
 
 | Resource | Location | Purpose |
 | :--- | :--- | :--- |
-| Core v2.0 Specification | [`/spec/v2.0/index.md`](/spec/v2.0/index.md) | Dual-mode NDJSON spec, lineage, actions, compaction, blobs |
+| Core v2.0 Specification (Working Draft) | [`/spec/v2.0/index.md`](/spec/v2.0/index.md) | Dual-mode NDJSON spec, lineage, actions, compaction, blobs |
 | Full Docs Bundle | [`/llms-full.txt`](https://atif.harborframework.com/llms-full.txt) | Complete Mintlify site concatenated in Markdown |
 | Canonical Actions | [`/spec/v2.0/references/canonical-actions.md`](/spec/v2.0/references/canonical-actions.md) | Normative semantic action overlay catalog (Action.canonical) normalizing tool calls across agent harnesses. |
 | Official Extensions | [`/spec/v2.0/references/extensions.md`](/spec/v2.0/references/extensions.md) | Normative schemas for standardized com.harborframework.* extension namespaces covering evaluation grading, RL rollouts, and v1.x round-trip compatibility. |
@@ -27,7 +27,7 @@ Every page on this site exposes a raw `.md` mirror (append `.md` or send `Accept
 | Warehouse DDL (`warehouse.sql`) | [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) | Machine-readable schema |
 | Reference Fixture (`session.atif-e.jsonl`) | [`session.atif-e.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif-e.jsonl) | Valid v2.0 NDJSON example |
 | Reference Fixture (`session.atif.jsonl`) | [`session.atif.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif.jsonl) | Valid v2.0 NDJSON example |
-| Legacy v1.8 Specification | [`/spec/v1.8/index.md`](/spec/v1.8/index.md) | Final ATIF v1.x single-document JSON spec |
+| Latest Finalized v1.8 Specification | [`/spec/v1.8/index.md`](/spec/v1.8/index.md) | Final ATIF v1.x single-document JSON spec |
 | v1.x to v2.0 Migration Guide | [`/guides/migrating-from-v1.md`](/guides/migrating-from-v1.md) | Practical upgrade path and breaking changes |
 | Master Changelog | [`/spec/changelog.md`](/spec/changelog.md) | Version timeline from v1.0 through v2.0 |
 

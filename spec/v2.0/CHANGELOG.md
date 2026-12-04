@@ -3,7 +3,7 @@ title: "ATIF v2.0 Changelog"
 description: "Summary of architectural changes, new features, and breaking changes from ATIF v1.8 to ATIF v2.0."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "final"
+status: "draft"
 release_date: "2026-11-25"
 doc_type: "changelog"
 order: 90
@@ -13,7 +13,7 @@ supersedes: "1.8"
 
 # ATIF v2.0 Changelog
 
-- **Status**: Final
+- **Status**: Draft
 - **Released**: 2026-11-25
 - **Schema Version**: `ATIF-v2.0`
 - **Supersedes**: [ATIF v1.8](../v1.8/SPEC.md)

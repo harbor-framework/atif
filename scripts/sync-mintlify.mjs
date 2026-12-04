@@ -402,12 +402,17 @@ function buildProjectionsSchemaAppendix(vDir) {
 }
 
 function buildSkillMd(versions, latest) {
-  const primary = latest ?? versions[0];
+  const primary =
+    (latest && latest.major >= 2 ? latest : versions.find((v) => v.major >= 2)) ??
+    latest ??
+    versions[0];
   const vDir = primary.dirName;
+  const isDraft = primary.role === 'draft';
   const legacy = versions.find((v) => v.role === 'legacy');
+  const finalizedFallback = !legacy && latest && latest.dirName !== vDir ? latest : null;
 
   const rows = [
-    `| Core ${vDir} Specification | [\`/spec/${vDir}/index.md\`](/spec/${vDir}/index.md) | Dual-mode NDJSON spec, lineage, actions, compaction, blobs |`,
+    `| Core ${vDir} Specification${isDraft ? ' (Working Draft)' : ''} | [\`/spec/${vDir}/index.md\`](/spec/${vDir}/index.md) | Dual-mode NDJSON spec, lineage, actions, compaction, blobs |`,
     `| Full Docs Bundle | [\`/llms-full.txt\`](https://atif.harborframework.com/llms-full.txt) | Complete Mintlify site concatenated in Markdown |`,
   ];
 
@@ -440,6 +445,10 @@ function buildSkillMd(versions, latest) {
     rows.push(
       `| Legacy ${legacy.dirName} Specification | [\`/spec/${legacy.dirName}/index.md\`](/spec/${legacy.dirName}/index.md) | Final ATIF v${legacy.major}.x single-document JSON spec |`
     );
+  } else if (finalizedFallback) {
+    rows.push(
+      `| Latest Finalized ${finalizedFallback.dirName} Specification | [\`/spec/${finalizedFallback.dirName}/index.md\`](/spec/${finalizedFallback.dirName}/index.md) | Final ATIF v${finalizedFallback.major}.x single-document JSON spec |`
+    );
   }
 
   rows.push(
@@ -455,7 +464,7 @@ function buildSkillMd(versions, latest) {
     '',
     '# ATIF (Agent Trajectory Interchange Format)',
     '',
-    `ATIF ${vDir} is a unified NDJSON standard for AI agent interaction traces with two document modes sharing one \`AtifRecord\` envelope: append-only runtime **events** (\`.atif-e.jsonl\`, \`document_type: "events"\`) and consolidated **trajectories** (\`.atif.jsonl\` / \`.atif.tar.zst\`, \`document_type: "trajectories"\`).`,
+    `ATIF ${vDir}${isDraft ? ' (working draft)' : ''} is a unified NDJSON standard for AI agent interaction traces with two document modes sharing one \`AtifRecord\` envelope: append-only runtime **events** (\`.atif-e.jsonl\`, \`document_type: "events"\`) and consolidated **trajectories** (\`.atif.jsonl\` / \`.atif.tar.zst\`, \`document_type: "trajectories"\`).`,
     'Readers dispatch on line 1 `meta.document_type` (never filename alone), fold event streams deterministically into contiguous `1..N` steps via 3-phase consolidation, and validate lines against JSON Schema 2020-12.',
     'Every page on this site exposes a raw `.md` mirror (append `.md` or send `Accept: text/markdown`).',
     '',
@@ -511,9 +520,34 @@ function buildDocsJson(versions, latest) {
       });
     }
 
+    if (!legacy && archived.length > 0) {
+      latestGroups.push({
+        group: 'Archived specifications',
+        pages: archived.map((v) => `spec/${v.dirName}/index`),
+      });
+    }
+
     const changelogPages = ['spec/changelog'];
     if (latest.changelogFile) changelogPages.push(`spec/${latest.dirName}/changelog`);
     if (legacy?.changelogFile) changelogPages.push(`spec/${legacy.dirName}/changelog`);
+
+    const changelogGroups = [
+      {
+        group: 'Releases',
+        pages: changelogPages,
+      },
+    ];
+    if (!legacy && archived.length > 0) {
+      const archivedChangelogs = archived
+        .filter((v) => v.changelogFile)
+        .map((v) => `spec/${v.dirName}/changelog`);
+      if (archivedChangelogs.length > 0) {
+        changelogGroups.push({
+          group: 'Archived changelogs',
+          pages: archivedChangelogs,
+        });
+      }
+    }
 
     navVersions.push({
       version: latest.dirName,
@@ -526,12 +560,7 @@ function buildDocsJson(versions, latest) {
         },
         {
           tab: 'Changelog',
-          groups: [
-            {
-              group: 'Releases',
-              pages: changelogPages,
-            },
-          ],
+          groups: changelogGroups,
         },
       ],
     });

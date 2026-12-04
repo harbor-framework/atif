@@ -8,7 +8,7 @@
     "Timestamp": {
       "type": "string",
       "format": "date-time",
-      "description": "RFC 3339 UTC timestamp string (e.g. '2026-10-30T18:00:00Z')."
+      "description": "RFC 3339 timestamp string with explicit timezone offset (writers SHOULD emit UTC 'Z', e.g. '2026-10-30T18:00:00Z'; readers MUST accept any valid RFC 3339 offset)."
     },
     "Sha256Urn": {
       "type": "string",
@@ -279,6 +279,11 @@
     "GranularTokenUsage": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": {
+        "cache_read_tokens": ["input_tokens"],
+        "cache_write_tokens": ["input_tokens"],
+        "reasoning_tokens": ["output_tokens"]
+      },
       "properties": {
         "model_name": { "type": "string" },
         "modality": { "$ref": "#/$defs/Modality" },
@@ -293,6 +298,11 @@
     "StepMetrics": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": {
+        "cache_read_tokens": ["input_tokens"],
+        "cache_write_tokens": ["input_tokens"],
+        "reasoning_tokens": ["output_tokens"]
+      },
       "properties": {
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
@@ -327,6 +337,11 @@
     "FinalMetrics": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": {
+        "total_cache_read_tokens": ["total_input_tokens"],
+        "total_cache_write_tokens": ["total_input_tokens"],
+        "total_reasoning_tokens": ["total_output_tokens"]
+      },
       "properties": {
         "total_input_tokens": { "type": "integer", "minimum": 0 },
         "total_output_tokens": { "type": "integer", "minimum": 0 },
