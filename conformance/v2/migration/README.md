@@ -1,6 +1,6 @@
 # ATIF v2.0 Migration Conformance Suite (`v2/migration/`)
 
-This suite defines language-agnostic golden vectors for lossless bidirectional migration between **ATIF v1.0–v1.8** (`input.json`) and **ATIF v2.0** (`expected.atif.jsonl`), anchored to [`spec/v2.0/references/v1-migration.md`](../../../spec/v2.0/references/v1-migration.md) and [`spec/v2.0/references/extensions.md`](../../../spec/v2.0/references/extensions.md).
+This suite defines language-agnostic golden vectors for lossless bidirectional migration between **ATIF v1.0–v1.8** (`input.json`) and **ATIF v2.0** (`expected.atif.jsonl`), anchored to [`spec/v2.0/references/v1-migration.md`](../../../spec/v2.0/references/v1-migration.md).
 
 ## Case Directory Layout
 
@@ -39,7 +39,7 @@ Aliases are evaluated in strict precedence order. Only non-negative signed 64-bi
 
 `HarborV1CompatExtension` is open (`[key: string]: unknown` / `extra="allow"`). The Semantic Conformance Comparator verifies all normative ATIF v2.0 fields and the 10 specification-defined keys in `extensions["com.harborframework.v1"]` strictly, while allowing converter-private round-trip keys outside those 10 keys to vary across SDKs — relying on `roundtrip: true` `downgrade_to_v1()` equivalence to prove lossless round-tripping. The tables below document both the 10 specification-defined keys and the additional reference keys used by the Python SDK's golden fixtures.
 
-### Specification-Defined Keys (`extensions.md`)
+### Specification-Defined Keys (`v1-migration.md`)
 
 | Key | Placement | Type | Purpose |
 | :--- | :--- | :--- | :--- |
