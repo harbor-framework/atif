@@ -42,7 +42,6 @@ from atif.hydration import (
     _CANONICAL_SEMANTIC_KEYS,
     _CONTENT_PART_PAYLOAD_KEYS,
     _KNOWN_CANONICAL_ACTION_TYPES,
-    MAX_CANONICAL_DEPTH,
     _deep_copy_model,
     _deep_copy_value,
     _hydrate_canonical_action,
@@ -554,96 +553,76 @@ def _merge_canonical_variant_struct(target: WireModel, incoming: WireModel) -> N
     _set_extra(target, incoming.model_extra)
 
 
-def _merge_canonical_action(root_target: CanonicalAction, root_incoming: CanonicalAction) -> None:
-    """Iteratively merge ``CanonicalAction`` payloads with positional ``multi.actions`` patching.
+def _merge_canonical_action(target: CanonicalAction, incoming: CanonicalAction) -> None:
+    """Merge ``incoming`` into ``target`` per ATIF v2.0 Phase 2 typed merge semantics.
 
-    When both ``target`` and ``incoming`` carry ``multi`` with non-empty ``actions`` arrays of
-    identical length (within :data:`MAX_CANONICAL_DEPTH`), elements are merged positionally so
-    ``CanonicalMultiActionPartial`` updates (e.g. adding ``exit_code: 0``) preserve prior
-    required variant fields. When ``incoming.multi.actions`` is ``None``, existing actions are
-    kept intact; when lengths differ (including explicit ``[]``), the array is replaced.
+    ``CanonicalMultiAction.actions`` is treated as an ordinary unkeyed array: when
+    ``incoming.multi.actions`` is non-null (including ``[]``), it replaces
+    ``target.multi.actions`` completely; when omitted (``None``), existing nested actions
+    are preserved untouched.
     """
-    stack: list[tuple[CanonicalAction, CanonicalAction, int]] = [(root_target, root_incoming, 0)]
+    _merge_scalars(target, incoming, ("reason",))
+    _merge_substruct(target, incoming, "mcp", _merge_mcp_provenance)
+    _merge_keyed_maps(target, incoming, ("extensions",))
 
-    while stack:
-        target, incoming, depth = stack.pop()
-        _merge_scalars(target, incoming, ("reason",))
-        _merge_substruct(target, incoming, "mcp", _merge_mcp_provenance)
-        _merge_keyed_maps(target, incoming, ("extensions",))
+    inc_variants = [key for key in _CANONICAL_SEMANTIC_KEYS if getattr(incoming, key) is not None]
+    cur_variants = [key for key in _CANONICAL_SEMANTIC_KEYS if getattr(target, key) is not None]
 
-        inc_variants = [
-            key for key in _CANONICAL_SEMANTIC_KEYS if getattr(incoming, key) is not None
-        ]
-        cur_variants = [key for key in _CANONICAL_SEMANTIC_KEYS if getattr(target, key) is not None]
-
-        if len(inc_variants) == 1:
-            inc_key = inc_variants[0]
-            inc_variant = getattr(incoming, inc_key)
-            if cur_variants == [inc_key]:
-                cur_variant = getattr(target, inc_key)
-                if inc_key == "multi":
-                    assert isinstance(cur_variant, CanonicalMultiAction)
-                    assert isinstance(inc_variant, CanonicalMultiAction)
-                    if inc_variant.actions is not None:
-                        if (
-                            cur_variant.actions is not None
-                            and len(cur_variant.actions) == len(inc_variant.actions)
-                            and len(inc_variant.actions) > 0
-                            and depth < MAX_CANONICAL_DEPTH
-                        ):
-                            for idx in range(len(inc_variant.actions) - 1, -1, -1):
-                                stack.append(
-                                    (cur_variant.actions[idx], inc_variant.actions[idx], depth + 1)
-                                )
-                        else:
-                            cur_variant.actions = [
-                                _deep_copy_model(item) for item in inc_variant.actions
-                            ]
-                            cur_variant.model_fields_set.add("actions")
-                    _set_extra(cur_variant, inc_variant.model_extra)
-                else:
-                    _merge_canonical_variant_struct(cur_variant, inc_variant)
-                if incoming.type is not None:
-                    target.type = incoming.type
-                    target.model_fields_set.add("type")
+    if len(inc_variants) == 1:
+        inc_key = inc_variants[0]
+        inc_variant = getattr(incoming, inc_key)
+        if cur_variants == [inc_key]:
+            cur_variant = getattr(target, inc_key)
+            if inc_key == "multi":
+                assert isinstance(cur_variant, CanonicalMultiAction)
+                assert isinstance(inc_variant, CanonicalMultiAction)
+                if inc_variant.actions is not None:
+                    cur_variant.actions = [_deep_copy_model(item) for item in inc_variant.actions]
+                    cur_variant.model_fields_set.add("actions")
+                _set_extra(cur_variant, inc_variant.model_extra)
             else:
-                for old_key in cur_variants:
-                    setattr(target, old_key, None)
-                    target.model_fields_set.discard(old_key)
-                setattr(target, inc_key, _deep_copy_model(inc_variant))
-                target.model_fields_set.add(inc_key)
-                if incoming.type is not None:
-                    target.type = incoming.type
-                    target.model_fields_set.add("type")
-                else:
-                    target.type = None
-                    target.model_fields_set.discard("type")
-        elif len(inc_variants) > 1:
+                _merge_canonical_variant_struct(cur_variant, inc_variant)
+            if incoming.type is not None:
+                target.type = incoming.type
+                target.model_fields_set.add("type")
+        else:
             for old_key in cur_variants:
                 setattr(target, old_key, None)
                 target.model_fields_set.discard(old_key)
-            for inc_key in inc_variants:
-                setattr(target, inc_key, _deep_copy_model(getattr(incoming, inc_key)))
-                target.model_fields_set.add(inc_key)
+            setattr(target, inc_key, _deep_copy_model(inc_variant))
+            target.model_fields_set.add(inc_key)
             if incoming.type is not None:
                 target.type = incoming.type
                 target.model_fields_set.add("type")
             else:
                 target.type = None
                 target.model_fields_set.discard("type")
+    elif len(inc_variants) > 1:
+        for old_key in cur_variants:
+            setattr(target, old_key, None)
+            target.model_fields_set.discard(old_key)
+        for inc_key in inc_variants:
+            setattr(target, inc_key, _deep_copy_model(getattr(incoming, inc_key)))
+            target.model_fields_set.add(inc_key)
+        if incoming.type is not None:
+            target.type = incoming.type
+            target.model_fields_set.add("type")
         else:
-            if incoming.type is not None:
-                if incoming.type not in _KNOWN_CANONICAL_ACTION_TYPES and incoming.model_extra:
-                    for old_key in cur_variants:
-                        setattr(target, old_key, None)
-                        target.model_fields_set.discard(old_key)
-                    target.type = incoming.type
-                    target.model_fields_set.add("type")
-                elif not cur_variants:
-                    target.type = incoming.type
-                    target.model_fields_set.add("type")
+            target.type = None
+            target.model_fields_set.discard("type")
+    else:
+        if incoming.type is not None:
+            if incoming.type not in _KNOWN_CANONICAL_ACTION_TYPES and incoming.model_extra:
+                for old_key in cur_variants:
+                    setattr(target, old_key, None)
+                    target.model_fields_set.discard(old_key)
+                target.type = incoming.type
+                target.model_fields_set.add("type")
+            elif not cur_variants:
+                target.type = incoming.type
+                target.model_fields_set.add("type")
 
-        _set_extra(target, incoming.model_extra)
+    _set_extra(target, incoming.model_extra)
 
 
 # ---------------------------------------------------------------------------
@@ -894,6 +873,8 @@ def _fork_fold_state(cp: _FoldCheckpoint, *, reset_fork_summary_fields: bool) ->
     if reset_fork_summary_fields:
         traj_patch.status = None
         traj_patch.model_fields_set.discard("status")
+        traj_patch.error = None
+        traj_patch.model_fields_set.discard("error")
         traj_patch.final_metrics = None
         traj_patch.model_fields_set.discard("final_metrics")
     return _FoldState(
@@ -2243,6 +2224,7 @@ class StreamConsolidator:
         used_trajectory_ids: set[str] = set(dags_order)
         branch_counters: dict[tuple[str, str], int] = {}
         displaced_descendants: dict[str, list[str]] = {}
+        folded_events_by_traj: dict[str, set[str]] = {}
 
         for tid in dags_order:
             dag = dags_by_id[tid]
@@ -2257,8 +2239,11 @@ class StreamConsolidator:
             branch_owner_of_event: dict[str, int] = {
                 norm.record.event.event_id: -1 for norm in trunk_path
             }
+            trunk_folded_events = folded_events_by_traj.setdefault(tid, set())
             for norm in trunk_path:
-                owner_of_event[norm.record.event.event_id] = tid
+                ev_id = norm.record.event.event_id
+                owner_of_event[ev_id] = tid
+                trunk_folded_events.add(ev_id)
 
             displaced_specs: list[tuple[str | None, list[_NormalizedEvent], str | None, int]] = []
             fork_event_ids: set[str] = set()
@@ -2414,8 +2399,11 @@ class StreamConsolidator:
                 branch_idx_to_tid[my_branch_idx] = child_tid
                 displaced_descendants.setdefault(tid, []).append(child_tid)
 
+                child_folded_events = folded_events_by_traj.setdefault(child_tid, set())
                 for item in suffix:
-                    owner_of_event[item.record.event.event_id] = child_tid
+                    ev_id = item.record.event.event_id
+                    owner_of_event[ev_id] = child_tid
+                    child_folded_events.add(ev_id)
 
                 has_pre_fork_steps = pre_fork_step_count > 0
                 last_pre_fork_step_id: int | None = (
@@ -2575,41 +2563,84 @@ class StreamConsolidator:
                     )
                 )
 
-        # Re-target explicit child trajectories whose spawning `parent_action_id` was
-        # displaced off the declared `parent_trajectory_id` trunk onto a displaced branch.
+        # Re-target explicit child trajectories whose spawning `parent_action_id` or
+        # `parent_event_id` was displaced off the declared `parent_trajectory_id` trunk
+        # onto a finalized displaced branch (e.g. `main#retry-1`).
         native_actions_by_traj: dict[str, set[str]] = {}
         all_actions_by_traj: dict[str, set[str]] = {}
+        native_events_by_traj: dict[str, set[str]] = {}
+        all_events_by_traj: dict[str, set[str]] = {}
         for _, tws in ranked_trajectories:
             native_acts: set[str] = set()
             all_acts: set[str] = set()
+            native_evs: set[str] = set()
+            all_evs: set[str] = set()
             for step in tws.steps:
+                is_native = step.original_trajectory_id is None
+                for eid in step.event_ids:
+                    all_evs.add(eid)
+                    if is_native:
+                        native_evs.add(eid)
                 for act in step.actions:
                     all_acts.add(act.action_id)
-                    if step.original_trajectory_id is None:
+                    if is_native:
                         native_acts.add(act.action_id)
+                    for eid in act.event_ids:
+                        all_evs.add(eid)
+                        if is_native:
+                            native_evs.add(eid)
             native_actions_by_traj[tws.trajectory_id] = native_acts
             all_actions_by_traj[tws.trajectory_id] = all_acts
+            native_events_by_traj[tws.trajectory_id] = native_evs
+            all_events_by_traj[tws.trajectory_id] = all_evs
 
         for _, tws in ranked_trajectories:
             if tws.trajectory_id not in explicit_traj_ids:
                 continue
             declared_parent = tws.trajectory.parent_trajectory_id
             parent_aid = tws.trajectory.parent_action_id
-            if declared_parent is None or parent_aid is None:
-                continue
-            if parent_aid in all_actions_by_traj.get(declared_parent, ()):
+            parent_eid = tws.trajectory.parent_event_id
+            if declared_parent is None or (parent_aid is None and parent_eid is None):
                 continue
             descendants = displaced_descendants.get(declared_parent, ())
+            if not descendants:
+                continue
+
             retargeted_owner: str | None = None
-            for cand_tid in descendants:
-                if parent_aid in native_actions_by_traj.get(cand_tid, ()):
-                    retargeted_owner = cand_tid
-                    break
-            if retargeted_owner is None:
+            action_owned_by_declared = parent_aid is not None and (
+                parent_aid in all_actions_by_traj.get(declared_parent, ())
+            )
+            if parent_aid is not None and not action_owned_by_declared:
                 for cand_tid in descendants:
-                    if parent_aid in all_actions_by_traj.get(cand_tid, ()):
+                    if parent_aid in native_actions_by_traj.get(cand_tid, ()):
                         retargeted_owner = cand_tid
                         break
+                if retargeted_owner is None:
+                    for cand_tid in descendants:
+                        if parent_aid in all_actions_by_traj.get(cand_tid, ()):
+                            retargeted_owner = cand_tid
+                            break
+
+            if retargeted_owner is None and not action_owned_by_declared and parent_eid is not None:
+                event_owned_by_declared = parent_eid in all_events_by_traj.get(
+                    declared_parent, ()
+                ) or parent_eid in folded_events_by_traj.get(declared_parent, ())
+                if not event_owned_by_declared:
+                    for cand_tid in descendants:
+                        if parent_eid in native_events_by_traj.get(cand_tid, ()):
+                            retargeted_owner = cand_tid
+                            break
+                    if retargeted_owner is None:
+                        for cand_tid in descendants:
+                            if parent_eid in all_events_by_traj.get(cand_tid, ()):
+                                retargeted_owner = cand_tid
+                                break
+                    if retargeted_owner is None:
+                        for cand_tid in descendants:
+                            if parent_eid in folded_events_by_traj.get(cand_tid, ()):
+                                retargeted_owner = cand_tid
+                                break
+
             if retargeted_owner is not None:
                 tws.trajectory.parent_trajectory_id = retargeted_owner
                 tws.trajectory.model_fields_set.add("parent_trajectory_id")

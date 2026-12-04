@@ -11,7 +11,9 @@ from tests.v2._conformance import (
     OPAQUE_OBJECT_KEYS,
     assert_trajectories_semantically_equal,
     compare_trajectories_documents,
+    optional_session_ids_for_events_input,
     optional_session_ids_for_trajectories_input,
+    pinned_trajectory_ids_for_events_input,
     semantic_value_equal,
 )
 
@@ -362,3 +364,261 @@ def test_real_mismatches_fail_semantic_comparator() -> None:
         assert_trajectories_semantically_equal(
             bad_opt_session, expected, optional_session_ids={"s1"}
         )
+
+
+def _replace_str_tree(obj: Any, old: str, new: str) -> Any:
+    if isinstance(obj, str):
+        return new if obj == old else obj
+    if isinstance(obj, list):
+        return [_replace_str_tree(x, old, new) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _replace_str_tree(v, old, new) for k, v in obj.items()}
+    return obj
+
+
+def test_alpha_equivalence_generated_branch_ids_and_inconsistent_pointers() -> None:
+    """Generated branch IDs match via 1-to-1 bijection while pinned IDs and pointers stay strict."""
+    expected = _base_doc()
+    # Add a grandchild, compaction ref, subagent ref, and extension referencing t1#retry-1.
+    expected[5]["trajectory"]["child_trajectory_ids"] = ["t1#retry-1#rewind-1"]
+    expected.extend(
+        [
+            {
+                "type": "trajectory",
+                "session_id": "s1",
+                "trajectory_id": "t1#retry-1#rewind-1",
+                "trajectory": {
+                    "parent_trajectory_id": "t1#retry-1",
+                    "parent_reason": "rewind",
+                    "parent_step_id": 2,
+                    "parent_steps_excluded": True,
+                    "ancestor_trajectory_ids": ["t1", "t1#retry-1"],
+                    "trajectory_depth": 2,
+                    "status": "completed",
+                    "step_count": 1,
+                    "first_step_id": 3,
+                    "agent": {"name": "demo"},
+                },
+            },
+            {
+                "type": "step",
+                "session_id": "s1",
+                "trajectory_id": "t1#retry-1#rewind-1",
+                "step": {
+                    "step_id": 3,
+                    "original_trajectory_id": "t1#retry-1",
+                    "source": "agent",
+                    "content": [{"type": "text", "text": "grandchild"}],
+                    "compaction": {
+                        "trigger": "subagent_handoff",
+                        "compaction_trajectory_id": "t1#retry-1",
+                    },
+                    "actions": [
+                        {
+                            "action_id": "sub1",
+                            "name": "delegate",
+                            "canonical": {
+                                "type": "subagent",
+                                "subagent": {"trajectory_id": "t1#retry-1"},
+                            },
+                        }
+                    ],
+                    "stop_reason": "completed",
+                },
+            },
+            {
+                "type": "extension",
+                "session_id": "s1",
+                "trajectory_id": "t1#retry-1",
+                "extension": {"namespace": "com.example.branch", "data": {"ok": True}},
+            },
+        ]
+    )
+    expected[0]["meta"]["manifest"]["trajectories"].append(
+        {
+            "type": "trajectory",
+            "session_id": "s1",
+            "trajectory_id": "t1#retry-1#rewind-1",
+            "trajectory": {
+                "parent_trajectory_id": "t1#retry-1",
+                "parent_reason": "rewind",
+                "parent_step_id": 2,
+                "parent_steps_excluded": True,
+                "agent": {"name": "demo"},
+                "status": "completed",
+                "step_count": 1,
+                "first_step_id": 3,
+            },
+        }
+    )
+
+    pinned = {"t1"}
+
+    # 1. Consistent rename of generated branch + grandchild everywhere PASSES.
+    renamed = _replace_str_tree(copy.deepcopy(expected), "t1#retry-1", "t1#branch-xyz")
+    renamed = _replace_str_tree(renamed, "t1#retry-1#rewind-1", "t1#branch-grandchild")
+    assert_trajectories_semantically_equal(renamed, expected, pinned_trajectory_ids=pinned)
+
+    # 2. Inconsistent pointer rename (child_trajectory_ids still holds old ID string!) FAILS.
+    inconsistent = copy.deepcopy(renamed)
+    inconsistent[2]["trajectory"]["child_trajectory_ids"] = ["t1#retry-1"]
+    errs = compare_trajectories_documents(inconsistent, expected, pinned_trajectory_ids=pinned)
+    assert errs
+
+    # 3. Inconsistent compaction_trajectory_id pointer FAILS.
+    bad_compaction = copy.deepcopy(renamed)
+    bad_compaction[10]["step"]["compaction"]["compaction_trajectory_id"] = "t1#retry-1"
+    errs = compare_trajectories_documents(bad_compaction, expected, pinned_trajectory_ids=pinned)
+    assert errs
+
+    # 4. Renaming an explicit pinned input trajectory_id ("t1" -> "t1-alt") FAILS.
+    renamed_pinned = _replace_str_tree(copy.deepcopy(expected), "t1", "t1-alt")
+    errs = compare_trajectories_documents(renamed_pinned, expected, pinned_trajectory_ids=pinned)
+    assert errs and any("pinned trajectory_ids mismatch" in e for e in errs)
+
+
+def test_alpha_equivalence_two_sibling_branches_swap_and_mismatch() -> None:
+    """Two generated branches with distinct steps match only under a consistent 1-to-1 bijection."""
+    expected: list[dict[str, Any]] = [
+        {
+            "type": "meta",
+            "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+        },
+        {
+            "type": "trajectory",
+            "trajectory_id": "t1",
+            "trajectory": {
+                "ancestor_trajectory_ids": [],
+                "child_trajectory_ids": ["t1#retry-1", "t1#retry-2"],
+                "trajectory_depth": 0,
+                "status": "completed",
+                "step_count": 1,
+                "first_step_id": 1,
+                "agent": {"name": "demo"},
+            },
+        },
+        {
+            "type": "step",
+            "trajectory_id": "t1",
+            "step": {
+                "step_id": 1,
+                "source": "user",
+                "content": [{"type": "text", "text": "go"}],
+            },
+        },
+        {
+            "type": "trajectory",
+            "trajectory_id": "t1#retry-1",
+            "trajectory": {
+                "parent_trajectory_id": "t1",
+                "parent_reason": "retry",
+                "parent_step_id": 1,
+                "parent_steps_excluded": True,
+                "ancestor_trajectory_ids": ["t1"],
+                "trajectory_depth": 1,
+                "status": "cancelled",
+                "step_count": 1,
+                "first_step_id": 2,
+                "agent": {"name": "demo"},
+            },
+        },
+        {
+            "type": "step",
+            "trajectory_id": "t1#retry-1",
+            "step": {
+                "step_id": 2,
+                "source": "agent",
+                "content": [{"type": "text", "text": "attempt A"}],
+                "stop_reason": "cancelled",
+            },
+        },
+        {
+            "type": "trajectory",
+            "trajectory_id": "t1#retry-2",
+            "trajectory": {
+                "parent_trajectory_id": "t1",
+                "parent_reason": "retry",
+                "parent_step_id": 1,
+                "parent_steps_excluded": True,
+                "ancestor_trajectory_ids": ["t1"],
+                "trajectory_depth": 1,
+                "status": "cancelled",
+                "step_count": 1,
+                "first_step_id": 2,
+                "agent": {"name": "demo"},
+            },
+        },
+        {
+            "type": "step",
+            "trajectory_id": "t1#retry-2",
+            "step": {
+                "step_id": 2,
+                "source": "agent",
+                "content": [{"type": "text", "text": "attempt B"}],
+                "stop_reason": "cancelled",
+            },
+        },
+    ]
+
+    # Consistent swap of the two generated IDs (retry-1 <-> retry-2) PASSES.
+    swapped = copy.deepcopy(expected)
+    swapped[1]["trajectory"]["child_trajectory_ids"] = ["t1#retry-2", "t1#retry-1"]
+    swapped[3]["trajectory_id"] = "t1#retry-2"
+    swapped[4]["trajectory_id"] = "t1#retry-2"
+    swapped[5]["trajectory_id"] = "t1#retry-1"
+    swapped[6]["trajectory_id"] = "t1#retry-1"
+    assert_trajectories_semantically_equal(swapped, expected, pinned_trajectory_ids={"t1"})
+
+    # Swapping step contents WITHOUT updating child_trajectory_ids FAILS.
+    mismatched_swap = copy.deepcopy(expected)
+    mismatched_swap[4]["step"]["content"][0]["text"] = "attempt B"
+    mismatched_swap[6]["step"]["content"][0]["text"] = "attempt A"
+    errs = compare_trajectories_documents(mismatched_swap, expected, pinned_trajectory_ids={"t1"})
+    assert errs
+
+
+def test_consolidation_optional_session_record_and_pinned_id_extraction() -> None:
+    """SessionRecord omission passes iff input events had no explicit {session} patch event."""
+    expected = _base_doc()
+    no_session = [r for r in copy.deepcopy(expected) if r["type"] != "session"]
+    no_session[0]["meta"]["manifest"].pop("sessions", None)
+
+    events_without_session_patch = [
+        {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+        {
+            "type": "event",
+            "session_id": "s1",
+            "trajectory_id": "t1",
+            "event": {
+                "event_id": "e1",
+                "timestamp": "2026-10-30T18:00:01Z",
+                "step": {"source": "user", "content": [{"text": "hello"}]},
+            },
+        },
+    ]
+    events_with_session_patch = [
+        *events_without_session_patch,
+        {
+            "type": "event",
+            "session_id": "s1",
+            "event": {
+                "event_id": "e0",
+                "timestamp": "2026-10-30T18:00:00Z",
+                "session": {"title": "explicit"},
+            },
+        },
+    ]
+
+    assert pinned_trajectory_ids_for_events_input(events_without_session_patch) == {"t1"}
+    opt_without = optional_session_ids_for_events_input(events_without_session_patch, expected)
+    opt_with = optional_session_ids_for_events_input(events_with_session_patch, expected)
+    assert opt_without == {"s1"}
+    assert opt_with == set()
+
+    assert_trajectories_semantically_equal(
+        no_session, expected, optional_session_ids=opt_without, pinned_trajectory_ids={"t1"}
+    )
+    errs = compare_trajectories_documents(
+        no_session, expected, optional_session_ids=opt_with, pinned_trajectory_ids={"t1"}
+    )
+    assert errs and any("missing required SessionRecord" in e for e in errs)
