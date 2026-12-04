@@ -1,0 +1,3 @@
+{
+  "description": "Late {action} event for an action_id declared on a displaced branch routes back to that branch without corrupting trunk, and Action.error implies sticky errored=true."
+}

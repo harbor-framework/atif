@@ -1,0 +1,6 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T10:00:00Z"}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T10:00:00Z","trajectory":{"agent":{"name":"my-agent"}}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T10:00:01Z","step":{"source":"user","content":[{"text":"Run slow check"}]}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T10:00:02Z","step":{"source":"agent","content":[{"type":"action","action_id":"call_slow"}],"actions":[{"action_id":"call_slow","name":"Bash","arguments":{"cmd":"sleep 5"}}],"stop_reason":"tools"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-3","branch":{"after_event_id":"ev-1","reason":"retry"},"timestamp":"2026-10-30T10:00:03Z","step":{"source":"agent","content":[{"text":"Skipping slow check."}],"stop_reason":"completed"}}}
+{"type":"event","trajectory_id":"traj-1","event":{"event_id":"ev-4","timestamp":"2026-10-30T10:00:04Z","action":{"action_id":"call_slow","output":[{"type":"text","text":"done"}],"error":{"code":"CANCELLED","message":"aborted after rewind"}}}}
