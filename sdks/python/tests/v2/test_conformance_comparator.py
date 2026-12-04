@@ -225,6 +225,10 @@ def test_semantic_value_primitives_floats_timestamps_and_opaque_keys() -> None:
         {"expire_time": "2026-10-30T18:00:01.001Z"},
         {"expire_time": "2026-10-30T18:00:01.000Z"},
     )
+    assert semantic_value_equal(
+        {"decision_time": "2026-10-30T13:00:01-05:00"},
+        {"decision_time": "2026-10-30T18:00:01Z"},
+    )
 
     # Absent optional empty array equals [] outside opaque keys, never inside opaque keys.
     assert semantic_value_equal({"ancestor_trajectory_ids": []}, {})

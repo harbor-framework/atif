@@ -756,11 +756,12 @@ def test_atif_v2_1_forward_compat_unknown_fields_records_and_interleaved_order()
     [
         ("completed", "completed"),
         ("cancelled", "cancelled"),
+        ("context_limit", "context_limit"),
+        ("max_tokens", "failed"),
         ("errored", "failed"),
         ("timed_out", "failed"),
         ("refused", "failed"),
         ("tools", "running"),
-        ("max_tokens", "running"),
         (None, "running"),
         ("custom_reason", "running"),
     ],
