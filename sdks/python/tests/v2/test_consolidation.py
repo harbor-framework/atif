@@ -31,11 +31,13 @@ from atif.v2.models import (
     ContentPartEvent,
     DocumentMeta,
     EnvironmentDefinition,
+    ErrorInfo,
     EventBranch,
     ExtensionPayload,
     FinalMetrics,
     McpServerDefinition,
     ModelMetadata,
+    Principal,
     ReasoningContent,
     SandboxConfig,
     Session,
@@ -1033,25 +1035,35 @@ def test_branch_ignored_on_session_and_trajectory_and_invalid_payloads() -> None
 
 
 def test_standalone_branch_alias_chain_and_metadata_only_displaced_branch_skipped() -> None:
-    """Standalone branch aliases resolve transitively (including root); metadata-only tips skip."""
+    """Standalone branch aliases resolve transitively (including root); non-step tips skip."""
+    future_ev = EventRecord(
+        trajectory_id="traj-1",
+        event=TrajectoryEvent.model_validate(
+            {
+                "event_id": "ev-future-only",
+                "timestamp": "2026-10-30T10:00:01Z",
+                "future_checkpoint": {"tag": "cp-1"},
+            }
+        ),
+    )
     records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.1", document_type="events")),
         _ev(
             "ev-0",
             "2026-10-30T10:00:00Z",
-            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+            trajectory=TrajectoryPatch(
+                agent=AgentMetadataPatch(name="a"),
+                title="shared-meta",
+            ),
         ),
-        # Metadata-only branch tip that gets displaced before any step -> must be skipped!
-        _ev(
-            "ev-meta-only",
-            "2026-10-30T10:00:01Z",
-            trajectory=TrajectoryPatch(title="discarded-meta"),
-        ),
+        # Non-execution unknown_minor tip displaced before any step -> must be skipped!
+        future_ev,
         _ev(
             "ev-rb-1",
             "2026-10-30T10:00:02Z",
-            branch=EventBranch(after_event_id="ev-0", reason="rewind"),
+            branch=EventBranch(reason="rewind"),
         ),
-        # Reference the standalone branch alias `ev-rb-1` directly!
+        # Reference the standalone branch alias `ev-rb-1` directly (resolves to root `None`).
         _ev(
             "ev-1",
             "2026-10-30T10:00:03Z",
@@ -1066,10 +1078,12 @@ def test_standalone_branch_alias_chain_and_metadata_only_displaced_branch_skippe
     ]
     out = consolidate(records)
     assert [t.trajectory_id for t in out.trajectories] == ["traj-1", "traj-1#rewind-1"]
-    assert out.trajectories[0].trajectory.title is None
+    # `{ trajectory }` patches accumulate off `prev` so base metadata is inherited by both.
+    assert out.trajectories[0].trajectory.title == "shared-meta"
+    assert out.trajectories[1].trajectory.title == "shared-meta"
     assert out.trajectories[0].steps[0].message_text == "v2"
     assert out.trajectories[1].steps[0].message_text == "v1"
-    assert out.trajectories[1].trajectory.parent_event_id == "ev-0"
+    assert out.trajectories[1].trajectory.parent_event_id is None
 
 
 def test_subagent_retry_branch_does_not_inherit_parent_action_id() -> None:
@@ -1335,10 +1349,24 @@ def test_r3_consecutive_compaction_boundaries_do_not_coalesce() -> None:
     assert steps[5].compaction.tokens_after == 120
 
 
-def test_delta_splice_when_branch_targets_non_step_trajectory_event() -> None:
-    """Forking at a post-Step-2 ``{trajectory}`` event sets ``parent_step_id=2`` for splicing."""
+def test_delta_splice_when_branch_targets_non_step_minor_event_and_rejects_trajectory_target() -> (
+    None
+):
+    """Forking at a post-Step-2 non-step ``ATIF-v2.1`` event sets ``parent_step_id=2``; targeting
+    a ``{trajectory}`` patch event warns with ``consolidation-unknown-branch-target``."""
+    non_step_minor = EventRecord(
+        trajectory_id="traj-1",
+        event=TrajectoryEvent.model_validate(
+            {
+                "event_id": "ev-3",
+                "timestamp": "2026-10-30T10:00:03Z",
+                "future_checkpoint": {"tags": ["checkpoint"]},
+            }
+        ),
+    )
     # Case A: Displaced child produces 0 emitted steps (no-op R9 on user-only prefix).
     records_zero: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(schema_version="ATIF-v2.1", document_type="events")),
         _ev(
             "ev-0",
             "2026-10-30T10:00:00Z",
@@ -1354,11 +1382,7 @@ def test_delta_splice_when_branch_targets_non_step_trajectory_event() -> None:
             "2026-10-30T10:00:02Z",
             step=StepEvent(source="user", content=[ContentPartEvent(text="u2")]),
         ),
-        _ev(
-            "ev-3",
-            "2026-10-30T10:00:03Z",
-            trajectory=TrajectoryPatch(tags=["checkpoint"]),
-        ),
+        non_step_minor,
         # No-op R9 (no prior agent step) -> suffix has a step event so branch is kept, 0 new steps.
         _ev(
             "ev-4",
@@ -1396,9 +1420,9 @@ def test_delta_splice_when_branch_targets_non_step_trajectory_event() -> None:
         _strip_step_provenance(s) for s in sc_child_zero.steps
     ]
 
-    # Case B: Displaced child produces a non-empty step after the `{trajectory}` fork anchor.
+    # Case B: Displaced child produces a non-empty step after the non-step fork anchor.
     records_nonempty: list[AtifRecord] = [
-        *records_zero[:4],
+        *records_zero[:5],
         _ev(
             "ev-4",
             "2026-10-30T10:00:04Z",
@@ -1408,7 +1432,7 @@ def test_delta_splice_when_branch_targets_non_step_trajectory_event() -> None:
                 stop_reason="cancelled",
             ),
         ),
-        records_zero[5],
+        records_zero[6],
     ]
     delta_ne = consolidate(records_nonempty, self_contained=False)
     sc_ne = consolidate(records_nonempty, self_contained=True)
@@ -1422,6 +1446,33 @@ def test_delta_splice_when_branch_targets_non_step_trajectory_event() -> None:
     assert [_strip_step_provenance(s) for s in spliced_ne] == [
         _strip_step_provenance(s) for s in sc_child_ne.steps
     ]
+
+    # Case C: Targeting a `{trajectory}` patch event warns and appends linearly.
+    traj_target_findings: list[Finding] = []
+    traj_target_out = consolidate(
+        [
+            _ev(
+                "ev-0",
+                "2026-10-30T10:00:00Z",
+                trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+            ),
+            _ev(
+                "ev-1",
+                "2026-10-30T10:00:01Z",
+                step=StepEvent(source="user", content=[ContentPartEvent(text="u1")]),
+            ),
+            _ev(
+                "ev-2",
+                "2026-10-30T10:00:02Z",
+                branch=EventBranch(after_event_id="ev-0", reason="rewind"),
+                step=StepEvent(source="user", content=[ContentPartEvent(text="u2")]),
+            ),
+        ],
+        on_finding=traj_target_findings.append,
+    )
+    assert [f.rule_id for f in traj_target_findings] == ["consolidation-unknown-branch-target"]
+    assert [t.trajectory_id for t in traj_target_out.trajectories] == ["traj-1"]
+    assert len(traj_target_out.trajectories[0].steps) == 2
 
 
 def test_noop_branch_targeting_current_head_creates_no_spurious_split() -> None:
@@ -1476,8 +1527,8 @@ def test_noop_branch_targeting_current_head_creates_no_spurious_split() -> None:
     assert [s.message_text for s in rewind.steps] == ["a1", "a2"]
 
 
-def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None:
-    """Displaced children exclude pre-fork ``status``, ``error``, and ``final_metrics``."""
+def test_displaced_child_ignores_trunk_outcome_fields_and_derives_own() -> None:
+    """``{trajectory}`` outcome fields (``status``, ``error``, ``final_metrics``) are trunk-only."""
     records: list[AtifRecord] = [
         _ev(
             "ev-0",
@@ -1485,7 +1536,7 @@ def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None
             trajectory=TrajectoryPatch(
                 agent=AgentMetadataPatch(name="a"),
                 status="running",
-                error="pre-fork transient error",
+                error=ErrorInfo(code="TRANSIENT", message="pre-fork transient error"),
                 final_metrics=FinalMetrics(total_steps=99, total_input_tokens=9999),
             ),
         ),
@@ -1494,7 +1545,7 @@ def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None
             "2026-10-30T10:00:01Z",
             step=StepEvent(source="user", content=[ContentPartEvent(text="go")]),
         ),
-        # Retry 1: no post-fork status/error/final_metrics -> derived status & metrics, error=None.
+        # Retry 1: derives `cancelled` and 50 tokens from its own step.
         _ev(
             "ev-2",
             "2026-10-30T10:00:02Z",
@@ -1505,14 +1556,14 @@ def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None
                 metrics=StepMetrics(input_tokens=50, output_tokens=5),
             ),
         ),
-        # Retry 2: explicit post-fork status, error, & final_metrics on suffix ARE honored.
+        # Retry 2: mid-stream `{trajectory}` outcome patch stays trunk-only; retry 2 still derives.
         _ev(
             "ev-3",
             "2026-10-30T10:00:03Z",
             branch=EventBranch(after_event_id="ev-1"),
             step=StepEvent(
                 source="agent",
-                content=[ContentPartEvent(text="failed try")],
+                content=[ContentPartEvent(text="cancelled try 2")],
                 stop_reason="cancelled",
             ),
         ),
@@ -1521,8 +1572,9 @@ def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None
             "2026-10-30T10:00:04Z",
             trajectory=TrajectoryPatch(
                 status="failed",
-                error="post-fork child failure",
-                final_metrics=FinalMetrics(total_steps=1, total_input_tokens=77),
+                error=ErrorInfo(code="BUDGET", message="exceeded"),
+                final_metrics=FinalMetrics(total_steps=2, total_input_tokens=77),
+                tags=["shared-tag"],
             ),
         ),
         _ev(
@@ -1539,22 +1591,27 @@ def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None
     out = consolidate(records)
     trunk = out.get_trajectory("traj-1")
     assert trunk is not None
-    assert trunk.trajectory.error == "pre-fork transient error"
+    assert trunk.trajectory.status == "failed"
+    assert trunk.trajectory.error == ErrorInfo(code="BUDGET", message="exceeded")
+    assert trunk.trajectory.final_metrics is not None
+    assert trunk.trajectory.final_metrics.total_input_tokens == 77
+    assert trunk.trajectory.tags == ["shared-tag"]
 
     retry1 = out.get_trajectory("traj-1#retry-1")
     assert retry1 is not None
     assert retry1.trajectory.status == "cancelled"
     assert retry1.trajectory.error is None
+    assert retry1.trajectory.tags == ["shared-tag"]
     assert retry1.trajectory.final_metrics is not None
     assert retry1.trajectory.final_metrics.total_steps == 1
     assert retry1.trajectory.final_metrics.total_input_tokens == 50
 
     retry2 = out.get_trajectory("traj-1#retry-2")
     assert retry2 is not None
-    assert retry2.trajectory.status == "failed"
-    assert retry2.trajectory.error == "post-fork child failure"
-    assert retry2.trajectory.final_metrics is not None
-    assert retry2.trajectory.final_metrics.total_input_tokens == 77
+    assert retry2.trajectory.status == "cancelled"
+    assert retry2.trajectory.error is None
+    assert retry2.trajectory.tags == ["shared-tag"]
+    assert retry2.trajectory.final_metrics is None
 
 
 def test_r9_new_response_id_and_observed_citations_or_error_open_new_step() -> None:
@@ -1715,8 +1772,9 @@ def test_fork_checkpoint_reuse_retry_heavy_benchmark_and_late_parent_updates(
 
     monkeypatch.setattr(cons_mod, "_fold_single_event", _counting_fold_single)
     doc = consolidate(records)
-    # 1 header + 800 shared + 20 retries + 1 final = 822 events visited ONCE (not 16,842!).
-    assert visit_count == 822
+    # 800 shared + 20 retries + 1 final = 821 events visited ONCE (`ev-0` `{trajectory}` is
+    # accumulated off-prev in Phase 1, not folded in Phase 2 — never 16,842!).
+    assert visit_count == 821
     assert len(doc.trajectories) == 21
     assert atif.validate_document(doc) == []
 
@@ -2028,3 +2086,254 @@ def test_explicit_event_linked_worker_retargets_to_displaced_branch() -> None:
         assert prefork_worker.trajectory.parent_step_id == 1
         assert prefork_worker.trajectory.ancestor_trajectory_ids == ["main"]
         assert prefork_worker.trajectory.trajectory_depth == 1
+
+
+def test_principal_and_error_info_merge_and_sticky_action_errored() -> None:
+    """``Principal``/``ErrorInfo`` merge cleanly; ``Action.error`` implies sticky ``errored``."""
+    records: list[AtifRecord] = [
+        EventRecord(
+            session_id="sess-1",
+            event=TrajectoryEvent(
+                event_id="s-0",
+                timestamp="2026-10-30T10:00:00Z",
+                session=SessionPatch(
+                    principal=Principal(identifier="alice", extensions={"com.example.a": {"v": 1}})
+                ),
+            ),
+        ),
+        EventRecord(
+            session_id="sess-1",
+            event=TrajectoryEvent(
+                event_id="s-1",
+                timestamp="2026-10-30T10:00:00Z",
+                session=SessionPatch(principal=Principal(extensions={"com.example.b": {"v": 2}})),
+            ),
+        ),
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(
+                agent=AgentMetadataPatch(name="a"),
+                principal=Principal(identifier="svc-bot"),
+                error=ErrorInfo(code="E_INIT"),
+            ),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(type="action", action_id="act-1")],
+                actions=[ActionEvent(action_id="act-1", name="Bash")],
+                error=ErrorInfo(code="E_STEP"),
+            ),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            session_id="sess-1",
+            action=ActionEvent(action_id="act-1", error=ErrorInfo(code="E_CMD")),
+        ),
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            session_id="sess-1",
+            action=ActionEvent(
+                action_id="act-1",
+                errored=False,
+                error=ErrorInfo(message="command failed"),
+            ),
+        ),
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(error=ErrorInfo(message="fatal")),
+        ),
+    ]
+    out = consolidate(records)
+    assert atif.validate_document(out) == []
+    assert out.sessions[0].session.principal == Principal(
+        identifier="alice",
+        extensions={"com.example.a": {"v": 1}, "com.example.b": {"v": 2}},
+    )
+    traj = out.trajectories[0]
+    assert traj.trajectory.principal == Principal(identifier="svc-bot")
+    assert traj.trajectory.error == ErrorInfo(code="E_INIT", message="fatal")
+    step = traj.steps[0]
+    assert step.error == ErrorInfo(code="E_STEP")
+    act = step.actions[0]
+    assert act.errored is True
+    assert act.error == ErrorInfo(code="E_CMD", message="command failed")
+
+
+def test_late_action_routes_to_owning_nested_displaced_branch() -> None:
+    """In nested branch-off-a-branch, a late ``{action}`` routes to the exact owning branch."""
+    records: list[AtifRecord] = [
+        _ev(
+            "ev-0",
+            "2026-10-30T10:00:00Z",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="a")),
+        ),
+        _ev(
+            "ev-1",
+            "2026-10-30T10:00:01Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="start")]),
+        ),
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(type="action", action_id="a1")],
+                actions=[ActionEvent(action_id="a1", name="Bash")],
+                stop_reason="tools",
+            ),
+        ),
+        _ev(
+            "ev-3",
+            "2026-10-30T10:00:03Z",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="follow-up on branch 1")]),
+        ),
+        # Branch 1 off `ev-2` displaces `ev-3` (which owns `ev-2` once `ev-1` is rewound below).
+        _ev(
+            "ev-4",
+            "2026-10-30T10:00:04Z",
+            branch=EventBranch(after_event_id="ev-2", reason="rewind"),
+            step=StepEvent(
+                source="user", content=[ContentPartEvent(text="alt follow-up on grandchild")]
+            ),
+        ),
+        # Branch 2 off `ev-1` displaces `ev-4` onto grandchild; trunk only keeps `[ev-1, ev-5]`.
+        _ev(
+            "ev-5",
+            "2026-10-30T10:00:05Z",
+            branch=EventBranch(after_event_id="ev-1", reason="rewind"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="clean trunk")],
+                stop_reason="completed",
+            ),
+        ),
+        # Late `{action}` for `a1` (declared in `ev-2`) must route to `traj-1#rewind-1`.
+        _ev(
+            "ev-6",
+            "2026-10-30T10:00:06Z",
+            action=ActionEvent(
+                action_id="a1",
+                output=[ContentPartEvent(type="text", text="late result")],
+            ),
+        ),
+    ]
+    out = consolidate(records)
+    assert atif.validate_document(out) == []
+    trunk = out.get_trajectory("traj-1")
+    branch1 = out.get_trajectory("traj-1#rewind-1")
+    grandchild = out.get_trajectory("traj-1#rewind-1#rewind-1")
+    assert trunk is not None and branch1 is not None and grandchild is not None
+    assert [s.step_id for s in trunk.steps] == [1, 2]
+    assert trunk.steps[1].message_text == "clean trunk"
+    # `branch1` owns `ev-2` and receives `ev-6` on `a1`.
+    b1_step2 = next(s for s in branch1.steps if s.step_id == 2)
+    assert b1_step2.actions[0].event_ids == ["ev-2", "ev-6"]
+    assert b1_step2.actions[0].output[0].text == "late result"
+    # `grandchild` forked at `ev-2` before `ev-6`, so its Step 2 stays fork-consistent (no `ev-6`).
+    gc_step2 = next(s for s in grandchild.steps if s.step_id == 2)
+    assert gc_step2.actions[0].event_ids == ["ev-2"]
+    assert gc_step2.actions[0].output == []
+
+
+def test_late_action_on_displaced_branch_with_retargeted_subagent() -> None:
+    """Late ``{action}`` on displaced spawning action routes to retry while worker retargets too."""
+    records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(document_type="events")),
+        _ev(
+            "m-0",
+            "2026-10-30T10:00:00Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="orchestrator")),
+        ),
+        _ev(
+            "m-1",
+            "2026-10-30T10:00:01Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="delegate")]),
+        ),
+        _ev(
+            "m-2",
+            "2026-10-30T10:00:02Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(action_id="spawn-1")],
+                actions=[ActionEvent(action_id="spawn-1", name="spawn_worker")],
+                stop_reason="tools",
+            ),
+        ),
+        _ev(
+            "w-0",
+            "2026-10-30T10:00:03Z",
+            trajectory_id="worker",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(
+                parent_trajectory_id="main",
+                parent_reason="subagent",
+                parent_action_id="spawn-1",
+                agent=AgentMetadataPatch(name="sub-worker"),
+            ),
+        ),
+        _ev(
+            "w-1",
+            "2026-10-30T10:00:04Z",
+            trajectory_id="worker",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="worker done")],
+                stop_reason="completed",
+            ),
+        ),
+        # Main rewinds past m-2, displacing spawn-1 into main#retry-1.
+        _ev(
+            "m-3",
+            "2026-10-30T10:00:05Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            branch=EventBranch(after_event_id="m-1", reason="retry"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="retried directly")],
+                stop_reason="completed",
+            ),
+        ),
+        # Late `{action}` for displaced spawn-1 arrives AFTER the rewind!
+        _ev(
+            "m-4",
+            "2026-10-30T10:00:06Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            action=ActionEvent(
+                action_id="spawn-1",
+                output=[ContentPartEvent(type="text", text="worker returned")],
+                error=ErrorInfo(code="ABORTED", message="superseded"),
+            ),
+        ),
+    ]
+    doc = consolidate(records)
+    assert atif.validate_document(doc) == []
+    main = doc.get_trajectory("main")
+    retry = doc.get_trajectory("main#retry-1")
+    worker = doc.get_trajectory("worker")
+    assert main is not None and retry is not None and worker is not None
+    assert [s.step_id for s in main.steps] == [1, 2]
+    assert retry.steps[0].actions[0].event_ids == ["m-2", "m-4"]
+    assert retry.steps[0].actions[0].errored is True
+    assert retry.steps[0].actions[0].error == ErrorInfo(code="ABORTED", message="superseded")
+    assert worker.trajectory.parent_trajectory_id == "main#retry-1"
+    assert worker.trajectory.parent_step_id == 2
+    assert retry.trajectory.child_trajectory_ids == ["worker"]

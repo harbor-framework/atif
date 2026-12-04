@@ -5,15 +5,18 @@ Transforms an append-only ATIF v2.x ``events`` stream into a consolidated, hydra
 
 - **Phase 1 (DAG linearization, dedup & path extraction):** Deduplicates repeated
   ``[trajectory_id, event_id]`` (and ``[session_id, event_id]`` for ``session`` events) with
-  first-seen-wins semantics, validates event envelopes/payloads, ignores disallowed
+  first-seen-wins semantics, validates event envelopes/payloads, accumulates off-``prev``
+  ``{ session }`` and ``{ trajectory }`` metadata patches per entity, ignores disallowed
   ``event.branch`` pairings on ``action``/``session``/``trajectory`` payloads with a warning,
-  resolves standalone ``branch`` aliases and unknown ``after_event_id`` fallbacks, and extracts
-  an independent root-to-leaf event path for every trunk and displaced tip.
+  resolves standalone ``branch`` aliases and unknown ``after_event_id`` fallbacks, routes late
+  ``{ action }`` updates for displaced actions back to their owning displaced branch tip, and
+  extracts an independent root-to-leaf event path for every trunk and displaced tip.
 - **Phase 2 (Pure 3-state turn FSM & typed merge operators):** Independently folds each path
-  through ``IDLE`` / ``GENERATING`` / ``OBSERVED`` using strict ``R1``–``R10`` precedence,
+  through ``IDLE`` / ``GENERATING`` / ``OBSERVED`` using strict ``R2``–``R10`` precedence,
   deterministic typed merge operators (preserving unknown ``ATIF-v2.x`` ``model_extra`` fields
   and honoring explicit ``[]`` clear-patches), ``ContentPart`` folding with non-folding guards,
-  sticky ``Action.errored``, ``ts_key`` verbatim timestamp selection, ``Step.metrics`` snapshot
+  sticky ``Action.errored`` (including implied ``errored=True`` when ``Action.error`` is set),
+  ``ts_key`` verbatim timestamp selection, ``Step.metrics`` snapshot
   replacement, conditional ``event.response_id`` → ``Step.metrics.response_id`` propagation,
   faithful emission of trajectories/actions missing required ``name`` fields (with ``ERROR``
   findings, never fabricating names), and Delta vs. Self-Contained prefix trimming.
@@ -68,9 +71,11 @@ from atif.v2.models import (
     ContentPartEvent,
     DocumentMeta,
     EnvironmentDefinition,
+    ErrorInfo,
     FinalMetrics,
     McpServerDefinition,
     ModelMetadata,
+    Principal,
     SandboxConfig,
     Session,
     SessionPatch,
@@ -492,8 +497,21 @@ def _merge_agent_patch(target: AgentMetadataPatch, incoming: AgentMetadataPatch)
     _set_extra(target, incoming.model_extra)
 
 
+def _merge_principal(target: Principal, incoming: Principal) -> None:
+    _merge_scalars(target, incoming, ("identifier",))
+    _merge_keyed_maps(target, incoming, ("extensions",))
+    _set_extra(target, incoming.model_extra)
+
+
+def _merge_error_info(target: ErrorInfo, incoming: ErrorInfo) -> None:
+    _merge_scalars(target, incoming, ("code", "message"))
+    _merge_keyed_maps(target, incoming, ("extensions",))
+    _set_extra(target, incoming.model_extra)
+
+
 def _merge_session_patch(target: Session, incoming: SessionPatch) -> None:
     _merge_scalars(target, incoming, ("title",))
+    _merge_substruct(target, incoming, "principal", _merge_principal)
     _merge_unkeyed_lists(target, incoming, ("tags",))
     _merge_substruct(target, incoming, "final_metrics", _merge_final_metrics)
     _merge_keyed_maps(target, incoming, ("extensions",))
@@ -513,16 +531,35 @@ def _merge_trajectory_patch(target: TrajectoryPatch, incoming: TrajectoryPatch) 
             "version",
             "title",
             "status",
-            "error",
             "notes",
         ),
     )
+    _merge_substruct(target, incoming, "principal", _merge_principal)
+    _merge_substruct(target, incoming, "error", _merge_error_info)
     _merge_substruct(target, incoming, "agent", _merge_agent_patch)
     _merge_keyed_definitions(target, incoming, "environments", _merge_environment_definition)
     _merge_substruct(target, incoming, "final_metrics", _merge_final_metrics)
     _merge_unkeyed_lists(target, incoming, ("tags",))
     _merge_keyed_maps(target, incoming, ("truncated_fields", "extensions"))
     _set_extra(target, incoming.model_extra)
+
+
+def _base_metadata_patch(full_patch: TrajectoryPatch) -> TrajectoryPatch:
+    """Return a copy of ``full_patch`` with trunk-only lineage and outcome fields cleared."""
+    copy = _deep_copy_model(full_patch)
+    for trunk_only in (
+        "parent_trajectory_id",
+        "parent_reason",
+        "parent_event_id",
+        "parent_action_id",
+        "parent_steps_excluded",
+        "status",
+        "error",
+        "final_metrics",
+    ):
+        setattr(copy, trunk_only, None)
+        copy.model_fields_set.discard(trunk_only)
+    return copy
 
 
 def _merge_mcp_provenance(target: CanonicalMcpProvenance, incoming: CanonicalMcpProvenance) -> None:
@@ -729,6 +766,11 @@ class _TrajectoryDag:
     aliases: dict[str, str | None] = field(default_factory=dict)
     seen_event_ids: set[str] = field(default_factory=set)
     displaced_tips: list[tuple[str, str | None]] = field(default_factory=list)
+    trajectory_patch: TrajectoryPatch = field(default_factory=TrajectoryPatch)
+    pre_step_header_event_ids: set[str] = field(default_factory=set)
+    has_execution_event: bool = False
+    trajectory_event_timestamps: list[str] = field(default_factory=list)
+    action_decl_event: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -755,7 +797,7 @@ class _StepDraft:
     content: list[ContentPart] = field(default_factory=list)
     actions: list[_ActionDraft] = field(default_factory=list)
     citations: list[Citation] = field(default_factory=list)
-    error: str | None = None
+    error: ErrorInfo | None = None
     stop_reason: str | None = None
     metrics: StepMetrics | None = None
     truncated_fields: dict[str, Any] | None = None
@@ -772,7 +814,6 @@ class _FoldState:
     current_step_idx: int | None = None
     actions_by_id: dict[str, int] = field(default_factory=dict)
     steps_by_response_id: dict[str, int] = field(default_factory=dict)
-    traj_patch: TrajectoryPatch = field(default_factory=TrajectoryPatch)
     header_event_ids: set[str] = field(default_factory=set)
     event_timestamps: list[str] = field(default_factory=list)
     shared_step_count: int = 0
@@ -789,7 +830,6 @@ class _FoldCheckpoint:
     current_step_idx: int | None
     actions_by_id: dict[str, int]
     steps_by_response_id: dict[str, int]
-    traj_patch: TrajectoryPatch
     header_event_ids: frozenset[str]
     event_timestamps: tuple[str, ...]
 
@@ -819,7 +859,7 @@ def _clone_step_draft(src: _StepDraft) -> _StepDraft:
         content=[_deep_copy_model(part) for part in src.content],
         actions=[_clone_action_draft(act) for act in src.actions],
         citations=[_deep_copy_model(c) for c in src.citations],
-        error=src.error,
+        error=_deep_copy_model(src.error) if src.error is not None else None,
         stop_reason=src.stop_reason,
         metrics=_deep_copy_model(src.metrics) if src.metrics is not None else None,
         truncated_fields=(
@@ -861,29 +901,19 @@ def _snapshot_fold_state(fs: _FoldState) -> _FoldCheckpoint:
         current_step_idx=fs.current_step_idx,
         actions_by_id=dict(fs.actions_by_id),
         steps_by_response_id=dict(fs.steps_by_response_id),
-        traj_patch=_deep_copy_model(fs.traj_patch),
         header_event_ids=frozenset(fs.header_event_ids),
         event_timestamps=tuple(fs.event_timestamps),
     )
 
 
-def _fork_fold_state(cp: _FoldCheckpoint, *, reset_fork_summary_fields: bool) -> _FoldState:
+def _fork_fold_state(cp: _FoldCheckpoint) -> _FoldState:
     """Initialize a fresh child :class:`_FoldState` starting from fork checkpoint ``cp``."""
-    traj_patch = _deep_copy_model(cp.traj_patch)
-    if reset_fork_summary_fields:
-        traj_patch.status = None
-        traj_patch.model_fields_set.discard("status")
-        traj_patch.error = None
-        traj_patch.model_fields_set.discard("error")
-        traj_patch.final_metrics = None
-        traj_patch.model_fields_set.discard("final_metrics")
     return _FoldState(
         turn_state=cp.turn_state,
         steps=list(cp.steps),
         current_step_idx=cp.current_step_idx,
         actions_by_id=dict(cp.actions_by_id),
         steps_by_response_id=dict(cp.steps_by_response_id),
-        traj_patch=traj_patch,
         header_event_ids=set(cp.header_event_ids),
         event_timestamps=list(cp.event_timestamps),
         shared_step_count=len(cp.steps),
@@ -923,13 +953,15 @@ def _merge_action_draft(
     )
 
     # Sticky `errored`: once True, never cleared back to False by a later event.
-    if incoming.errored is True:
+    # Presence of `incoming.error` implies sticky `errored = True`.
+    if incoming.errored is True or incoming.error is not None:
         draft.data.errored = True
         draft.data.model_fields_set.add("errored")
     elif incoming.errored is False and draft.data.errored is not True:
         draft.data.errored = False
         draft.data.model_fields_set.add("errored")
 
+    _merge_substruct(draft.data, incoming, "error", _merge_error_info)
     _merge_substruct(draft.data, incoming, "approval", _merge_approval_info)
     _merge_substruct(draft.data, incoming, "canonical", _merge_canonical_action)
     _merge_substruct(draft.data, incoming, "model", _merge_model_metadata)
@@ -1058,7 +1090,10 @@ def _merge_step_event_into_draft(
     if step_ev.agent_name is not None:
         draft.agent_name = step_ev.agent_name
     if step_ev.error is not None:
-        draft.error = step_ev.error
+        if draft.error is None:
+            draft.error = _deep_copy_model(step_ev.error)
+        else:
+            _merge_error_info(draft.error, step_ev.error)
     if step_ev.stop_reason is not None:
         draft.stop_reason = step_ev.stop_reason
 
@@ -1189,7 +1224,7 @@ def _fold_single_event(
     *,
     in_suffix: bool,
 ) -> None:
-    """Apply one normalized event to ``fs`` under strict ``R1``–``R10`` turn-FSM precedence."""
+    """Apply one normalized event to ``fs`` under strict ``R2``–``R10`` turn-FSM precedence."""
     ev = norm.record.event
     event_id = ev.event_id
     ts = ev.timestamp
@@ -1197,14 +1232,6 @@ def _fold_single_event(
     fs.event_timestamps.append(ts)
 
     if norm.payload_kind == "unknown_minor":
-        if not fs.steps:
-            fs.header_event_ids.add(event_id)
-        return
-
-    # R1: { trajectory }
-    if norm.payload_kind == "trajectory":
-        assert ev.trajectory is not None
-        _merge_trajectory_patch(fs.traj_patch, ev.trajectory)
         if not fs.steps:
             fs.header_event_ids.add(event_id)
         return
@@ -1446,6 +1473,7 @@ def _build_action(draft: _ActionDraft) -> tuple[Action, bool]:
         "task_id",
         "task_detached",
         "errored",
+        "error",
         "uri",
         "arguments",
         "approval",
@@ -1674,6 +1702,7 @@ def _build_trajectory(
     for name in (
         "version",
         "title",
+        "principal",
         "status",
         "error",
         "final_metrics",
@@ -1794,6 +1823,66 @@ def _reconstruct_path(
         curr = dag.prev[curr]
     chain.reverse()
     return chain
+
+
+def _is_ancestor(
+    dag: _TrajectoryDag,
+    candidate_id: str,
+    tip_id: str | None,
+) -> bool:
+    """Return ``True`` when ``candidate_id`` lies on ``tip_id``'s predecessor chain."""
+    curr = tip_id
+    while curr is not None:
+        if curr == candidate_id:
+            return True
+        curr = dag.prev[curr]
+    return False
+
+
+def _index_declared_actions(
+    dag: _TrajectoryDag,
+    event_id: str,
+    norm: _NormalizedEvent,
+) -> None:
+    """Record declaring ``event_id`` for each ``action_id`` in ``norm`` on the active branch."""
+    ev = norm.record.event
+    parent_id = dag.prev.get(event_id)
+    if norm.payload_kind == "step" and ev.step is not None:
+        for act in ev.step.actions:
+            if act.action_id:
+                existing = dag.action_decl_event.get(act.action_id)
+                if existing is None or not _is_ancestor(dag, existing, parent_id):
+                    dag.action_decl_event[act.action_id] = event_id
+    elif norm.payload_kind == "action" and ev.action is not None and ev.action.action_id:
+        existing = dag.action_decl_event.get(ev.action.action_id)
+        if existing is None or not _is_ancestor(dag, existing, parent_id):
+            dag.action_decl_event[ev.action.action_id] = event_id
+
+
+def _find_displaced_tip_for_event(
+    dag: _TrajectoryDag,
+    decl_id: str,
+) -> int | None:
+    """Return the index into ``dag.displaced_tips`` owning ``decl_id``, or ``None``.
+
+    Walks active trunk ancestors first, then displaced tips in chronological order
+    (matching Phase 2 ownership assignment) so nested branch-off-a-branch chains route
+    late action updates to the exact branch owning ``decl_id``.
+    """
+    visited: set[str] = set()
+    curr = dag.head
+    while curr is not None:
+        visited.add(curr)
+        curr = dag.prev[curr]
+
+    for idx, (leaf_id, _reason) in enumerate(dag.displaced_tips):
+        curr = leaf_id
+        while curr is not None and curr not in visited:
+            if curr == decl_id:
+                return idx
+            visited.add(curr)
+            curr = dag.prev[curr]
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2161,6 +2250,16 @@ class StreamConsolidator:
                 else:
                     has_effective_branch = True
 
+            # Trajectory metadata patches accumulate off `prev` per trajectory_id so root
+            # branches and all displaced children inherit shared metadata automatically.
+            if payload_kind == "trajectory":
+                assert ev.trajectory is not None
+                _merge_trajectory_patch(dag.trajectory_patch, ev.trajectory)
+                dag.trajectory_event_timestamps.append(ev.timestamp)
+                if not dag.has_execution_event:
+                    dag.pre_step_header_event_ids.add(ev.event_id)
+                continue
+
             norm = _NormalizedEvent(
                 line=line_no,
                 record=rec,
@@ -2201,6 +2300,9 @@ class StreamConsolidator:
                         dag.prev[ev.event_id] = dag.head
                         dag.nodes[ev.event_id] = norm
                         dag.head = ev.event_id
+                        if payload_kind in ("step", "action"):
+                            dag.has_execution_event = True
+                            _index_declared_actions(dag, ev.event_id, norm)
                 else:
                     if dag.head is not None and target_node != dag.head:
                         dag.displaced_tips.append((dag.head, ev.branch.reason))
@@ -2211,10 +2313,36 @@ class StreamConsolidator:
                         dag.prev[ev.event_id] = dag.head
                         dag.nodes[ev.event_id] = norm
                         dag.head = ev.event_id
+                        if payload_kind in ("step", "action"):
+                            dag.has_execution_event = True
+                            _index_declared_actions(dag, ev.event_id, norm)
+            elif payload_kind == "action":
+                assert ev.action is not None
+                dag.has_execution_event = True
+                decl_id = dag.action_decl_event.get(ev.action.action_id)
+                if decl_id is not None and not _is_ancestor(dag, decl_id, dag.head):
+                    tip_idx = _find_displaced_tip_for_event(dag, decl_id)
+                    if tip_idx is not None:
+                        old_leaf, old_reason = dag.displaced_tips[tip_idx]
+                        dag.prev[ev.event_id] = old_leaf
+                        dag.nodes[ev.event_id] = norm
+                        dag.displaced_tips[tip_idx] = (ev.event_id, old_reason)
+                    else:
+                        dag.prev[ev.event_id] = dag.head
+                        dag.nodes[ev.event_id] = norm
+                        dag.head = ev.event_id
+                else:
+                    dag.prev[ev.event_id] = dag.head
+                    dag.nodes[ev.event_id] = norm
+                    dag.head = ev.event_id
+                    _index_declared_actions(dag, ev.event_id, norm)
             else:
                 dag.prev[ev.event_id] = dag.head
                 dag.nodes[ev.event_id] = norm
                 dag.head = ev.event_id
+                if payload_kind == "step":
+                    dag.has_execution_event = True
+                    _index_declared_actions(dag, ev.event_id, norm)
 
         # ------------------------------------------------------------------
         # Phase 1 (cont.) & Phase 2: Path Extraction, DAG-Shared Fold & Trimming
@@ -2232,6 +2360,7 @@ class StreamConsolidator:
             full_steps_by_traj: dict[str, list[Step]] = {}
             step_drafts_by_traj: dict[str, list[_StepDraft]] = {}
             checkpoints: dict[str, _FoldCheckpoint] = {}
+            child_base_patch = _base_metadata_patch(dag.trajectory_patch)
 
             # 2a. Pre-pass topology discovery: identify all fork nodes & parent-child branch
             # relationships in O(events) so each event in the DAG is folded at most once.
@@ -2294,7 +2423,7 @@ class StreamConsolidator:
 
             _resolve_header_compaction_refs(
                 trunk_steps,
-                header_event_ids=trunk_state.header_event_ids,
+                header_event_ids=trunk_state.header_event_ids | dag.pre_step_header_event_ids,
                 aliases=dag.aliases,
             )
             full_steps_by_traj[tid] = trunk_steps
@@ -2303,13 +2432,14 @@ class StreamConsolidator:
 
             fallback_start: str | None = None
             fallback_end: str | None = None
-            if not trunk_steps and trunk_state.event_timestamps:
-                for ts in trunk_state.event_timestamps:
+            trunk_timestamps = [*dag.trajectory_event_timestamps, *trunk_state.event_timestamps]
+            if not trunk_steps and trunk_timestamps:
+                for ts in trunk_timestamps:
                     fallback_start = _min_ts(fallback_start, ts)
                     fallback_end = _max_ts(fallback_end, ts)
 
             trunk_traj, has_agent_name, agent_missing_path = _build_trajectory(
-                trunk_state.traj_patch,
+                dag.trajectory_patch,
                 is_displaced_child=False,
                 fallback_start_time=fallback_start,
                 fallback_end_time=fallback_end,
@@ -2365,7 +2495,7 @@ class StreamConsolidator:
                 if fork_event_id is not None:
                     fork_cp = checkpoints[fork_event_id]
                     pre_fork_step_count = len(fork_cp.steps)
-                    child_state = _fork_fold_state(fork_cp, reset_fork_summary_fields=True)
+                    child_state = _fork_fold_state(fork_cp)
                 else:
                     pre_fork_step_count = 0
                     child_state = _FoldState()
@@ -2420,6 +2550,7 @@ class StreamConsolidator:
                     _reason: str = parent_reason,
                     _cache: dict[int, tuple[Step, list[str]]] = built_cache,
                     _aliases: dict[str, str | None] = dag.aliases,
+                    _pre_headers: set[str] = dag.pre_step_header_event_ids,
                     _owners: dict[str, str] = owner_of_event,
                 ) -> tuple[Step, list[str]]:
                     cached = _cache.get(idx0)
@@ -2439,7 +2570,7 @@ class StreamConsolidator:
                     )
                     _resolve_header_compaction_refs(
                         (built,),
-                        header_event_ids=_state.header_event_ids,
+                        header_event_ids=_state.header_event_ids | _pre_headers,
                         aliases=_aliases,
                     )
                     res = (built, missing)
@@ -2507,7 +2638,7 @@ class StreamConsolidator:
                         child_fallback_end = _max_ts(child_fallback_end, ts)
 
                 child_traj, child_has_agent_name, child_agent_missing_path = _build_trajectory(
-                    child_state.traj_patch,
+                    child_base_patch,
                     is_displaced_child=True,
                     parent_trajectory_id=parent_tid,
                     parent_reason=parent_reason,
