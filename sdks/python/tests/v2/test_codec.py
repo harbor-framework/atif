@@ -1265,3 +1265,375 @@ def test_event_writer_validates_envelope_identifiers() -> None:
         ("e-sess", 1, None),
         ("e-step", 2, "t1"),
     ]
+
+
+@pytest.mark.parametrize("buffering", [-1, 0])
+@pytest.mark.parametrize("payload_len", [16, 700])
+def test_iter_records_yields_immediately_on_open_gzip_pipe(
+    buffering: int, payload_len: int
+) -> None:
+    """Flushed gzip EventWriter records yield immediately over an open pipe while producer idles."""
+    r_fd, w_fd = os.pipe()
+    ev1 = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="ev-1",
+            seq=1,
+            timestamp="2026-10-30T10:00:01Z",
+            step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text="x" * payload_len)]),
+        ),
+    )
+    ev2 = v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id="ev-2",
+            seq=2,
+            timestamp="2026-10-30T10:00:02Z",
+            step=v2.StepEvent(source="agent", content=[v2.ContentPartEvent(text="ok")]),
+        ),
+    )
+
+    rf = os.fdopen(r_fd, "rb", buffering=buffering)
+    wf = os.fdopen(w_fd, "wb", buffering=0)
+    writer = atif.EventWriter(wf, compress="gzip")
+    try:
+        writer.write(ev1)
+        it = atif.iter_records(rf)
+
+        batch1: list[v2.AtifRecord] = []
+        err1: list[BaseException] = []
+
+        def _pull_two() -> None:
+            try:
+                batch1.append(next(it))
+                batch1.append(next(it))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                err1.append(exc)
+
+        t1 = threading.Thread(target=_pull_two, daemon=True)
+        t1.start()
+        t1.join(timeout=2.0)
+        assert not t1.is_alive(), "iter_records() blocked on open gzip pipe after flushed event"
+        assert not err1
+        assert len(batch1) == 2
+        assert isinstance(batch1[0], v2.MetaRecord)
+        assert isinstance(batch1[1], v2.EventRecord)
+        assert batch1[1].event.event_id == "ev-1"
+
+        # Producer writes a second gzip-flushed event and stays open/idle again.
+        writer.write(ev2)
+        batch2: list[v2.AtifRecord] = []
+        err2: list[BaseException] = []
+
+        def _pull_one() -> None:
+            try:
+                batch2.append(next(it))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                err2.append(exc)
+
+        t2 = threading.Thread(target=_pull_one, daemon=True)
+        t2.start()
+        t2.join(timeout=2.0)
+        assert not t2.is_alive(), "iter_records() blocked on second gzip-flushed event"
+        assert not err2
+        assert len(batch2) == 1
+        assert isinstance(batch2[0], v2.EventRecord)
+        assert batch2[0].event.event_id == "ev-2"
+
+        writer.close()
+        wf.close()
+        assert list(it) == []
+    finally:
+        writer.close()
+        if not wf.closed:
+            wf.close()
+        rf.close()
+
+
+def test_event_writer_gzip_append_verifies_header_and_newline(tmp_path: Path) -> None:
+    """Gzip append verifies line-1 meta and trailing newline before writing a new member."""
+    # Complete JSON for e2 with NO trailing newline inside a valid gzip file.
+    no_nl_gz = tmp_path / "no-newline.atif-e.jsonl.gz"
+    raw_no_nl = _META_EVENTS + _EV1 + _EV2.rstrip(b"\n")
+    no_nl_bytes = gzip.compress(raw_no_nl, mtime=0)
+    no_nl_gz.write_bytes(no_nl_bytes)
+
+    with pytest.raises(ValueError, match="shard"):
+        atif.EventWriter(no_nl_gz)
+    # Original file remains untouched and still decodes as e1, e2.
+    assert no_nl_gz.read_bytes() == no_nl_bytes
+    loaded = atif.load(no_nl_gz)
+    assert isinstance(loaded, v2.AtifEventsDocument)
+    assert [e.event.event_id for e in loaded.events] == ["ev-1", "ev-2"]
+
+    # Truncated gzip member raises ValueError advising shard rotation without mutating file.
+    trunc_gz = tmp_path / "truncated.atif-e.jsonl.gz"
+    trunc_bytes = gzip.compress(_META_EVENTS + _EV1, mtime=0)[:-8]
+    trunc_gz.write_bytes(trunc_bytes)
+    with pytest.raises(ValueError, match="shard"):
+        atif.EventWriter(trunc_gz)
+    assert trunc_gz.read_bytes() == trunc_bytes
+
+    # Conflicting schema_version on existing v2.0 .gz raises AtifDecodeError without mutating file.
+    v20_gz = tmp_path / "v20.atif-e.jsonl.gz"
+    v20_bytes = gzip.compress(_META_EVENTS + _EV1, mtime=0)
+    v20_gz.write_bytes(v20_bytes)
+    with pytest.raises(atif.AtifDecodeError, match="schema_version"):
+        atif.EventWriter(v20_gz, schema_version="ATIF-v2.1")
+    assert v20_gz.read_bytes() == v20_bytes
+
+    # Existing trajectories .gz raises AtifDecodeError.
+    traj_gz = tmp_path / "traj.atif.jsonl.gz"
+    traj_gz.write_bytes(gzip.compress(_META_TRAJ, mtime=0))
+    with pytest.raises(atif.AtifDecodeError, match="document_type"):
+        atif.EventWriter(traj_gz)
+
+
+@pytest.mark.parametrize("suffix", [".atif-e.jsonl", ".atif-e.jsonl.gz"])
+def test_event_writer_auto_seq_continues_on_reopen(tmp_path: Path, suffix: str) -> None:
+    """Reopening EventWriter(path, auto_seq=True) resumes monotonically from prior max seq."""
+
+    def _ev(eid: str) -> v2.EventRecord:
+        return v2.EventRecord(
+            trajectory_id="t1",
+            event=v2.TrajectoryEvent(
+                event_id=eid,
+                timestamp="2026-10-30T10:00:01Z",
+                step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text=eid)]),
+            ),
+        )
+
+    path = tmp_path / f"run{suffix}"
+    with atif.EventWriter(path, auto_seq=True) as w1:
+        w1.write(_ev("e1"))
+        w1.write(_ev("e2"))
+
+    # Reopen in default mode="a" with auto_seq=True -> continues at seq=3.
+    with atif.EventWriter(path, auto_seq=True) as w2:
+        w2.write(_ev("e3"))
+
+    # Third reopen with explicit start_seq > recovered_max_seq -> jumps to seq=10.
+    with atif.EventWriter(path, auto_seq=True, start_seq=10) as w3:
+        w3.write(_ev("e4"))
+
+    # Explicit start_seq <= recovered_max_seq raises ValueError without modifying the file.
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="start_seq"):
+        atif.EventWriter(path, auto_seq=True, start_seq=10)
+    assert path.read_bytes() == before
+
+    doc = atif.load(path)
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [(e.event.event_id, e.event.seq) for e in doc.events] == [
+        ("e1", 1),
+        ("e2", 2),
+        ("e3", 3),
+        ("e4", 10),
+    ]
+
+
+def test_event_writer_auto_seq_unreadable_append_stream_requires_start_seq(tmp_path: Path) -> None:
+    """Unreadable append streams require start_seq when auto_seq=True; invalid start_seq fails."""
+
+    def _ev(eid: str) -> v2.EventRecord:
+        return v2.EventRecord(
+            trajectory_id="t1",
+            event=v2.TrajectoryEvent(
+                event_id=eid,
+                timestamp="2026-10-30T10:00:01Z",
+                step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text=eid)]),
+            ),
+        )
+
+    for bad_start in (0, -5, True):
+        with pytest.raises(ValueError, match="start_seq"):
+            atif.EventWriter(io.BytesIO(), auto_seq=True, start_seq=bad_start)
+
+    path = tmp_path / "ab-auto-seq.atif-e.jsonl"
+    with atif.EventWriter(path, auto_seq=True) as w1:
+        w1.write(_ev("e1"))
+        w1.write(_ev("e2"))
+
+    # Opening an unreadable "ab" stream without start_seq raises ValueError.
+    with path.open("ab") as fh, pytest.raises(ValueError, match="start_seq"):
+        atif.EventWriter(fh, auto_seq=True)
+
+    # Providing start_seq=3 succeeds and yields strictly monotonic [1, 2, 3].
+    with path.open("ab") as fh, atif.EventWriter(fh, auto_seq=True, start_seq=3) as w2:
+        w2.write(_ev("e3"))
+
+    doc = atif.load(path)
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [(e.event.event_id, e.event.seq) for e in doc.events] == [
+        ("e1", 1),
+        ("e2", 2),
+        ("e3", 3),
+    ]
+
+
+def _make_seqless_event(eid: str, text: str | None = None) -> v2.EventRecord:
+    return v2.EventRecord(
+        trajectory_id="t1",
+        event=v2.TrajectoryEvent(
+            event_id=eid,
+            timestamp="2026-10-30T10:00:01Z",
+            step=v2.StepEvent(source="user", content=[v2.ContentPartEvent(text=text or eid)]),
+        ),
+    )
+
+
+def _assert_events_123(data: bytes | Path) -> None:
+    findings: list[atif.Finding] = []
+    doc = (
+        atif.load(data, on_finding=findings.append)
+        if isinstance(data, Path)
+        else atif.loads(data, on_finding=findings.append)
+    )
+    assert isinstance(doc, v2.AtifEventsDocument)
+    assert [(e.event.event_id, e.event.seq) for e in doc.events] == [
+        ("e1", 1),
+        ("e2", 2),
+        ("e3", 3),
+    ]
+    assert findings == []
+    records = list(atif.iter_records(data if isinstance(data, Path) else io.BytesIO(data)))
+    assert sum(isinstance(r, v2.MetaRecord) for r in records) == 1
+
+
+def test_event_writer_append_seekable_streams_mid_file_and_start(tmp_path: Path) -> None:
+    """Readable+seekable streams in mode='a' inspect through EOF and append at EOF."""
+    # 1. r+b positioned mid-file after reading header.
+    rb_mid = tmp_path / "rb-mid.atif-e.jsonl"
+    with atif.EventWriter(rb_mid, auto_seq=True) as w:
+        w.write(_make_seqless_event("e1"))
+        w.write(_make_seqless_event("e2"))
+    with rb_mid.open("r+b") as fh:
+        assert fh.readline()
+        with atif.EventWriter(fh, mode="a", auto_seq=True) as w:
+            w.write(_make_seqless_event("e3"))
+    _assert_events_123(rb_mid)
+
+    # 2. r+b positioned at byte 0 on a non-empty file.
+    rb_zero = tmp_path / "rb-zero.atif-e.jsonl"
+    with atif.EventWriter(rb_zero, auto_seq=True) as w:
+        w.write(_make_seqless_event("e1"))
+        w.write(_make_seqless_event("e2"))
+    with rb_zero.open("r+b") as fh:
+        assert fh.tell() == 0
+        with atif.EventWriter(fh, mode="a", auto_seq=True) as w:
+            w.write(_make_seqless_event("e3"))
+    _assert_events_123(rb_zero)
+
+    # 3. a+b positioned mid-file after reading header.
+    ab_mid = tmp_path / "ab-mid.atif-e.jsonl"
+    with atif.EventWriter(ab_mid, auto_seq=True) as w:
+        w.write(_make_seqless_event("e1"))
+        w.write(_make_seqless_event("e2"))
+    with ab_mid.open("a+b") as fh:
+        fh.seek(0)
+        assert fh.readline()
+        with atif.EventWriter(fh, mode="a", auto_seq=True) as w:
+            w.write(_make_seqless_event("e3"))
+    _assert_events_123(ab_mid)
+
+    # 4. Gzip r+b positioned mid-file.
+    gz_mid = tmp_path / "gz-mid.atif-e.jsonl.gz"
+    with atif.EventWriter(gz_mid, auto_seq=True) as w:
+        w.write(_make_seqless_event("e1"))
+        w.write(_make_seqless_event("e2"))
+    with gz_mid.open("r+b") as fh:
+        assert len(fh.read(12)) == 12
+        with atif.EventWriter(fh, mode="a", auto_seq=True, compress="gzip") as w:
+            w.write(_make_seqless_event("e3"))
+    _assert_events_123(gz_mid)
+
+    # 5. BytesIO, StringIO, and text r+ file (mid-file and at offset 0).
+    seed_buf = io.BytesIO()
+    with atif.EventWriter(seed_buf, auto_seq=True) as w:
+        w.write(_make_seqless_event("e1", "héllo"))
+        w.write(_make_seqless_event("e2"))
+    seed_bytes = seed_buf.getvalue()
+    seed_text = seed_bytes.decode("utf-8")
+
+    for seek_mid in (True, False):
+        bio = io.BytesIO(seed_bytes)
+        if seek_mid:
+            assert bio.readline()
+        else:
+            bio.seek(0)
+        with atif.EventWriter(bio, mode="a", auto_seq=True) as w:
+            w.write(_make_seqless_event("e3"))
+        _assert_events_123(bio.getvalue())
+
+        sio = io.StringIO(seed_text)
+        if seek_mid:
+            assert sio.readline()
+        else:
+            sio.seek(0)
+        with atif.EventWriter(sio, mode="a", auto_seq=True) as w:
+            w.write(_make_seqless_event("e3"))
+        _assert_events_123(sio.getvalue().encode("utf-8"))
+
+        txt_path = tmp_path / f"text-{'mid' if seek_mid else 'zero'}.atif-e.jsonl"
+        txt_path.write_text(seed_text, encoding="utf-8")
+        with txt_path.open("r+", encoding="utf-8") as tfh:
+            if seek_mid:
+                assert tfh.readline()
+            else:
+                assert tfh.tell() == 0
+            with atif.EventWriter(tfh, mode="a", auto_seq=True) as w:
+                w.write(_make_seqless_event("e3"))
+        _assert_events_123(txt_path)
+
+    # Empty r+b and r+ streams stay at 0 and emit line-1 meta cleanly.
+    empty_bin = tmp_path / "empty.atif-e.jsonl"
+    empty_bin.write_bytes(b"")
+    with empty_bin.open("r+b") as fh, atif.EventWriter(fh, mode="a", auto_seq=True) as w:
+        w.write(_make_seqless_event("e1"))
+        w.write(_make_seqless_event("e2"))
+        w.write(_make_seqless_event("e3"))
+    _assert_events_123(empty_bin)
+
+
+def test_event_writer_append_seekable_stream_error_restores_cursor(tmp_path: Path) -> None:
+    """Failed inspection or invalid start_seq on a mid-file stream preserves bytes and tell()."""
+    # Invalid header (wrong schema_version).
+    bad_hdr = tmp_path / "bad-hdr.atif-e.jsonl"
+    bad_hdr_bytes = _META_EVENTS + _EV1 + _EV2
+    bad_hdr.write_bytes(bad_hdr_bytes)
+    with bad_hdr.open("r+b") as fh:
+        fh.readline()
+        saved = fh.tell()
+        with pytest.raises(atif.AtifDecodeError, match="schema_version"):
+            atif.EventWriter(fh, mode="a", schema_version="ATIF-v2.1")
+        assert fh.tell() == saved
+    assert bad_hdr.read_bytes() == bad_hdr_bytes
+
+    # Missing trailing newline after saved_pos.
+    no_nl = tmp_path / "no-nl.atif-e.jsonl"
+    no_nl_bytes = _META_EVENTS + _EV1 + _EV2.rstrip(b"\n")
+    no_nl.write_bytes(no_nl_bytes)
+    with no_nl.open("r+b") as fh:
+        fh.readline()
+        saved = fh.tell()
+        with pytest.raises(ValueError, match="shard"):
+            atif.EventWriter(fh, mode="a", auto_seq=True)
+        assert fh.tell() == saved
+    assert no_nl.read_bytes() == no_nl_bytes
+
+    # start_seq <= recovered_max_seq (found after saved_pos) restores cursor on binary and text.
+    with bad_hdr.open("r+b") as fh:
+        fh.readline()
+        saved = fh.tell()
+        with pytest.raises(ValueError, match="start_seq"):
+            atif.EventWriter(fh, mode="a", auto_seq=True, start_seq=2)
+        assert fh.tell() == saved
+    assert bad_hdr.read_bytes() == bad_hdr_bytes
+
+    with bad_hdr.open("r+", encoding="utf-8") as tfh:
+        tfh.readline()
+        saved_cookie = tfh.tell()
+        with pytest.raises(ValueError, match="start_seq"):
+            atif.EventWriter(tfh, mode="a", auto_seq=True, start_seq=2)
+        assert tfh.tell() == saved_cookie
+    assert bad_hdr.read_bytes() == bad_hdr_bytes
