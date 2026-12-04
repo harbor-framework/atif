@@ -2426,3 +2426,561 @@ def test_canonical_multi_partial_actions_require_full_variant_fields() -> None:
         ]
     )
     assert validate_bytes(good_event) == []
+
+
+def test_principal_and_error_info_validation() -> None:
+    """Principal and structured ErrorInfo validate across trajectories and events."""
+    good_traj = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "session",
+                "session_id": "s1",
+                "session": {
+                    "principal": {
+                        "identifier": "usr_1",
+                        "extensions": {"com.example.auth": {"org": "acme"}},
+                    },
+                },
+            },
+            {
+                "type": "trajectory",
+                "session_id": "s1",
+                "trajectory_id": "t1",
+                "trajectory": {
+                    "agent": {"name": "a", "version": "1"},
+                    "principal": {"identifier": "svc_ci"},
+                    "error": {"code": "RATE_LIMIT", "message": "429"},
+                    "step_count": 1,
+                },
+            },
+            {
+                "type": "step",
+                "session_id": "s1",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 1,
+                    "source": "agent",
+                    "error": {"message": "partial timeout"},
+                    "actions": [
+                        {
+                            "action_id": "a1",
+                            "name": "bash",
+                            "errored": True,
+                            "error": {
+                                "code": "EXIT_1",
+                                "message": "boom",
+                                "extensions": {"com.example.err": {"retryable": True}},
+                            },
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+    assert validate_bytes(good_traj) == []
+
+    bad_legacy_error = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {
+                    "agent": {"name": "a", "version": "1"},
+                    "error": "legacy string error",
+                    "step_count": 1,
+                },
+            },
+            {
+                "type": "step",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 1,
+                    "source": "agent",
+                    "error": "legacy step error",
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(bad_legacy_error)
+    assert [(f.line, f.rule_id, f.field_path, f.severity) for f in findings] == [
+        (2, "schema-violation", "trajectory.error", Severity.ERROR),
+        (3, "schema-violation", "step.error", Severity.ERROR),
+    ]
+
+
+def test_output_content_part_and_blob_target_validation() -> None:
+    """Action.output excludes action parts, allows v2.1 compat, and checks BlobReference targets."""
+    bad_output_event = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "action": {
+                        "action_id": "a1",
+                        "output": [{"type": "action", "action_id": "a2"}],
+                    },
+                },
+            },
+        ]
+    )
+    findings = validate_bytes(bad_output_event)
+    assert any(
+        f.rule_id == "invalid-content-part" and f.severity == Severity.ERROR for f in findings
+    )
+
+    v21_output = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.1", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "a", "version": "1"}, "step_count": 1},
+            },
+            {
+                "type": "step",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 1,
+                    "source": "agent",
+                    "actions": [
+                        {
+                            "action_id": "a1",
+                            "name": "render",
+                            "output": [{"type": "chart", "chart_spec": {"v": 1}}],
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+    v21_findings = validate_bytes(v21_output)
+    assert v21_findings and all(f.severity == Severity.INFO for f in v21_findings)
+
+    bad_media_source = _dump_ndjson(
+        [
+            {
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+            },
+            {
+                "type": "trajectory",
+                "trajectory_id": "t1",
+                "trajectory": {"agent": {"name": "a", "version": "1"}, "step_count": 1},
+            },
+            {
+                "type": "step",
+                "trajectory_id": "t1",
+                "step": {
+                    "step_id": 1,
+                    "source": "user",
+                    "content": [{"type": "image", "source": {"media_type": "image/png"}}],
+                },
+            },
+        ]
+    )
+    media_findings = validate_bytes(bad_media_source)
+    assert [(f.line, f.rule_id, f.field_path) for f in media_findings] == [
+        (3, "schema-violation", "step.content[0].source")
+    ]
+
+
+def test_off_prev_trajectory_patch_and_late_displaced_action_do_not_corrupt_snapshots() -> None:
+    """Off-prev {trajectory} patches and late displaced {action} updates preserve trunk R7 state."""
+    doc = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e0",
+                    "timestamp": "2026-10-30T10:00:00Z",
+                    "trajectory": {"agent": {"name": "a", "version": "1"}},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e1",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "step": {"source": "user", "content": [{"text": "go"}]},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a_disp", "name": "slow"}],
+                    },
+                },
+            },
+            # Off-prev trajectory patch interleaved mid-stream must not overwrite head_event_id.
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e_meta",
+                    "timestamp": "2026-10-30T10:00:03Z",
+                    "trajectory": {"tags": ["env:test"]},
+                },
+            },
+            # Rewind after e1 (displacing e2 / a_disp) and start a new open agent step on trunk.
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e3",
+                    "timestamp": "2026-10-30T10:00:04Z",
+                    "branch": {"after_event_id": "e1", "reason": "rewind"},
+                    "step": {
+                        "source": "agent",
+                        "content": [{"type": "action", "action_id": "a_trunk"}],
+                    },
+                },
+            },
+            # Late {action} update for displaced a_disp arrives while trunk step e3 is still open!
+            # Must NOT open a phantom trunk step or disrupt R7 coalescing of e5 into e3.
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e4",
+                    "timestamp": "2026-10-30T10:00:05Z",
+                    "action": {
+                        "action_id": "a_disp",
+                        "errored": True,
+                        "error": {"code": "CANCELLED", "message": "aborted"},
+                    },
+                },
+            },
+            # Coalesces via R7 into open trunk step e3 and declares a_trunk, resolving e3's ref!
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e5",
+                    "timestamp": "2026-10-30T10:00:06Z",
+                    "step": {
+                        "source": "agent",
+                        "actions": [{"action_id": "a_trunk", "name": "fast"}],
+                    },
+                },
+            },
+        ]
+    )
+    assert validate_bytes(doc) == []
+
+    # Duplicate event_id on an off-prev {trajectory} event still emits duplicate-event-id WARNING.
+    dup_traj = _dump_ndjson(
+        [
+            {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}},
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e0",
+                    "timestamp": "2026-10-30T10:00:00Z",
+                    "trajectory": {"agent": {"name": "a", "version": "1"}},
+                },
+            },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e0",
+                    "timestamp": "2026-10-30T10:00:01Z",
+                    "trajectory": {"tags": ["dup"]},
+                },
+            },
+        ]
+    )
+    dup_findings = validate_bytes(dup_traj)
+    assert [(f.line, f.rule_id, f.severity) for f in dup_findings] == [
+        (3, "duplicate-event-id", Severity.WARNING)
+    ]
+
+
+def test_rewind_to_late_displaced_action_restores_branch_state() -> None:
+    """Rewinding onto a late displaced {action} restores its branch state without trunk leakage."""
+    meta = {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}}
+
+    def _ev(eid: str, payload: dict[str, object]) -> dict[str, object]:
+        return {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {"event_id": eid, "timestamp": "2026-10-30T10:00:01Z", **payload},
+        }
+
+    base = [
+        meta,
+        _ev("e1", {"step": {"source": "user", "content": [{"text": "go"}]}}),
+        _ev(
+            "e2",
+            {
+                "response_id": "A",
+                "step": {"source": "agent", "actions": [{"action_id": "a", "name": "Bash"}]},
+            },
+        ),
+        _ev(
+            "e3",
+            {
+                "branch": {"after_event_id": "e1", "reason": "retry"},
+                "response_id": "B",
+                "step": {"source": "agent", "actions": [{"action_id": "b", "name": "Read"}]},
+            },
+        ),
+        _ev("e4", {"action": {"action_id": "a", "output": [{"type": "text", "text": "ok"}]}}),
+    ]
+
+    # 1. Rewind e5 -> e4 restores a & response_id="A"; later late result e6 for displaced trunk b
+    #    and rewind e7 -> e6 also succeeds.
+    assert (
+        validate_bytes(
+            _dump_ndjson(
+                [
+                    *base,
+                    _ev(
+                        "e5",
+                        {
+                            "branch": {"after_event_id": "e4", "reason": "rewind"},
+                            "response_id": "A",
+                            "step": {
+                                "source": "agent",
+                                "content": [{"type": "action", "action_id": "a"}],
+                            },
+                        },
+                    ),
+                    _ev(
+                        "e6",
+                        {"action": {"action_id": "b", "output": [{"type": "text", "text": "b"}]}},
+                    ),
+                    _ev(
+                        "e7",
+                        {
+                            "branch": {"after_event_id": "e6", "reason": "rewind"},
+                            "response_id": "B",
+                            "step": {
+                                "source": "agent",
+                                "content": [{"type": "action", "action_id": "b"}],
+                            },
+                        },
+                    ),
+                ]
+            )
+        )
+        == []
+    )
+
+    # 2. Without rewinding, e4 does NOT leak action `a` onto the active trunk.
+    leak_findings = validate_bytes(
+        _dump_ndjson(
+            [
+                *base,
+                _ev(
+                    "e5",
+                    {
+                        "response_id": "B",
+                        "step": {
+                            "source": "agent",
+                            "content": [{"type": "action", "action_id": "a"}],
+                        },
+                    },
+                ),
+            ]
+        )
+    )
+    assert [(f.rule_id, f.action_id) for f in leak_findings] == [("unresolved-action-ref", "a")]
+
+    # 3. Rewinding e5 -> e4 and referencing trunk-only action `b` fails with unresolved-action-ref.
+    cross_findings = validate_bytes(
+        _dump_ndjson(
+            [
+                *base,
+                _ev(
+                    "e5",
+                    {
+                        "branch": {"after_event_id": "e4", "reason": "rewind"},
+                        "response_id": "A",
+                        "step": {
+                            "source": "agent",
+                            "content": [{"type": "action", "action_id": "b"}],
+                        },
+                    },
+                ),
+            ]
+        )
+    )
+    assert [(f.rule_id, f.action_id) for f in cross_findings] == [("unresolved-action-ref", "b")]
+
+    # 4. Sequential late action updates e4a (a1) and e4b (a2) chain cleanly on the displaced branch.
+    chained = [
+        meta,
+        _ev("e1", {"step": {"source": "user", "content": [{"text": "go"}]}}),
+        _ev(
+            "e2",
+            {
+                "response_id": "A",
+                "step": {
+                    "source": "agent",
+                    "actions": [
+                        {"action_id": "a1", "name": "Bash"},
+                        {"action_id": "a2", "name": "Read"},
+                    ],
+                },
+            },
+        ),
+        _ev(
+            "e3",
+            {
+                "branch": {"after_event_id": "e1", "reason": "retry"},
+                "step": {"source": "agent", "content": [{"text": "alt"}]},
+            },
+        ),
+        _ev("e4a", {"action": {"action_id": "a1", "output": [{"type": "text", "text": "1"}]}}),
+        _ev("e4b", {"action": {"action_id": "a2", "output": [{"type": "text", "text": "2"}]}}),
+        _ev(
+            "e5",
+            {
+                "branch": {"after_event_id": "e4b", "reason": "rewind"},
+                "response_id": "A",
+                "step": {
+                    "source": "agent",
+                    "content": [
+                        {"type": "action", "action_id": "a1"},
+                        {"type": "action", "action_id": "a2"},
+                    ],
+                },
+            },
+        ),
+    ]
+    assert validate_bytes(_dump_ndjson(chained)) == []
+
+    # 5. Late update for step 2's action `a` after displaced branch advanced to open step 3 (`c`)
+    #    does NOT flip step 3's current_step_observed to True.
+    later_step = [
+        meta,
+        _ev("e1", {"step": {"source": "user", "content": [{"text": "go"}]}}),
+        _ev(
+            "e2",
+            {
+                "response_id": "A",
+                "step": {
+                    "source": "agent",
+                    "actions": [{"action_id": "a", "name": "Bash"}],
+                    "stop_reason": "tools",
+                },
+            },
+        ),
+        _ev(
+            "e2b",
+            {
+                "step": {"source": "agent", "actions": [{"action_id": "c", "name": "Read"}]},
+            },
+        ),
+        _ev(
+            "e3",
+            {
+                "branch": {"after_event_id": "e1", "reason": "retry"},
+                "step": {"source": "agent", "content": [{"text": "alt"}]},
+            },
+        ),
+        _ev("e4", {"action": {"action_id": "a", "output": [{"type": "text", "text": "ok"}]}}),
+        _ev(
+            "e5",
+            {
+                "branch": {"after_event_id": "e4", "reason": "rewind"},
+                "step": {"source": "agent", "content": [{"type": "action", "action_id": "c"}]},
+            },
+        ),
+    ]
+    assert validate_bytes(_dump_ndjson(later_step)) == []
+
+    # 6. Rewinding e5 -> e4 without response_id opens a new step via R10 because e4 marked
+    #    step 2 observed (so referencing step 2's action `a` fails with unresolved-action-ref).
+    r10_findings = validate_bytes(
+        _dump_ndjson(
+            [
+                meta,
+                _ev("e1", {"step": {"source": "user", "content": [{"text": "go"}]}}),
+                _ev(
+                    "e2",
+                    {"step": {"source": "agent", "actions": [{"action_id": "a", "name": "Bash"}]}},
+                ),
+                _ev(
+                    "e3",
+                    {
+                        "branch": {"after_event_id": "e1", "reason": "retry"},
+                        "step": {"source": "agent", "content": [{"text": "alt"}]},
+                    },
+                ),
+                _ev(
+                    "e4",
+                    {"action": {"action_id": "a", "output": [{"type": "text", "text": "ok"}]}},
+                ),
+                _ev(
+                    "e5",
+                    {
+                        "branch": {"after_event_id": "e4", "reason": "rewind"},
+                        "step": {
+                            "source": "agent",
+                            "content": [{"type": "action", "action_id": "a"}],
+                        },
+                    },
+                ),
+            ]
+        )
+    )
+    assert [(f.rule_id, f.action_id) for f in r10_findings] == [("unresolved-action-ref", "a")]
+
+    # 7. Rewinding e5 -> e4 still freezes unresolved action refs on the displaced trunk.
+    frozen_findings = validate_bytes(
+        _dump_ndjson(
+            [
+                *base,
+                _ev(
+                    "e4_bad",
+                    {
+                        "response_id": "B",
+                        "step": {
+                            "source": "agent",
+                            "content": [{"type": "action", "action_id": "missing"}],
+                        },
+                    },
+                ),
+                _ev(
+                    "e5",
+                    {
+                        "branch": {"after_event_id": "e4", "reason": "rewind"},
+                        "response_id": "A",
+                        "step": {
+                            "source": "agent",
+                            "content": [{"type": "action", "action_id": "a"}],
+                        },
+                    },
+                ),
+            ]
+        )
+    )
+    assert [(f.rule_id, f.action_id) for f in frozen_findings] == [
+        ("unresolved-action-ref", "missing")
+    ]

@@ -298,6 +298,7 @@ function buildRelaxedV2MinorSchemas(loaded) {
     'StepSource',
     'ActionExecutor',
     'ContentPartType',
+    'OutputContentPartType',
     'TruncationStrategy',
     'FileScope',
   ];
@@ -358,6 +359,31 @@ function buildRelaxedV2MinorSchemas(loaded) {
       anyOf: [
         ...cpPayloadKeys.map((k) => ({ required: [k] })),
         { type: 'object', properties: knownCpProps, additionalProperties: false },
+      ],
+    },
+  });
+
+  // OutputContentPartBase: same single-payload exclusivity without `action_id` (and reject `type: "action"`).
+  const ocpBase = commonDefs.$defs.OutputContentPartBase;
+  const ocpPayloadKeys = ['text', 'reasoning', 'data', 'source'];
+  ocpBase.oneOf = ocpBase.oneOf.map((branch) => {
+    const reqKey = branch.required?.[0];
+    const others = ocpPayloadKeys.filter((k) => k !== reqKey).map((k) => ({ required: [k] }));
+    const updated = { ...branch, not: { anyOf: others } };
+    if (reqKey === 'source') {
+      updated.properties = {
+        type: { not: { enum: ['text', 'reasoning', 'data', 'action'] } },
+      };
+    }
+    return updated;
+  });
+  const knownOcpProps = Object.fromEntries(Object.keys(ocpBase.properties).map((k) => [k, {}]));
+  ocpBase.oneOf.push({
+    description: 'Forward-compatible unknown OutputContentPart payload in ATIF-v2.<n> (n > 0).',
+    not: {
+      anyOf: [
+        ...ocpPayloadKeys.map((k) => ({ required: [k] })),
+        { type: 'object', properties: knownOcpProps, additionalProperties: false },
       ],
     },
   });
@@ -918,6 +944,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
   const trajectoriesSeenForSession = new Set();
   const seenTrajectories = new Map(); // trajectory_id -> { lineNo, trajectory, stepIds: [], actionIds: Set }
   const seenEventsByTraj = new Map(); // trajectory_id -> Set<event_id>
+  const branchableEventsByTraj = new Map(); // trajectory_id -> Set<event_id> (non-trajectory/session events)
   const eventTrajStates = new Map(); // trajectory_id -> R2/R5/R7/R8/R9/R10 step-coalescing tracker
   let lastEventSeq = null;
 
@@ -942,6 +969,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       st = {
         actionOwnerStep: new Map(),
         stepDeclaredActions: new Map(),
+        allDeclaredActions: new Set(),
         responseIdToStep: new Map(),
         pendingActionRefs: [],
         frozenUnresolvedRefs: [],
@@ -954,10 +982,34 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
         lastAgentStepToken: null,
         headEventId: null,
         snapshots: new Map(),
+        displacedTips: [],
+        actionDeclEvent: new Map(),
       };
       eventTrajStates.set(tid, st);
     }
     return st;
+  }
+
+  function findDisplacedTipForEvent(st, declId) {
+    const visited = new Set();
+    let curr = st.headEventId;
+    while (curr && !visited.has(curr)) {
+      visited.add(curr);
+      const snap = st.snapshots.get(curr);
+      if (!snap) break;
+      curr = snap.parentEventId;
+    }
+    for (let idx = 0; idx < st.displacedTips.length; idx += 1) {
+      curr = st.displacedTips[idx];
+      while (curr && !visited.has(curr)) {
+        if (curr === declId) return idx;
+        visited.add(curr);
+        const snap = st.snapshots.get(curr);
+        if (!snap) break;
+        curr = snap.parentEventId;
+      }
+    }
+    return -1;
   }
 
   function restoreEventBranchState(st, afterId) {
@@ -966,6 +1018,10 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       if (!stepActs || !stepActs.has(ref.actionId)) {
         st.frozenUnresolvedRefs.push({ lineNo: ref.lineNo, actionId: ref.actionId, pi: ref.pi });
       }
+    }
+    const targetSnapId = afterId && st.snapshots.has(afterId) ? afterId : null;
+    if (st.headEventId !== null && st.headEventId !== targetSnapId) {
+      st.displacedTips.push(st.headEventId);
     }
     st.actionOwnerStep.clear();
     st.stepDeclaredActions.clear();
@@ -1082,23 +1138,33 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       }
       const tid = obj.trajectory_id ?? `__session__:${obj.session_id}`;
       if (!seenEventsByTraj.has(tid)) seenEventsByTraj.set(tid, new Set());
+      if (!branchableEventsByTraj.has(tid)) branchableEventsByTraj.set(tid, new Set());
       const seenEvs = seenEventsByTraj.get(tid);
+      const branchableEvs = branchableEventsByTraj.get(tid);
 
       if (isPlainObject(ev.branch) && ev.branch.after_event_id !== undefined) {
-        if (!seenEvs.has(ev.branch.after_event_id)) {
+        if (!branchableEvs.has(ev.branch.after_event_id)) {
           errors.push(
             `line ${lineNo}: event.branch.after_event_id "${ev.branch.after_event_id}" does not reference an earlier step/action/branch event in "${tid}"`
           );
         }
       }
       const isDuplicateEv = typeof ev.event_id === 'string' && seenEvs.has(ev.event_id);
-      if (typeof ev.event_id === 'string' && ev.trajectory === undefined && ev.session === undefined) {
+      if (typeof ev.event_id === 'string' && !isDuplicateEv) {
         seenEvs.add(ev.event_id);
+        if (ev.trajectory === undefined && ev.session === undefined) {
+          branchableEvs.add(ev.event_id);
+        }
       }
 
       if (typeof obj.trajectory_id === 'string' && obj.trajectory_id.length > 0) {
         const st = getEventTrajState(obj.trajectory_id);
-        if (ev.branch !== undefined) {
+        if (
+          ev.branch !== undefined &&
+          ev.action === undefined &&
+          ev.trajectory === undefined &&
+          ev.session === undefined
+        ) {
           const afterId =
             isPlainObject(ev.branch) && typeof ev.branch.after_event_id === 'string'
               ? ev.branch.after_event_id
@@ -1175,6 +1241,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
                   stepActs.add(act.action_id);
                 }
                 seenInEvent.add(act.action_id);
+                st.allDeclaredActions.add(act.action_id);
               }
             }
             if (Array.isArray(ev.step.content)) {
@@ -1194,7 +1261,13 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             }
           }
         }
-        if (isPlainObject(ev.action) && typeof ev.action.action_id === 'string') {
+        let isDisplacedActionUpdate = false;
+        let displacedActionId = null;
+        if (
+          isPlainObject(ev.action) &&
+          typeof ev.action.action_id === 'string' &&
+          ev.action.action_id.length > 0
+        ) {
           const owner = st.actionOwnerStep.get(ev.action.action_id);
           if (owner !== undefined) {
             if (owner === st.currentStepToken) st.currentStepObserved = true;
@@ -1202,6 +1275,11 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
               st.stepDeclaredActions.set(owner, new Set());
             }
             st.stepDeclaredActions.get(owner).add(ev.action.action_id);
+          } else if (st.allDeclaredActions.has(ev.action.action_id)) {
+            // Late { action } update for a displaced branch routes onto that branch's tip
+            // without opening a phantom trunk step or advancing trunk headEventId.
+            isDisplacedActionUpdate = true;
+            displacedActionId = ev.action.action_id;
           } else {
             const stepToken = resolveAgentStepToken(st, respId, addedRespBox, 'agent');
             st.actionOwnerStep.set(ev.action.action_id, stepToken);
@@ -1211,8 +1289,16 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             st.stepDeclaredActions.get(stepToken).add(ev.action.action_id);
             addedActions.push([ev.action.action_id, stepToken]);
           }
+          st.allDeclaredActions.add(ev.action.action_id);
         }
+        const isOffPrevPatch =
+          (ev.trajectory !== undefined || ev.session !== undefined) &&
+          ev.step === undefined &&
+          ev.action === undefined &&
+          ev.branch === undefined;
         if (
+          !isOffPrevPatch &&
+          !isDisplacedActionUpdate &&
           typeof ev.event_id === 'string' &&
           ev.event_id.length > 0 &&
           !isDuplicateEv &&
@@ -1230,7 +1316,41 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             addedResponse: addedRespBox.value,
             addedActionRefs,
           });
+          for (const [aid, tok] of addedActions) {
+            st.actionDeclEvent.set(aid, [ev.event_id, tok]);
+          }
           st.headEventId = ev.event_id;
+        } else if (
+          isDisplacedActionUpdate &&
+          displacedActionId !== null &&
+          typeof ev.event_id === 'string' &&
+          ev.event_id.length > 0 &&
+          !isDuplicateEv &&
+          !st.snapshots.has(ev.event_id)
+        ) {
+          const declInfo = st.actionDeclEvent.get(displacedActionId);
+          if (declInfo !== undefined) {
+            const [declEvId, declStepToken] = declInfo;
+            const tipIdx = findDisplacedTipForEvent(st, declEvId);
+            if (tipIdx !== -1) {
+              const tipId = st.displacedTips[tipIdx];
+              const tipSnap = st.snapshots.get(tipId);
+              st.snapshots.set(ev.event_id, {
+                parentEventId: tipId,
+                currentStepToken: tipSnap.currentStepToken,
+                currentStepSource: tipSnap.currentStepSource,
+                currentStepResponseId: tipSnap.currentStepResponseId,
+                currentStepHasStopReason: tipSnap.currentStepHasStopReason,
+                currentStepObserved:
+                  tipSnap.currentStepObserved || declStepToken === tipSnap.currentStepToken,
+                lastAgentStepToken: tipSnap.lastAgentStepToken,
+                addedActions: [],
+                addedResponse: null,
+                addedActionRefs: [],
+              });
+              st.displacedTips[tipIdx] = ev.event_id;
+            }
+          }
         }
       }
 
