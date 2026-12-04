@@ -16,8 +16,10 @@ from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
 from tests.v2._conformance import (
     OPAQUE_OBJECT_KEYS,
     assert_trajectories_semantically_equal,
+    optional_session_ids_for_events_input,
     optional_session_ids_for_trajectories_input,
     parse_ndjson,
+    pinned_trajectory_ids_for_events_input,
     semantic_value_equal,
 )
 
@@ -315,13 +317,6 @@ def test_conformance_consolidation_pairs_are_schema_valid(case: _ConsolidationCa
         assert out_findings == [], f"{case.case_id} expected: {out_findings}"
 
 
-def _strip_meta_create_time(record: dict[str, Any]) -> dict[str, Any]:
-    if record.get("type") == "meta" and isinstance(record.get("meta"), dict):
-        meta_copy = {k: v for k, v in record["meta"].items() if k != "create_time"}
-        return {**record, "meta": meta_copy}
-    return record
-
-
 @pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
 @pytest.mark.parametrize("case", _CONSOLIDATION_CASES, ids=lambda c: c.case_id)
 def test_conformance_consolidation_vector(case: _ConsolidationCase) -> None:
@@ -353,24 +348,19 @@ def test_conformance_consolidation_vector(case: _ConsolidationCase) -> None:
     if not case.allow_invalid_output:
         assert atif.validate_bytes(actual_bytes, format="v2_trajectories") == []
 
-    actual_lines = [
-        _strip_meta_create_time(json.loads(line))
-        for line in actual_bytes.decode("utf-8").splitlines()
-        if line
-    ]
-    expected_lines = [
-        _strip_meta_create_time(json.loads(line))
-        for line in case.expected_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert len(actual_lines) == len(expected_lines), case.case_id
-    for idx, (actual, expected) in enumerate(zip(actual_lines, expected_lines, strict=True), 1):
-        assert json_equal(actual, expected, absent_equals_empty_list=True), (
-            f"{case.case_id} line {idx}: {actual} != {expected}"
-        )
-        assert json_equal(actual, expected, absent_equals_empty_list=False), (
-            f"{case.case_id} line {idx} (strict keys): {actual} != {expected}"
-        )
+    input_lines = parse_ndjson(case.input_path.read_text(encoding="utf-8"))
+    actual_lines = parse_ndjson(actual_bytes)
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
+    opt_sessions = optional_session_ids_for_events_input(input_lines, expected_lines)
+    pinned_tids = pinned_trajectory_ids_for_events_input(input_lines)
+    assert_trajectories_semantically_equal(
+        actual_lines,
+        expected_lines,
+        label=case.case_id,
+        ignore_create_time=True,
+        optional_session_ids=opt_sessions,
+        pinned_trajectory_ids=pinned_tids,
+    )
 
 
 def test_json_equal_comparator_contract() -> None:

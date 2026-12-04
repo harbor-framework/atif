@@ -1,3 +1,0 @@
-{
-  "description": "CanonicalMultiAction (multi) same-length positional R2 partial patch merging preserves prior required variant fields (command, path) and hydrates nested CanonicalAction.type discriminators."
-}

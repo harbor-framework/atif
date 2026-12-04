@@ -18,10 +18,13 @@ Implements the Semantic Conformance Comparator Contract documented in ``conforma
 - Parsed UTC-instant comparison for RFC 3339 ``Timestamp`` fields (supporting fractional seconds,
   offsets, ``Z``, and UTC leap seconds).
 - Optional absent arrays comparing equal to ``[]`` outside opaque JSON subtrees.
+- α-equivalence (1-to-1 graph isomorphism) for consolidator-generated branch ``trajectory_id``s
+  while pinning every ``trajectory_id`` appearing in ``input.atif-e.jsonl``.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -552,19 +555,482 @@ def optional_session_ids_for_trajectories_input(
     return expected_sids - input_sids
 
 
+def optional_session_ids_for_events_input(
+    input_records: Sequence[dict[str, Any]],
+    expected_records: Sequence[dict[str, Any]],
+) -> set[str]:
+    """Return expected session IDs with zero explicit ``{ session }`` patch events in input."""
+    explicit_sids = {
+        rec["session_id"]
+        for rec in input_records
+        if (
+            rec.get("type") == "event"
+            and isinstance(rec.get("session_id"), str)
+            and isinstance(rec.get("event"), dict)
+            and "session" in rec["event"]
+        )
+    }
+    expected_sids = {
+        rec["session_id"]
+        for rec in expected_records
+        if rec.get("type") == "session" and isinstance(rec.get("session_id"), str)
+    }
+    return expected_sids - explicit_sids
+
+
+def _collect_canonical_trajectory_ids(canonical: Any, out: set[str]) -> None:
+    stack: list[Any] = [canonical]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        sub = cur.get("subagent")
+        if isinstance(sub, dict) and isinstance(sub.get("trajectory_id"), str):
+            out.add(sub["trajectory_id"])
+        msg_send = cur.get("message_send")
+        if isinstance(msg_send, dict):
+            sender = msg_send.get("sender")
+            if isinstance(sender, dict) and isinstance(sender.get("trajectory_id"), str):
+                out.add(sender["trajectory_id"])
+            recipients = msg_send.get("recipients")
+            if isinstance(recipients, list):
+                for participant in recipients:
+                    if isinstance(participant, dict) and isinstance(
+                        participant.get("trajectory_id"), str
+                    ):
+                        out.add(participant["trajectory_id"])
+        msg_read = cur.get("message_read")
+        if isinstance(msg_read, dict):
+            senders = msg_read.get("senders")
+            if isinstance(senders, list):
+                for participant in senders:
+                    if isinstance(participant, dict) and isinstance(
+                        participant.get("trajectory_id"), str
+                    ):
+                        out.add(participant["trajectory_id"])
+        multi = cur.get("multi")
+        if isinstance(multi, dict) and isinstance(multi.get("actions"), list):
+            stack.extend(multi["actions"])
+
+
+def pinned_trajectory_ids_for_events_input(input_records: Sequence[dict[str, Any]]) -> set[str]:
+    """Return every ``trajectory_id`` explicitly appearing in ``input.atif-e.jsonl``."""
+    pinned: set[str] = set()
+    for rec in input_records:
+        if not isinstance(rec, dict):
+            continue
+        tid = rec.get("trajectory_id")
+        if isinstance(tid, str) and tid:
+            pinned.add(tid)
+        ev = rec.get("event")
+        if not isinstance(ev, dict):
+            continue
+        traj = ev.get("trajectory")
+        if isinstance(traj, dict):
+            ptid = traj.get("parent_trajectory_id")
+            if isinstance(ptid, str) and ptid:
+                pinned.add(ptid)
+            for list_key in ("ancestor_trajectory_ids", "child_trajectory_ids"):
+                vals = traj.get(list_key)
+                if isinstance(vals, list):
+                    for item in vals:
+                        if isinstance(item, str) and item:
+                            pinned.add(item)
+        step = ev.get("step")
+        if isinstance(step, dict):
+            orig = step.get("original_trajectory_id")
+            if isinstance(orig, str) and orig:
+                pinned.add(orig)
+            comp = step.get("compaction")
+            if isinstance(comp, dict) and isinstance(comp.get("compaction_trajectory_id"), str):
+                pinned.add(comp["compaction_trajectory_id"])
+            actions = step.get("actions")
+            if isinstance(actions, list):
+                for act in actions:
+                    if isinstance(act, dict) and "canonical" in act:
+                        _collect_canonical_trajectory_ids(act["canonical"], pinned)
+        action = ev.get("action")
+        if isinstance(action, dict) and "canonical" in action:
+            _collect_canonical_trajectory_ids(action["canonical"], pinned)
+    return pinned
+
+
+def _remap_tid(
+    value: Any,
+    id_map: dict[str, str],
+    actual_tids: set[str],
+    gen_expected: set[str],
+) -> Any:
+    if not isinstance(value, str):
+        return value
+    if value in id_map:
+        return id_map[value]
+    if value not in actual_tids and value in gen_expected:
+        return f"<dangling-actual-id:{value}>"
+    return value
+
+
+def _remap_canonical_in_place(
+    canonical: Any,
+    id_map: dict[str, str],
+    actual_tids: set[str],
+    gen_expected: set[str],
+) -> None:
+    stack: list[Any] = [canonical]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        sub = cur.get("subagent")
+        if isinstance(sub, dict) and "trajectory_id" in sub:
+            sub["trajectory_id"] = _remap_tid(
+                sub["trajectory_id"], id_map, actual_tids, gen_expected
+            )
+        msg_send = cur.get("message_send")
+        if isinstance(msg_send, dict):
+            sender = msg_send.get("sender")
+            if isinstance(sender, dict) and "trajectory_id" in sender:
+                sender["trajectory_id"] = _remap_tid(
+                    sender["trajectory_id"], id_map, actual_tids, gen_expected
+                )
+            recipients = msg_send.get("recipients")
+            if isinstance(recipients, list):
+                for participant in recipients:
+                    if isinstance(participant, dict) and "trajectory_id" in participant:
+                        participant["trajectory_id"] = _remap_tid(
+                            participant["trajectory_id"], id_map, actual_tids, gen_expected
+                        )
+        msg_read = cur.get("message_read")
+        if isinstance(msg_read, dict):
+            senders = msg_read.get("senders")
+            if isinstance(senders, list):
+                for participant in senders:
+                    if isinstance(participant, dict) and "trajectory_id" in participant:
+                        participant["trajectory_id"] = _remap_tid(
+                            participant["trajectory_id"], id_map, actual_tids, gen_expected
+                        )
+        multi = cur.get("multi")
+        if isinstance(multi, dict) and isinstance(multi.get("actions"), list):
+            stack.extend(multi["actions"])
+
+
+def _remap_record_trajectory_ids(
+    rec: dict[str, Any],
+    id_map: dict[str, str],
+    actual_tids: set[str],
+    gen_expected: set[str],
+) -> dict[str, Any]:
+    out = copy.deepcopy(rec)
+    rtype = out.get("type")
+    if "trajectory_id" in out:
+        out["trajectory_id"] = _remap_tid(out["trajectory_id"], id_map, actual_tids, gen_expected)
+    if rtype == "trajectory":
+        traj = out.get("trajectory")
+        if isinstance(traj, dict):
+            if "parent_trajectory_id" in traj:
+                traj["parent_trajectory_id"] = _remap_tid(
+                    traj["parent_trajectory_id"], id_map, actual_tids, gen_expected
+                )
+            for list_key in ("ancestor_trajectory_ids", "child_trajectory_ids"):
+                vals = traj.get(list_key)
+                if isinstance(vals, list):
+                    traj[list_key] = [
+                        _remap_tid(item, id_map, actual_tids, gen_expected) for item in vals
+                    ]
+    elif rtype == "step":
+        step = out.get("step")
+        if isinstance(step, dict):
+            if "original_trajectory_id" in step:
+                step["original_trajectory_id"] = _remap_tid(
+                    step["original_trajectory_id"], id_map, actual_tids, gen_expected
+                )
+            comp = step.get("compaction")
+            if isinstance(comp, dict) and "compaction_trajectory_id" in comp:
+                comp["compaction_trajectory_id"] = _remap_tid(
+                    comp["compaction_trajectory_id"], id_map, actual_tids, gen_expected
+                )
+            actions = step.get("actions")
+            if isinstance(actions, list):
+                for act in actions:
+                    if isinstance(act, dict) and "canonical" in act:
+                        _remap_canonical_in_place(
+                            act["canonical"], id_map, actual_tids, gen_expected
+                        )
+    return out
+
+
+def _compare_indexed_body(
+    a_trajs: dict[str, dict[str, Any]],
+    a_steps: dict[tuple[str, int], dict[str, Any]],
+    a_exts: dict[str, list[dict[str, Any]]],
+    e_trajs: dict[str, dict[str, Any]],
+    e_steps: dict[tuple[str, int], dict[str, Any]],
+    e_exts: dict[str, list[dict[str, Any]]],
+    *,
+    absent_equals_empty_list: bool,
+    rel_tol: float,
+    abs_tol: float,
+) -> list[str]:
+    errors: list[str] = []
+
+    if a_trajs.keys() != e_trajs.keys():
+        missing = sorted(e_trajs.keys() - a_trajs.keys())
+        extra = sorted(a_trajs.keys() - e_trajs.keys())
+        errors.append(f"trajectory_ids mismatch: missing={missing}, extra={extra}")
+    else:
+        for tid in sorted(e_trajs.keys()):
+            diff = diff_semantic_value(
+                a_trajs[tid],
+                e_trajs[tid],
+                path=f"trajectory[{tid!r}]",
+                absent_equals_empty_list=absent_equals_empty_list,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+            if diff is not None:
+                errors.append(diff)
+
+    if a_steps.keys() != e_steps.keys():
+        missing_steps = sorted(e_steps.keys() - a_steps.keys())
+        extra_steps = sorted(a_steps.keys() - e_steps.keys())
+        errors.append(f"steps mismatch: missing={missing_steps}, extra={extra_steps}")
+    else:
+        for key in sorted(e_steps.keys()):
+            tid, sid = key
+            diff = diff_semantic_value(
+                a_steps[key],
+                e_steps[key],
+                path=f"step[{tid!r}, {sid}]",
+                absent_equals_empty_list=absent_equals_empty_list,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+            if diff is not None:
+                errors.append(diff)
+
+    if a_exts.keys() != e_exts.keys():
+        missing_ns = sorted(e_exts.keys() - a_exts.keys())
+        extra_ns = sorted(a_exts.keys() - e_exts.keys())
+        errors.append(f"extension namespaces mismatch: missing={missing_ns}, extra={extra_ns}")
+    else:
+        for ns in sorted(e_exts.keys()):
+            diff = diff_semantic_value(
+                a_exts[ns],
+                e_exts[ns],
+                path=f"extensions[{ns!r}]",
+                absent_equals_empty_list=absent_equals_empty_list,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+            if diff is not None:
+                errors.append(diff)
+
+    return errors
+
+
+def _branch_signature(
+    tid: str,
+    trajs: dict[str, dict[str, Any]],
+    steps: dict[tuple[str, int], dict[str, Any]],
+) -> tuple[Any, ...]:
+    rec = trajs[tid]
+    traj = rec.get("trajectory", {})
+    step_ids = sorted(sid for t, sid in steps if t == tid)
+    sources = tuple(steps[(tid, sid)]["step"].get("source") for sid in step_ids)
+    child_ids = traj.get("child_trajectory_ids")
+    child_count = len(child_ids) if isinstance(child_ids, list) else 0
+    return (
+        rec.get("session_id"),
+        traj.get("parent_reason"),
+        traj.get("parent_event_id"),
+        traj.get("parent_action_id"),
+        traj.get("parent_step_id"),
+        traj.get("parent_steps_excluded"),
+        traj.get("trajectory_depth"),
+        traj.get("step_count"),
+        traj.get("first_step_id"),
+        traj.get("status"),
+        tuple(step_ids),
+        sources,
+        child_count,
+    )
+
+
+def _compare_body_with_alpha_equivalence(
+    a_trajs: dict[str, dict[str, Any]],
+    a_steps: dict[tuple[str, int], dict[str, Any]],
+    a_exts: dict[str, list[dict[str, Any]]],
+    e_trajs: dict[str, dict[str, Any]],
+    e_steps: dict[tuple[str, int], dict[str, Any]],
+    e_exts: dict[str, list[dict[str, Any]]],
+    *,
+    pinned: set[str],
+    absent_equals_empty_list: bool,
+    rel_tol: float,
+    abs_tol: float,
+) -> list[str]:
+    actual_tids = set(a_trajs.keys())
+    expected_tids = set(e_trajs.keys())
+
+    pinned_actual = actual_tids & pinned
+    pinned_expected = expected_tids & pinned
+    if pinned_actual != pinned_expected:
+        missing = sorted(pinned_expected - pinned_actual)
+        extra = sorted(pinned_actual - pinned_expected)
+        return [f"pinned trajectory_ids mismatch: missing={missing}, extra={extra}"]
+
+    gen_actual = actual_tids - pinned
+    gen_expected = expected_tids - pinned
+    if len(gen_actual) != len(gen_expected):
+        return [
+            f"generated trajectory count mismatch: actual={sorted(gen_actual)}, "
+            f"expected={sorted(gen_expected)}"
+        ]
+
+    if not gen_actual:
+        return _compare_indexed_body(
+            a_trajs,
+            a_steps,
+            a_exts,
+            e_trajs,
+            e_steps,
+            e_exts,
+            absent_equals_empty_list=absent_equals_empty_list,
+            rel_tol=rel_tol,
+            abs_tol=abs_tol,
+        )
+
+    ordered_actual = sorted(
+        gen_actual,
+        key=lambda t: (
+            a_trajs[t]["trajectory"].get("trajectory_depth", 0)
+            if isinstance(a_trajs[t].get("trajectory"), dict)
+            else 0,
+            t,
+        ),
+    )
+
+    exp_sigs = {t: _branch_signature(t, e_trajs, e_steps) for t in gen_expected}
+    candidates: dict[str, list[str]] = {}
+    for act_tid in ordered_actual:
+        sig = _branch_signature(act_tid, a_trajs, a_steps)
+        matched = sorted(t for t, esig in exp_sigs.items() if esig == sig)
+        if not matched:
+            return [
+                f"alpha-equivalence: generated trajectory {act_tid!r} has no structurally "
+                f"matching expected generated trajectory among {sorted(gen_expected)}"
+            ]
+        candidates[act_tid] = matched
+
+    current_map: dict[str, str] = {p: p for p in pinned_actual}
+    used_expected: set[str] = set()
+    best_errors: list[str] | None = None
+    max_nodes = 100_000
+    visited_nodes = 0
+
+    def _parents_compatible(act_tid: str, exp_tid: str) -> bool:
+        a_traj = a_trajs[act_tid].get("trajectory", {})
+        e_traj = e_trajs[exp_tid].get("trajectory", {})
+        a_parent = a_traj.get("parent_trajectory_id")
+        e_parent = e_traj.get("parent_trajectory_id")
+        if (a_parent is None) != (e_parent is None):
+            return False
+        if a_parent is not None and a_parent in current_map and current_map[a_parent] != e_parent:
+            return False
+        a_anc = a_traj.get("ancestor_trajectory_ids")
+        e_anc = e_traj.get("ancestor_trajectory_ids")
+        if isinstance(a_anc, list) and isinstance(e_anc, list):
+            if len(a_anc) != len(e_anc):
+                return False
+            for a_item, e_item in zip(a_anc, e_anc, strict=True):
+                if a_item in current_map and current_map[a_item] != e_item:
+                    return False
+        return True
+
+    def _evaluate_leaf() -> list[str]:
+        remapped_trajs = {
+            current_map[tid]: _remap_record_trajectory_ids(
+                rec, current_map, actual_tids, gen_expected
+            )
+            for tid, rec in a_trajs.items()
+        }
+        remapped_steps = {
+            (current_map[tid], sid): _remap_record_trajectory_ids(
+                rec, current_map, actual_tids, gen_expected
+            )
+            for (tid, sid), rec in a_steps.items()
+        }
+        remapped_exts = {
+            ns: [
+                _remap_record_trajectory_ids(rec, current_map, actual_tids, gen_expected)
+                for rec in recs
+            ]
+            for ns, recs in a_exts.items()
+        }
+        return _compare_indexed_body(
+            remapped_trajs,
+            remapped_steps,
+            remapped_exts,
+            e_trajs,
+            e_steps,
+            e_exts,
+            absent_equals_empty_list=absent_equals_empty_list,
+            rel_tol=rel_tol,
+            abs_tol=abs_tol,
+        )
+
+    def _backtrack(idx: int) -> bool:
+        nonlocal best_errors, visited_nodes
+        visited_nodes += 1
+        if visited_nodes > max_nodes:
+            return False
+        if idx == len(ordered_actual):
+            errs = _evaluate_leaf()
+            if not errs:
+                return True
+            if best_errors is None or len(errs) < len(best_errors):
+                best_errors = errs
+            return False
+        act_tid = ordered_actual[idx]
+        for exp_tid in candidates[act_tid]:
+            if exp_tid in used_expected:
+                continue
+            if not _parents_compatible(act_tid, exp_tid):
+                continue
+            current_map[act_tid] = exp_tid
+            used_expected.add(exp_tid)
+            if _backtrack(idx + 1):
+                return True
+            used_expected.remove(exp_tid)
+            del current_map[act_tid]
+        return False
+
+    if _backtrack(0):
+        return []
+    if best_errors:
+        return [f"alpha-equivalence (no valid branch ID bijection found): {e}" for e in best_errors]
+    return [
+        f"alpha-equivalence: no valid 1-to-1 bijection between actual {sorted(gen_actual)} "
+        f"and expected {sorted(gen_expected)}"
+    ]
+
+
 def compare_trajectories_documents(
     actual_records: Sequence[dict[str, Any]],
     expected_records: Sequence[dict[str, Any]],
     *,
     ignore_create_time: bool = False,
     optional_session_ids: Iterable[str] | None = None,
+    pinned_trajectory_ids: Iterable[str] | None = None,
     absent_equals_empty_list: bool = True,
     rel_tol: float = DEFAULT_REL_TOL,
     abs_tol: float = DEFAULT_ABS_TOL,
 ) -> list[str]:
     """Compare two ATIF v2.0 ``trajectories`` NDJSON documents semantically.
 
-    Returns a list of human-readable failure diagnostics (empty when equivalent).
+    When ``pinned_trajectory_ids`` is provided, trajectory IDs outside that set are matched up
+    to α-equivalence (a consistent 1-to-1 bijection across all ID references). Returns a list of
+    human-readable failure diagnostics (empty when equivalent).
     """
     errors: list[str] = []
     wire_errors = validate_trajectories_wire_order(actual_records)
@@ -621,60 +1087,36 @@ def compare_trajectories_documents(
         else:
             errors.append(f"session[{sid!r}]: unexpected SessionRecord")
 
-    # 3. Trajectories by trajectory_id.
-    if a_trajs.keys() != e_trajs.keys():
-        missing = sorted(e_trajs.keys() - a_trajs.keys())
-        extra = sorted(a_trajs.keys() - e_trajs.keys())
-        errors.append(f"trajectory_ids mismatch: missing={missing}, extra={extra}")
-    else:
-        for tid in sorted(e_trajs.keys()):
-            diff = diff_semantic_value(
-                a_trajs[tid],
-                e_trajs[tid],
-                path=f"trajectory[{tid!r}]",
+    # 3-5. Trajectories, steps, and extensions (with optional α-equivalence for generated IDs).
+    if pinned_trajectory_ids is not None:
+        errors.extend(
+            _compare_body_with_alpha_equivalence(
+                a_trajs,
+                a_steps,
+                a_exts,
+                e_trajs,
+                e_steps,
+                e_exts,
+                pinned=set(pinned_trajectory_ids),
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
             )
-            if diff is not None:
-                errors.append(diff)
-
-    # 4. Steps by (trajectory_id, step_id).
-    if a_steps.keys() != e_steps.keys():
-        missing_steps = sorted(e_steps.keys() - a_steps.keys())
-        extra_steps = sorted(a_steps.keys() - e_steps.keys())
-        errors.append(f"steps mismatch: missing={missing_steps}, extra={extra_steps}")
+        )
     else:
-        for key in sorted(e_steps.keys()):
-            tid, sid = key
-            diff = diff_semantic_value(
-                a_steps[key],
-                e_steps[key],
-                path=f"step[{tid!r}, {sid}]",
+        errors.extend(
+            _compare_indexed_body(
+                a_trajs,
+                a_steps,
+                a_exts,
+                e_trajs,
+                e_steps,
+                e_exts,
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
             )
-            if diff is not None:
-                errors.append(diff)
-
-    # 5. Extensions by input order per namespace.
-    if a_exts.keys() != e_exts.keys():
-        missing_ns = sorted(e_exts.keys() - a_exts.keys())
-        extra_ns = sorted(a_exts.keys() - e_exts.keys())
-        errors.append(f"extension namespaces mismatch: missing={missing_ns}, extra={extra_ns}")
-    else:
-        for ns in sorted(e_exts.keys()):
-            diff = diff_semantic_value(
-                a_exts[ns],
-                e_exts[ns],
-                path=f"extensions[{ns!r}]",
-                absent_equals_empty_list=absent_equals_empty_list,
-                rel_tol=rel_tol,
-                abs_tol=abs_tol,
-            )
-            if diff is not None:
-                errors.append(diff)
+        )
 
     return errors
 
@@ -686,6 +1128,7 @@ def assert_trajectories_semantically_equal(
     label: str = "",
     ignore_create_time: bool = False,
     optional_session_ids: Iterable[str] | None = None,
+    pinned_trajectory_ids: Iterable[str] | None = None,
     absent_equals_empty_list: bool = True,
     rel_tol: float = DEFAULT_REL_TOL,
     abs_tol: float = DEFAULT_ABS_TOL,
@@ -696,6 +1139,7 @@ def assert_trajectories_semantically_equal(
         expected_records,
         ignore_create_time=ignore_create_time,
         optional_session_ids=optional_session_ids,
+        pinned_trajectory_ids=pinned_trajectory_ids,
         absent_equals_empty_list=absent_equals_empty_list,
         rel_tol=rel_tol,
         abs_tol=abs_tol,

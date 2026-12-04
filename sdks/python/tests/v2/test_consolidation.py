@@ -834,7 +834,7 @@ def test_r7_coalesced_action_upsert_fixture() -> None:
 
 
 def test_multi_action_omitted_clear_replace_and_deep_nesting() -> None:
-    """Verify ``multi.actions`` preserve-on-None, replace-on-length-change/empty, and depth cap."""
+    """Verify ``multi.actions`` unkeyed replacement, preserve-on-None, empty clear, and nesting."""
     records: list[AtifRecord] = [
         _ev(
             "ev-0",
@@ -849,15 +849,36 @@ def test_multi_action_omitted_clear_replace_and_deep_nesting() -> None:
                 name="batch",
                 canonical=CanonicalAction(
                     multi=CanonicalMultiAction(
-                        actions=[CanonicalAction(shell_command=CanonicalShellCommand(command="a"))]
+                        actions=[
+                            CanonicalAction(
+                                shell_command=CanonicalShellCommand(command="a", cwd="/old")
+                            )
+                        ]
+                    )
+                ),
+            ),
+        ),
+        # Same-length non-null `actions` replaces prior array completely (no positional merge).
+        _ev(
+            "ev-2",
+            "2026-10-30T10:00:02Z",
+            action=ActionEvent(
+                action_id="m1",
+                canonical=CanonicalAction(
+                    multi=CanonicalMultiAction(
+                        actions=[
+                            CanonicalAction(
+                                shell_command=CanonicalShellCommand(command="b", exit_code=0)
+                            )
+                        ]
                     )
                 ),
             ),
         ),
         # Omitted `actions` keeps existing nested actions intact.
         _ev(
-            "ev-2",
-            "2026-10-30T10:00:02Z",
+            "ev-3",
+            "2026-10-30T10:00:03Z",
             action=ActionEvent(
                 action_id="m1",
                 canonical=CanonicalAction(reason="keep", multi=CanonicalMultiAction()),
@@ -865,21 +886,21 @@ def test_multi_action_omitted_clear_replace_and_deep_nesting() -> None:
         ),
         # Explicit empty `actions: []` clears nested actions.
         _ev(
-            "ev-3",
-            "2026-10-30T10:00:03Z",
+            "ev-4",
+            "2026-10-30T10:00:04Z",
             action=ActionEvent(
                 action_id="m2",
                 name="batch2",
                 canonical=CanonicalAction(
                     multi=CanonicalMultiAction(
-                        actions=[CanonicalAction(shell_command=CanonicalShellCommand(command="b"))]
+                        actions=[CanonicalAction(shell_command=CanonicalShellCommand(command="c"))]
                     )
                 ),
             ),
         ),
         _ev(
-            "ev-4",
-            "2026-10-30T10:00:04Z",
+            "ev-5",
+            "2026-10-30T10:00:05Z",
             action=ActionEvent(
                 action_id="m2",
                 canonical=CanonicalAction(multi=CanonicalMultiAction(actions=[])),
@@ -891,17 +912,19 @@ def test_multi_action_omitted_clear_replace_and_deep_nesting() -> None:
     assert m1.canonical is not None and m1.canonical.multi is not None
     assert m1.canonical.reason == "keep"
     assert m1.canonical.multi.actions is not None and len(m1.canonical.multi.actions) == 1
+    replaced_shell = m1.canonical.multi.actions[0].shell_command
+    assert replaced_shell is not None
+    assert replaced_shell.command == "b"
+    assert replaced_shell.exit_code == 0
+    assert replaced_shell.cwd is None
     m2 = out.trajectories[0].steps[1].actions[0]
     assert m2.canonical is not None and m2.canonical.multi is not None
     assert m2.canonical.multi.actions == []
 
-    # 100-level deep nested multi merges iteratively without RecursionError.
+    # 100-level deep nested multi replaces iteratively without RecursionError.
     def _nested_multi(depth: int, *, exit_code: int | None = None) -> CanonicalAction:
         node = CanonicalAction(
-            shell_command=CanonicalShellCommand(
-                command="echo" if exit_code is None else None,
-                exit_code=exit_code,
-            )
+            shell_command=CanonicalShellCommand(command="echo", exit_code=exit_code)
         )
         for _ in range(depth):
             node = CanonicalAction(multi=CanonicalMultiAction(actions=[node]))
@@ -1453,8 +1476,8 @@ def test_noop_branch_targeting_current_head_creates_no_spurious_split() -> None:
     assert [s.message_text for s in rewind.steps] == ["a1", "a2"]
 
 
-def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
-    """Displaced children do not inherit pre-fork ``status`` or ``final_metrics``."""
+def test_displaced_child_resets_prefork_status_error_and_final_metrics() -> None:
+    """Displaced children exclude pre-fork ``status``, ``error``, and ``final_metrics``."""
     records: list[AtifRecord] = [
         _ev(
             "ev-0",
@@ -1462,6 +1485,7 @@ def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
             trajectory=TrajectoryPatch(
                 agent=AgentMetadataPatch(name="a"),
                 status="running",
+                error="pre-fork transient error",
                 final_metrics=FinalMetrics(total_steps=99, total_input_tokens=9999),
             ),
         ),
@@ -1470,7 +1494,7 @@ def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
             "2026-10-30T10:00:01Z",
             step=StepEvent(source="user", content=[ContentPartEvent(text="go")]),
         ),
-        # Retry 1: no post-fork status/final_metrics -> derived from step (`cancelled`, 1 step).
+        # Retry 1: no post-fork status/error/final_metrics -> derived status & metrics, error=None.
         _ev(
             "ev-2",
             "2026-10-30T10:00:02Z",
@@ -1481,7 +1505,7 @@ def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
                 metrics=StepMetrics(input_tokens=50, output_tokens=5),
             ),
         ),
-        # Retry 2: explicit post-fork status & final_metrics on suffix ARE honored.
+        # Retry 2: explicit post-fork status, error, & final_metrics on suffix ARE honored.
         _ev(
             "ev-3",
             "2026-10-30T10:00:03Z",
@@ -1497,6 +1521,7 @@ def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
             "2026-10-30T10:00:04Z",
             trajectory=TrajectoryPatch(
                 status="failed",
+                error="post-fork child failure",
                 final_metrics=FinalMetrics(total_steps=1, total_input_tokens=77),
             ),
         ),
@@ -1512,9 +1537,14 @@ def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
         ),
     ]
     out = consolidate(records)
+    trunk = out.get_trajectory("traj-1")
+    assert trunk is not None
+    assert trunk.trajectory.error == "pre-fork transient error"
+
     retry1 = out.get_trajectory("traj-1#retry-1")
     assert retry1 is not None
     assert retry1.trajectory.status == "cancelled"
+    assert retry1.trajectory.error is None
     assert retry1.trajectory.final_metrics is not None
     assert retry1.trajectory.final_metrics.total_steps == 1
     assert retry1.trajectory.final_metrics.total_input_tokens == 50
@@ -1522,6 +1552,7 @@ def test_displaced_child_resets_prefork_status_and_final_metrics() -> None:
     retry2 = out.get_trajectory("traj-1#retry-2")
     assert retry2 is not None
     assert retry2.trajectory.status == "failed"
+    assert retry2.trajectory.error == "post-fork child failure"
     assert retry2.trajectory.final_metrics is not None
     assert retry2.trajectory.final_metrics.total_input_tokens == 77
 
@@ -1880,3 +1911,120 @@ def test_consolidation_omits_create_time_unless_explicitly_supplied() -> None:
     explicit_out = consolidate(records, create_time="2026-10-30T18:00:07Z")
     assert explicit_out.meta.create_time == "2026-10-30T18:00:07Z"
     assert atif.validate_document(explicit_out) == []
+
+
+def test_explicit_event_linked_worker_retargets_to_displaced_branch() -> None:
+    """Event-linked worker retargets to main#retry-1 when its spawn event is displaced."""
+    records: list[AtifRecord] = [
+        MetaRecord(meta=DocumentMeta(document_type="events")),
+        _ev(
+            "e0",
+            "2026-10-30T10:00:00Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(agent=AgentMetadataPatch(name="orchestrator")),
+        ),
+        _ev(
+            "e1",
+            "2026-10-30T10:00:01Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            step=StepEvent(source="user", content=[ContentPartEvent(text="do task")]),
+        ),
+        # Step 2 on main is displaced when main later rewinds to e1.
+        _ev(
+            "e2",
+            "2026-10-30T10:00:02Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="spawning event-linked worker")],
+                stop_reason="completed",
+            ),
+        ),
+        # Event-linked worker omits parent_action_id and sets only parent_event_id="e2".
+        _ev(
+            "w-0",
+            "2026-10-30T10:00:03Z",
+            trajectory_id="worker",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(
+                parent_trajectory_id="main",
+                parent_reason="subagent",
+                parent_event_id="e2",
+                agent=AgentMetadataPatch(name="sub-worker"),
+            ),
+        ),
+        _ev(
+            "w-1",
+            "2026-10-30T10:00:04Z",
+            trajectory_id="worker",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="worker finished")],
+                stop_reason="completed",
+            ),
+        ),
+        # Pre-fork event-linked worker (parent_event_id="e1") MUST remain on main step 1.
+        _ev(
+            "p-0",
+            "2026-10-30T10:00:04Z",
+            trajectory_id="prefork-worker",
+            session_id="sess-1",
+            trajectory=TrajectoryPatch(
+                parent_trajectory_id="main",
+                parent_reason="subagent",
+                parent_event_id="e1",
+                agent=AgentMetadataPatch(name="prefork-sub"),
+            ),
+        ),
+        _ev(
+            "p-1",
+            "2026-10-30T10:00:04Z",
+            trajectory_id="prefork-worker",
+            session_id="sess-1",
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="prefork finished")],
+                stop_reason="completed",
+            ),
+        ),
+        # Main rewinds to e1, moving e2 onto step 2 of main#retry-1.
+        _ev(
+            "e3",
+            "2026-10-30T10:00:05Z",
+            trajectory_id="main",
+            session_id="sess-1",
+            branch=EventBranch(after_event_id="e1", reason="retry"),
+            step=StepEvent(
+                source="agent",
+                content=[ContentPartEvent(text="retried directly")],
+                stop_reason="completed",
+            ),
+        ),
+    ]
+
+    for self_contained in (False, True):
+        doc = consolidate(records, self_contained=self_contained)
+        assert atif.validate_document(doc) == []
+        assert atif.validate_bytes(atif.dumps(doc)) == []
+
+        retry = doc.get_trajectory("main#retry-1")
+        worker = doc.get_trajectory("worker")
+        prefork_worker = doc.get_trajectory("prefork-worker")
+        assert retry is not None and worker is not None and prefork_worker is not None
+
+        assert worker.trajectory.parent_trajectory_id == "main#retry-1"
+        assert worker.trajectory.parent_action_id is None
+        assert worker.trajectory.parent_event_id == "e2"
+        assert worker.trajectory.parent_step_id == 2
+        assert worker.trajectory.ancestor_trajectory_ids == ["main", "main#retry-1"]
+        assert worker.trajectory.trajectory_depth == 2
+        assert retry.trajectory.child_trajectory_ids == ["worker"]
+
+        assert prefork_worker.trajectory.parent_trajectory_id == "main"
+        assert prefork_worker.trajectory.parent_step_id == 1
+        assert prefork_worker.trajectory.ancestor_trajectory_ids == ["main"]
+        assert prefork_worker.trajectory.trajectory_depth == 1

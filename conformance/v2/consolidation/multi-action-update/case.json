@@ -1,0 +1,3 @@
+{
+  "description": "CanonicalMultiAction (multi) R2 updates treat multi.actions as an ordinary unkeyed array: full CanonicalAction items replace prior actions, omitted actions preserves prior actions untouched, and nested CanonicalAction.type discriminators are hydrated."
+}

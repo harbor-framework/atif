@@ -1,3 +1,3 @@
 {
-  "description": "Two retries and one rewind on the same parent (with omitted branch.reason) pinning per-(parent_trajectory_id, parent_reason) counter k in displacement order (Appendix A Row 8)."
+  "description": "Two retries and one rewind on the same parent (with omitted branch.reason) producing three distinct displaced branches with unique trajectory IDs and inferred parent_reason ('retry' for single agent step vs 'rewind' for multi-step/user branch)."
 }
