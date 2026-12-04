@@ -532,6 +532,7 @@ function checkProtoInt64Literals(rawLine, label, errors) {
   const stack = [];
   const n = rawLine.length;
   let i = 0;
+  let eventSeq = null;
 
   while (i < n) {
     const ch = rawLine[i];
@@ -601,6 +602,13 @@ function checkProtoInt64Literals(rawLine, label, errors) {
       }
       const token = rawLine.slice(i, end);
       if (top && !top.opaque) {
+        const isEventSeq =
+          stack.length === 2 &&
+          stack[0].kind === 'obj' &&
+          stack[0].key === 'event' &&
+          stack[1].kind === 'obj' &&
+          !stack[1].expectingKey &&
+          stack[1].key === 'seq';
         const isInt64Scalar = top.kind === 'obj' && !top.expectingKey && PROTO_INT64_KEYS.has(top.key);
         const isInt64ArrayItem = top.kind === 'arr' && PROTO_INT64_ARRAY_KEYS.has(top.key);
         if (isInt64Scalar || isInt64ArrayItem) {
@@ -608,11 +616,15 @@ function checkProtoInt64Literals(rawLine, label, errors) {
             const big = BigInt(token);
             if (big < INT64_MIN_BIG || big > INT64_MAX_BIG) {
               errors.push(`${label}.${top.key}: integer ${token} exceeds signed int64 range`);
+            } else if (isEventSeq) {
+              eventSeq = big;
             }
           } else {
             const num = Number(token);
             if (!Number.isFinite(num) || num < -INT64_FLOAT_LIMIT || num >= INT64_FLOAT_LIMIT) {
               errors.push(`${label}.${top.key}: integer ${token} exceeds signed int64 range`);
+            } else if (isEventSeq && Number.isSafeInteger(num)) {
+              eventSeq = BigInt(num);
             }
           }
         }
@@ -625,6 +637,7 @@ function checkProtoInt64Literals(rawLine, label, errors) {
       i += 1;
     }
   }
+  return { eventSeq };
 }
 
 function checkProtoInt32Ranges(root, label, errors) {
@@ -652,27 +665,63 @@ function checkProtoInt32Ranges(root, label, errors) {
   }
 }
 
-function checkTokenInclusivity(metrics, label, errors) {
-  if (!metrics || typeof metrics !== 'object') return;
-  const cacheSum = (metrics.cache_read_tokens ?? 0) + (metrics.cache_write_tokens ?? 0);
-  if (typeof metrics.input_tokens === 'number' && metrics.input_tokens < cacheSum) {
+function checkTokenInclusivity(metrics, label, errors, isFinal = false) {
+  if (!isPlainObject(metrics)) return;
+  const inputKey = isFinal ? 'total_input_tokens' : 'input_tokens';
+  const outputKey = isFinal ? 'total_output_tokens' : 'output_tokens';
+  const cacheReadKey = isFinal ? 'total_cache_read_tokens' : 'cache_read_tokens';
+  const cacheWriteKey = isFinal ? 'total_cache_write_tokens' : 'cache_write_tokens';
+  const reasoningKey = isFinal ? 'total_reasoning_tokens' : 'reasoning_tokens';
+
+  const hasCache = metrics[cacheReadKey] !== undefined || metrics[cacheWriteKey] !== undefined;
+  if (hasCache && metrics[inputKey] === undefined) {
     errors.push(
-      `${label}: input_tokens (${metrics.input_tokens}) < cache_read_tokens + cache_write_tokens (${cacheSum})`
+      `${label}: ${inputKey} is required when ${cacheReadKey} or ${cacheWriteKey} is set`
     );
+  } else if (typeof metrics[inputKey] === 'number') {
+    const cacheSum =
+      (typeof metrics[cacheReadKey] === 'number' ? metrics[cacheReadKey] : 0) +
+      (typeof metrics[cacheWriteKey] === 'number' ? metrics[cacheWriteKey] : 0);
+    if (hasCache && metrics[inputKey] < cacheSum) {
+      errors.push(
+        `${label}: ${inputKey} (${metrics[inputKey]}) < ${cacheReadKey} + ${cacheWriteKey} (${cacheSum})`
+      );
+    }
   }
-  if (
-    typeof metrics.output_tokens === 'number' &&
-    typeof metrics.reasoning_tokens === 'number' &&
-    metrics.output_tokens < metrics.reasoning_tokens
+  const hasReasoning = metrics[reasoningKey] !== undefined;
+  if (hasReasoning && metrics[outputKey] === undefined) {
+    errors.push(`${label}: ${outputKey} is required when ${reasoningKey} is set`);
+  } else if (
+    typeof metrics[outputKey] === 'number' &&
+    typeof metrics[reasoningKey] === 'number' &&
+    metrics[outputKey] < metrics[reasoningKey]
   ) {
     errors.push(
-      `${label}: output_tokens (${metrics.output_tokens}) < reasoning_tokens (${metrics.reasoning_tokens})`
+      `${label}: ${outputKey} (${metrics[outputKey]}) < ${reasoningKey} (${metrics[reasoningKey]})`
     );
+  }
+  if (Array.isArray(metrics.granular)) {
+    for (let i = 0; i < metrics.granular.length; i += 1) {
+      checkTokenInclusivity(metrics.granular[i], `${label}.granular[${i}]`, errors, false);
+    }
+  }
+}
+
+function checkCanonicalMetrics(canonical, label, errors) {
+  if (!isPlainObject(canonical)) return;
+  if (isPlainObject(canonical.subagent) && isPlainObject(canonical.subagent.usage)) {
+    checkTokenInclusivity(canonical.subagent.usage, `${label}.subagent.usage`, errors, true);
+  }
+  if (isPlainObject(canonical.multi) && Array.isArray(canonical.multi.actions)) {
+    for (let i = 0; i < canonical.multi.actions.length; i += 1) {
+      checkCanonicalMetrics(canonical.multi.actions[i], `${label}.multi.actions[${i}]`, errors);
+    }
   }
 }
 
 const EXT_NAMESPACE_RDNS_RE = /^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+$/;
-const EXT_NAMESPACE_URI_RE = /^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+$/;
+const EXT_NAMESPACE_URI_RE =
+  /^[A-Za-z][A-Za-z0-9+.-]*:(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9\-._~:/?[\]@!$&'()*+,;=])+(?:#(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9\-._~:/?@!$&'()*+,;=])*)?$/;
 
 function isValidExtensionNamespace(ns) {
   return typeof ns === 'string' && (EXT_NAMESPACE_RDNS_RE.test(ns) || EXT_NAMESPACE_URI_RE.test(ns));
@@ -802,9 +851,9 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       continue;
     }
     checkProtoInt32Ranges(obj, `line ${lineNo}`, errors);
-    checkProtoInt64Literals(rawLines[i], `line ${lineNo}`, errors);
+    const { eventSeq } = checkProtoInt64Literals(rawLines[i], `line ${lineNo}`, errors);
     checkExtensionNamespaces(obj, `line ${lineNo}`, errors);
-    records.push({ lineNo, obj });
+    records.push({ lineNo, obj, eventSeq });
   }
 
   if (errors.length > 0) return errors;
@@ -825,6 +874,40 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
     errors.push(`line 1: expected document_type "${expectedMode}", got "${docType}"`);
   }
 
+  if (isPlainObject(first.meta) && isPlainObject(first.meta.manifest)) {
+    const manifest = first.meta.manifest;
+    if (Array.isArray(manifest.sessions)) {
+      for (let i = 0; i < manifest.sessions.length; i += 1) {
+        const sRec = manifest.sessions[i];
+        if (isPlainObject(sRec) && isPlainObject(sRec.session) && isPlainObject(sRec.session.final_metrics)) {
+          checkTokenInclusivity(
+            sRec.session.final_metrics,
+            `line 1 meta.manifest.sessions[${i}].session.final_metrics`,
+            errors,
+            true
+          );
+        }
+      }
+    }
+    if (Array.isArray(manifest.trajectories)) {
+      for (let i = 0; i < manifest.trajectories.length; i += 1) {
+        const tRec = manifest.trajectories[i];
+        if (
+          isPlainObject(tRec) &&
+          isPlainObject(tRec.trajectory) &&
+          isPlainObject(tRec.trajectory.final_metrics)
+        ) {
+          checkTokenInclusivity(
+            tRec.trajectory.final_metrics,
+            `line 1 meta.manifest.trajectories[${i}].trajectory.final_metrics`,
+            errors,
+            true
+          );
+        }
+      }
+    }
+  }
+
   const allowedBody =
     docType === 'events'
       ? new Set(['event', 'extension'])
@@ -835,8 +918,23 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
   const trajectoriesSeenForSession = new Set();
   const seenTrajectories = new Map(); // trajectory_id -> { lineNo, trajectory, stepIds: [], actionIds: Set }
   const seenEventsByTraj = new Map(); // trajectory_id -> Set<event_id>
-  const eventTrajStates = new Map(); // trajectory_id -> R2/R5/R7/R8/R10 step-coalescing tracker
+  const eventTrajStates = new Map(); // trajectory_id -> R2/R5/R7/R8/R9/R10 step-coalescing tracker
   let lastEventSeq = null;
+
+  const R9_ALLOWED_STEP_KEYS = new Set(['source', 'metrics', 'stop_reason', 'step_id', 'event_ids']);
+  const R9_EMPTY_LIST_OK_KEYS = new Set(['content', 'actions', 'citations']);
+
+  function isR9LateMetricsOrStop(stepEv) {
+    if (!isPlainObject(stepEv) || stepEv.source !== 'agent') return false;
+    if (stepEv.metrics === undefined && stepEv.stop_reason === undefined) return false;
+    if (stepEv.metrics === null && stepEv.stop_reason === null) return false;
+    for (const [k, v] of Object.entries(stepEv)) {
+      if (R9_ALLOWED_STEP_KEYS.has(k)) continue;
+      if (R9_EMPTY_LIST_OK_KEYS.has(k) && Array.isArray(v) && v.length === 0) continue;
+      return false;
+    }
+    return true;
+  }
 
   function getEventTrajState(tid) {
     let st = eventTrajStates.get(tid);
@@ -846,12 +944,14 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
         stepDeclaredActions: new Map(),
         responseIdToStep: new Map(),
         pendingActionRefs: [],
+        frozenUnresolvedRefs: [],
         nextStepToken: 1,
         currentStepToken: null,
         currentStepSource: null,
         currentStepResponseId: null,
         currentStepHasStopReason: false,
         currentStepObserved: false,
+        lastAgentStepToken: null,
         headEventId: null,
         snapshots: new Map(),
       };
@@ -861,14 +961,23 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
   }
 
   function restoreEventBranchState(st, afterId) {
+    for (const ref of st.pendingActionRefs) {
+      const stepActs = st.stepDeclaredActions.get(ref.stepToken);
+      if (!stepActs || !stepActs.has(ref.actionId)) {
+        st.frozenUnresolvedRefs.push({ lineNo: ref.lineNo, actionId: ref.actionId, pi: ref.pi });
+      }
+    }
     st.actionOwnerStep.clear();
+    st.stepDeclaredActions.clear();
     st.responseIdToStep.clear();
+    st.pendingActionRefs = [];
     if (!afterId || !st.snapshots.has(afterId)) {
       st.currentStepToken = null;
       st.currentStepSource = null;
       st.currentStepResponseId = null;
       st.currentStepHasStopReason = false;
       st.currentStepObserved = false;
+      st.lastAgentStepToken = null;
       st.headEventId = null;
       return;
     }
@@ -878,6 +987,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
     st.currentStepResponseId = snap.currentStepResponseId;
     st.currentStepHasStopReason = snap.currentStepHasStopReason;
     st.currentStepObserved = snap.currentStepObserved;
+    st.lastAgentStepToken = snap.lastAgentStepToken;
     st.headEventId = afterId;
 
     const chain = [];
@@ -894,14 +1004,21 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       const node = chain[idx];
       for (const [aid, tok] of node.addedActions) {
         st.actionOwnerStep.set(aid, tok);
+        if (!st.stepDeclaredActions.has(tok)) {
+          st.stepDeclaredActions.set(tok, new Set());
+        }
+        st.stepDeclaredActions.get(tok).add(aid);
       }
       if (node.addedResponse) {
         st.responseIdToStep.set(node.addedResponse[0], node.addedResponse[1]);
       }
+      for (const ref of node.addedActionRefs) {
+        st.pendingActionRefs.push(ref);
+      }
     }
   }
 
-  function resolveAgentStepToken(st, respId, addedRespBox) {
+  function resolveAgentStepToken(st, respId, addedRespBox, stepSource = 'agent') {
     if (respId !== null && st.responseIdToStep.has(respId)) {
       return st.responseIdToStep.get(respId);
     }
@@ -917,10 +1034,13 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
     const token = st.nextStepToken;
     st.nextStepToken += 1;
     st.currentStepToken = token;
-    st.currentStepSource = 'agent';
+    st.currentStepSource = stepSource;
     st.currentStepResponseId = respId;
     st.currentStepHasStopReason = false;
     st.currentStepObserved = false;
+    if (stepSource === 'agent') {
+      st.lastAgentStepToken = token;
+    }
     if (respId !== null) {
       st.responseIdToStep.set(respId, token);
       addedRespBox.value = [respId, token];
@@ -929,7 +1049,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
   }
 
   for (let i = 1; i < records.length; i += 1) {
-    const { lineNo, obj } = records[i];
+    const { lineNo, obj, eventSeq } = records[i];
     if (obj.type === 'meta') {
       errors.push(`line ${lineNo}: duplicate "meta" record not allowed`);
       continue;
@@ -951,13 +1071,13 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
         errors.push(`line ${lineNo}: "event" record requires an object "event" payload`);
         continue;
       }
-      if (typeof ev.seq === 'number' && Number.isInteger(ev.seq) && ev.seq >= 1) {
-        if (lastEventSeq !== null && ev.seq < lastEventSeq) {
+      if (eventSeq !== null && eventSeq >= 1n && eventSeq <= INT64_MAX_BIG) {
+        if (lastEventSeq !== null && eventSeq < lastEventSeq) {
           errors.push(
-            `line ${lineNo}: event.seq (${ev.seq}) decreases below previous event.seq (${lastEventSeq})`
+            `line ${lineNo}: event.seq (${eventSeq}) decreases below previous event.seq (${lastEventSeq})`
           );
         } else {
-          lastEventSeq = ev.seq;
+          lastEventSeq = eventSeq;
         }
       }
       const tid = obj.trajectory_id ?? `__session__:${obj.session_id}`;
@@ -988,10 +1108,11 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
         const parentForSnap = st.headEventId;
         const addedActions = [];
         const addedRespBox = { value: null };
+        const addedActionRefs = [];
         const respId =
           typeof ev.response_id === 'string' && ev.response_id.length > 0 ? ev.response_id : null;
         if (isPlainObject(ev.step)) {
-          let stepToken;
+          let stepToken = null;
           if (ev.step.source === 'user' || ev.step.source === 'system') {
             stepToken = st.nextStepToken;
             st.nextStepToken += 1;
@@ -1000,8 +1121,25 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             st.currentStepResponseId = null;
             st.currentStepHasStopReason = false;
             st.currentStepObserved = false;
+          } else if (respId !== null && st.responseIdToStep.has(respId)) {
+            stepToken = st.responseIdToStep.get(respId);
+            if (stepToken === st.currentStepToken && typeof ev.step.stop_reason === 'string') {
+              st.currentStepHasStopReason = true;
+            }
+          } else if (isR9LateMetricsOrStop(ev.step)) {
+            stepToken = st.lastAgentStepToken;
+            if (stepToken !== null) {
+              if (respId !== null && !st.responseIdToStep.has(respId)) {
+                st.responseIdToStep.set(respId, stepToken);
+                addedRespBox.value = [respId, stepToken];
+              }
+              if (stepToken === st.currentStepToken && typeof ev.step.stop_reason === 'string') {
+                st.currentStepHasStopReason = true;
+              }
+            }
           } else {
-            stepToken = resolveAgentStepToken(st, respId, addedRespBox);
+            const stepSource = typeof ev.step.source === 'string' ? ev.step.source : 'agent';
+            stepToken = resolveAgentStepToken(st, respId, addedRespBox, stepSource);
             if (respId !== null) {
               if (!st.responseIdToStep.has(respId)) {
                 st.responseIdToStep.set(respId, stepToken);
@@ -1015,39 +1153,43 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
               st.currentStepHasStopReason = true;
             }
           }
-          if (!st.stepDeclaredActions.has(stepToken)) {
-            st.stepDeclaredActions.set(stepToken, new Set());
-          }
-          const stepActs = st.stepDeclaredActions.get(stepToken);
-          if (Array.isArray(ev.step.actions)) {
-            const seenInEvent = new Set();
-            for (const act of ev.step.actions) {
-              if (!isPlainObject(act) || typeof act.action_id !== 'string') continue;
-              const owner = st.actionOwnerStep.get(act.action_id);
-              if (seenInEvent.has(act.action_id) || (owner !== undefined && owner !== stepToken)) {
-                errors.push(
-                  `line ${lineNo}: duplicate-action-id "${act.action_id}" across distinct steps in trajectory "${obj.trajectory_id}"`
-                );
-              } else {
-                if (owner === undefined) {
-                  addedActions.push([act.action_id, stepToken]);
-                }
-                st.actionOwnerStep.set(act.action_id, stepToken);
-                stepActs.add(act.action_id);
-              }
-              seenInEvent.add(act.action_id);
+          if (stepToken !== null) {
+            if (!st.stepDeclaredActions.has(stepToken)) {
+              st.stepDeclaredActions.set(stepToken, new Set());
             }
-          }
-          if (Array.isArray(ev.step.content)) {
-            for (let pi = 0; pi < ev.step.content.length; pi += 1) {
-              const part = ev.step.content[pi];
-              if (
-                isPlainObject(part) &&
-                typeof part.action_id === 'string' &&
-                part.action_id.length > 0 &&
-                !stepActs.has(part.action_id)
-              ) {
-                st.pendingActionRefs.push({ lineNo, stepToken, actionId: part.action_id, pi });
+            const stepActs = st.stepDeclaredActions.get(stepToken);
+            if (Array.isArray(ev.step.actions)) {
+              const seenInEvent = new Set();
+              for (const act of ev.step.actions) {
+                if (!isPlainObject(act) || typeof act.action_id !== 'string') continue;
+                const owner = st.actionOwnerStep.get(act.action_id);
+                if (seenInEvent.has(act.action_id) || (owner !== undefined && owner !== stepToken)) {
+                  errors.push(
+                    `line ${lineNo}: duplicate-action-id "${act.action_id}" across distinct steps in trajectory "${obj.trajectory_id}"`
+                  );
+                } else {
+                  if (owner === undefined) {
+                    addedActions.push([act.action_id, stepToken]);
+                  }
+                  st.actionOwnerStep.set(act.action_id, stepToken);
+                  stepActs.add(act.action_id);
+                }
+                seenInEvent.add(act.action_id);
+              }
+            }
+            if (Array.isArray(ev.step.content)) {
+              for (let pi = 0; pi < ev.step.content.length; pi += 1) {
+                const part = ev.step.content[pi];
+                if (
+                  isPlainObject(part) &&
+                  typeof part.action_id === 'string' &&
+                  part.action_id.length > 0 &&
+                  !stepActs.has(part.action_id)
+                ) {
+                  const refEntry = { lineNo, stepToken, actionId: part.action_id, pi };
+                  st.pendingActionRefs.push(refEntry);
+                  addedActionRefs.push(refEntry);
+                }
               }
             }
           }
@@ -1061,7 +1203,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             }
             st.stepDeclaredActions.get(owner).add(ev.action.action_id);
           } else {
-            const stepToken = resolveAgentStepToken(st, respId, addedRespBox);
+            const stepToken = resolveAgentStepToken(st, respId, addedRespBox, 'agent');
             st.actionOwnerStep.set(ev.action.action_id, stepToken);
             if (!st.stepDeclaredActions.has(stepToken)) {
               st.stepDeclaredActions.set(stepToken, new Set());
@@ -1083,18 +1225,66 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             currentStepResponseId: st.currentStepResponseId,
             currentStepHasStopReason: st.currentStepHasStopReason,
             currentStepObserved: st.currentStepObserved,
+            lastAgentStepToken: st.lastAgentStepToken,
             addedActions,
             addedResponse: addedRespBox.value,
+            addedActionRefs,
           });
           st.headEventId = ev.event_id;
         }
       }
 
-      if (isPlainObject(ev.step) && isPlainObject(ev.step.metrics)) {
-        checkTokenInclusivity(ev.step.metrics, `line ${lineNo} event.step.metrics`, errors);
+      if (isPlainObject(ev.session) && isPlainObject(ev.session.final_metrics)) {
+        checkTokenInclusivity(
+          ev.session.final_metrics,
+          `line ${lineNo} event.session.final_metrics`,
+          errors,
+          true
+        );
       }
-      if (isPlainObject(ev.action) && isPlainObject(ev.action.metrics)) {
-        checkTokenInclusivity(ev.action.metrics, `line ${lineNo} event.action.metrics`, errors);
+      if (isPlainObject(ev.trajectory) && isPlainObject(ev.trajectory.final_metrics)) {
+        checkTokenInclusivity(
+          ev.trajectory.final_metrics,
+          `line ${lineNo} event.trajectory.final_metrics`,
+          errors,
+          true
+        );
+      }
+      if (isPlainObject(ev.step)) {
+        if (isPlainObject(ev.step.metrics)) {
+          checkTokenInclusivity(ev.step.metrics, `line ${lineNo} event.step.metrics`, errors);
+        }
+        if (Array.isArray(ev.step.actions)) {
+          for (const act of ev.step.actions) {
+            if (!isPlainObject(act)) continue;
+            if (isPlainObject(act.metrics)) {
+              checkTokenInclusivity(
+                act.metrics,
+                `line ${lineNo} event.step.actions(${act.action_id ?? ''}).metrics`,
+                errors
+              );
+            }
+            if (isPlainObject(act.canonical)) {
+              checkCanonicalMetrics(
+                act.canonical,
+                `line ${lineNo} event.step.actions(${act.action_id ?? ''}).canonical`,
+                errors
+              );
+            }
+          }
+        }
+      }
+      if (isPlainObject(ev.action)) {
+        if (isPlainObject(ev.action.metrics)) {
+          checkTokenInclusivity(ev.action.metrics, `line ${lineNo} event.action.metrics`, errors);
+        }
+        if (isPlainObject(ev.action.canonical)) {
+          checkCanonicalMetrics(
+            ev.action.canonical,
+            `line ${lineNo} event.action.canonical`,
+            errors
+          );
+        }
       }
     }
 
@@ -1108,6 +1298,14 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             `line ${lineNo}: "session" row for "${obj.session_id}" must precede all "trajectory" rows for that session`
           );
         }
+        if (isPlainObject(obj.session) && isPlainObject(obj.session.final_metrics)) {
+          checkTokenInclusivity(
+            obj.session.final_metrics,
+            `line ${lineNo} session.final_metrics`,
+            errors,
+            true
+          );
+        }
         seenSessions.add(obj.session_id);
       } else if (obj.type === 'trajectory') {
         if (obj.session_id) trajectoriesSeenForSession.add(obj.session_id);
@@ -1119,6 +1317,9 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
         if (!isPlainObject(t)) {
           errors.push(`line ${lineNo}: "trajectory" record requires an object "trajectory" payload`);
           continue;
+        }
+        if (isPlainObject(t.final_metrics)) {
+          checkTokenInclusivity(t.final_metrics, `line ${lineNo} trajectory.final_metrics`, errors, true);
         }
         if (t.parent_trajectory_id === undefined) {
           if (t.trajectory_depth !== undefined && t.trajectory_depth !== 0) {
@@ -1213,6 +1414,13 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             if (isPlainObject(action.metrics)) {
               checkTokenInclusivity(action.metrics, `line ${lineNo} action(${action.action_id}).metrics`, errors);
             }
+            if (isPlainObject(action.canonical)) {
+              checkCanonicalMetrics(
+                action.canonical,
+                `line ${lineNo} action(${action.action_id}).canonical`,
+                errors
+              );
+            }
           }
         }
         if (Array.isArray(stObj.content)) {
@@ -1231,9 +1439,21 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
 
   if (docType === 'events') {
     for (const [tid, st] of eventTrajStates.entries()) {
+      const emittedRefs = new Set();
+      for (const ref of st.frozenUnresolvedRefs) {
+        const key = `${ref.lineNo}:${ref.pi}:${ref.actionId}`;
+        if (emittedRefs.has(key)) continue;
+        emittedRefs.add(key);
+        errors.push(
+          `line ${ref.lineNo}: event.step.content[${ref.pi}].action_id "${ref.actionId}" not declared in the same logical step of trajectory "${tid}"`
+        );
+      }
       for (const ref of st.pendingActionRefs) {
         const stepActs = st.stepDeclaredActions.get(ref.stepToken);
         if (!stepActs || !stepActs.has(ref.actionId)) {
+          const key = `${ref.lineNo}:${ref.pi}:${ref.actionId}`;
+          if (emittedRefs.has(key)) continue;
+          emittedRefs.add(key);
           errors.push(
             `line ${ref.lineNo}: event.step.content[${ref.pi}].action_id "${ref.actionId}" not declared in the same logical step of trajectory "${tid}"`
           );

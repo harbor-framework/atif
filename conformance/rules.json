@@ -142,7 +142,7 @@
       "severities": [
         "ERROR"
       ],
-      "summary": "Inclusive token accounting violation (input_tokens < cache_read_tokens + cache_write_tokens or output_tokens < reasoning_tokens, including total_* on FinalMetrics and GranularTokenUsage)."
+      "summary": "Inclusive token accounting violation: cache_read_tokens/cache_write_tokens require input_tokens >= cache_read_tokens + cache_write_tokens, and reasoning_tokens requires output_tokens >= reasoning_tokens (including total_* on FinalMetrics and GranularTokenUsage)."
     },
     "reader-headerless-stream": {
       "category": "reader",
