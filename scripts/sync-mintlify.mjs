@@ -40,8 +40,6 @@ function formatReferenceSidebarTitle(slug, title) {
   switch (slug) {
     case 'canonical-actions':
       return 'Canonical Actions';
-    case 'extensions':
-      return 'Official Extensions';
     case 'projections':
       return 'Wire & Warehouse Projections';
     case 'harness-examples':

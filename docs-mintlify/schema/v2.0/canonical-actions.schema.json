@@ -364,6 +364,10 @@
         },
         "exit_code": {
           "type": "integer"
+        },
+        "timeout_sec": {
+          "type": "number",
+          "minimum": 0
         }
       }
     },
@@ -493,6 +497,14 @@
         "diff": {
           "type": "string"
         },
+        "lines_added": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines_deleted": {
+          "type": "integer",
+          "minimum": 0
+        },
         "before_digest": {
           "$ref": "common-defs.schema.json#/$defs/Sha256Urn"
         },
@@ -562,7 +574,7 @@
         "glob_pattern": {
           "type": "string"
         },
-        "recursive": {
+        "recurse": {
           "type": "boolean"
         }
       }
@@ -622,7 +634,7 @@
           "type": "string",
           "minLength": 1
         },
-        "recursive": {
+        "recurse": {
           "type": "boolean"
         },
         "before_digest": {

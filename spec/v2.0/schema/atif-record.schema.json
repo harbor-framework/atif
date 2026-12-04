@@ -86,6 +86,7 @@
       "additionalProperties": false,
       "properties": {
         "title": { "type": "string" },
+        "principal": { "$ref": "common-defs.schema.json#/$defs/Principal" },
         "start_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "end_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "final_metrics": { "$ref": "common-defs.schema.json#/$defs/FinalMetrics" },
@@ -101,6 +102,7 @@
       "additionalProperties": false,
       "properties": {
         "title": { "type": "string" },
+        "principal": { "$ref": "common-defs.schema.json#/$defs/Principal" },
         "tags": {
           "type": "array",
           "items": { "type": "string" }
@@ -130,8 +132,9 @@
         "trajectory_depth": { "type": "integer", "minimum": 0 },
         "version": { "type": "string" },
         "title": { "type": "string" },
+        "principal": { "$ref": "common-defs.schema.json#/$defs/Principal" },
         "status": { "$ref": "common-defs.schema.json#/$defs/TrajectoryStatus" },
-        "error": { "type": "string" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "start_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "end_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "agent": { "$ref": "common-defs.schema.json#/$defs/AgentMetadata" },
@@ -181,8 +184,9 @@
         "trajectory_depth": { "type": "integer", "minimum": 0 },
         "version": { "type": "string" },
         "title": { "type": "string" },
+        "principal": { "$ref": "common-defs.schema.json#/$defs/Principal" },
         "status": { "$ref": "common-defs.schema.json#/$defs/TrajectoryStatus" },
-        "error": { "type": "string" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "start_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "end_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "agent": { "$ref": "common-defs.schema.json#/$defs/AgentMetadataPatch" },
@@ -235,8 +239,9 @@
         "parent_steps_excluded": { "type": "boolean" },
         "version": { "type": "string" },
         "title": { "type": "string" },
+        "principal": { "$ref": "common-defs.schema.json#/$defs/Principal" },
         "status": { "$ref": "common-defs.schema.json#/$defs/TrajectoryStatus" },
-        "error": { "type": "string" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "agent": { "$ref": "common-defs.schema.json#/$defs/AgentMetadataPatch" },
         "environments": {
           "type": "array",
@@ -270,13 +275,14 @@
         "task_id": { "type": "string" },
         "task_detached": { "type": "boolean" },
         "errored": { "type": "boolean" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "name": { "type": "string", "minLength": 1 },
         "uri": { "$ref": "common-defs.schema.json#/$defs/ArdUrn" },
         "arguments": { "$ref": "common-defs.schema.json#/$defs/JsonObject" },
         "approval": { "$ref": "common-defs.schema.json#/$defs/ApprovalInfo" },
         "output": {
           "type": "array",
-          "items": { "$ref": "common-defs.schema.json#/$defs/ContentPart" }
+          "items": { "$ref": "common-defs.schema.json#/$defs/OutputContentPart" }
         },
         "canonical": { "$ref": "canonical-actions.schema.json#/$defs/CanonicalActionStrict" },
         "model": { "$ref": "common-defs.schema.json#/$defs/ModelMetadata" },
@@ -305,13 +311,14 @@
         "task_id": { "type": "string" },
         "task_detached": { "type": "boolean" },
         "errored": { "type": "boolean" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "name": { "type": "string", "minLength": 1 },
         "uri": { "$ref": "common-defs.schema.json#/$defs/ArdUrn" },
         "arguments": { "$ref": "common-defs.schema.json#/$defs/JsonObject" },
         "approval": { "$ref": "common-defs.schema.json#/$defs/ApprovalInfo" },
         "output": {
           "type": "array",
-          "items": { "$ref": "common-defs.schema.json#/$defs/ContentPartEvent" }
+          "items": { "$ref": "common-defs.schema.json#/$defs/OutputContentPartEvent" }
         },
         "canonical": { "$ref": "canonical-actions.schema.json#/$defs/CanonicalActionPartial" },
         "model": { "$ref": "common-defs.schema.json#/$defs/ModelMetadata" },
@@ -353,7 +360,7 @@
           "type": "array",
           "items": { "$ref": "common-defs.schema.json#/$defs/Citation" }
         },
-        "error": { "type": "string" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "stop_reason": { "$ref": "common-defs.schema.json#/$defs/StopReason" },
         "metrics": { "$ref": "common-defs.schema.json#/$defs/StepMetrics" },
         "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
@@ -391,7 +398,7 @@
           "type": "array",
           "items": { "$ref": "common-defs.schema.json#/$defs/Citation" }
         },
-        "error": { "type": "string" },
+        "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "stop_reason": { "$ref": "common-defs.schema.json#/$defs/StopReason" },
         "metrics": { "$ref": "common-defs.schema.json#/$defs/StepMetrics" },
         "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },

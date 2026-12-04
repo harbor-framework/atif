@@ -81,6 +81,23 @@
       "type": "string",
       "enum": ["system", "user", "agent"]
     },
+    "Principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "identifier": { "type": "string", "minLength": 1 },
+        "extensions": { "$ref": "#/$defs/Extensions" }
+      }
+    },
+    "ErrorInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "extensions": { "$ref": "#/$defs/Extensions" }
+      }
+    },
     "StopReason": {
       "type": "string",
       "minLength": 1,
@@ -89,6 +106,7 @@
         "tools",
         "cancelled",
         "max_tokens",
+        "context_limit",
         "timed_out",
         "errored",
         "refused"
@@ -141,6 +159,10 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["media_type"],
+      "anyOf": [
+        { "required": ["digest"] },
+        { "required": ["uri"] }
+      ],
       "properties": {
         "digest": { "$ref": "#/$defs/Sha256Urn" },
         "uri": { "type": "string", "minLength": 1 },
@@ -166,6 +188,10 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["media_type"],
+      "anyOf": [
+        { "required": ["digest"] },
+        { "required": ["uri"] }
+      ],
       "properties": {
         "digest": { "$ref": "#/$defs/Sha256Urn" },
         "uri": { "type": "string", "minLength": 1 },
@@ -200,27 +226,152 @@
       "oneOf": [
         {
           "required": ["text"],
-          "properties": { "type": { "const": "text" } }
+          "properties": { "type": { "const": "text" } },
+          "not": {
+            "anyOf": [
+              { "required": ["reasoning"] },
+              { "required": ["data"] },
+              { "required": ["source"] },
+              { "required": ["action_id"] }
+            ]
+          }
         },
         {
           "required": ["reasoning"],
-          "properties": { "type": { "const": "reasoning" } }
+          "properties": { "type": { "const": "reasoning" } },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["data"] },
+              { "required": ["source"] },
+              { "required": ["action_id"] }
+            ]
+          }
         },
         {
           "required": ["data"],
-          "properties": { "type": { "const": "data" } }
+          "properties": { "type": { "const": "data" } },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["reasoning"] },
+              { "required": ["source"] },
+              { "required": ["action_id"] }
+            ]
+          }
         },
         {
           "required": ["source"],
           "properties": {
             "type": { "enum": ["image", "audio", "video", "document"] }
+          },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["reasoning"] },
+              { "required": ["data"] },
+              { "required": ["action_id"] }
+            ]
           }
         },
         {
           "required": ["action_id"],
-          "properties": { "type": { "const": "action" } }
+          "properties": { "type": { "const": "action" } },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["reasoning"] },
+              { "required": ["data"] },
+              { "required": ["source"] }
+            ]
+          }
         }
       ]
+    },
+    "OutputContentPartType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "reasoning",
+        "data",
+        "image",
+        "audio",
+        "video",
+        "document"
+      ]
+    },
+    "OutputContentPartBase": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": { "$ref": "#/$defs/OutputContentPartType" },
+        "text": { "type": "string" },
+        "reasoning": { "$ref": "#/$defs/ReasoningContent" },
+        "data": { "$ref": "#/$defs/JsonObject" },
+        "source": { "$ref": "#/$defs/MediaSource" },
+        "truncated_fields": { "$ref": "#/$defs/TruncatedFieldsMap" },
+        "extensions": { "$ref": "#/$defs/Extensions" }
+      },
+      "oneOf": [
+        {
+          "required": ["text"],
+          "properties": { "type": { "const": "text" } },
+          "not": {
+            "anyOf": [
+              { "required": ["reasoning"] },
+              { "required": ["data"] },
+              { "required": ["source"] }
+            ]
+          }
+        },
+        {
+          "required": ["reasoning"],
+          "properties": { "type": { "const": "reasoning" } },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["data"] },
+              { "required": ["source"] }
+            ]
+          }
+        },
+        {
+          "required": ["data"],
+          "properties": { "type": { "const": "data" } },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["reasoning"] },
+              { "required": ["source"] }
+            ]
+          }
+        },
+        {
+          "required": ["source"],
+          "properties": {
+            "type": { "enum": ["image", "audio", "video", "document"] }
+          },
+          "not": {
+            "anyOf": [
+              { "required": ["text"] },
+              { "required": ["reasoning"] },
+              { "required": ["data"] }
+            ]
+          }
+        }
+      ]
+    },
+    "OutputContentPart": {
+      "description": "Consolidated Action.output ContentPart (excludes 'action' parts; type discriminator required).",
+      "type": "object",
+      "allOf": [
+        { "$ref": "#/$defs/OutputContentPartBase" },
+        { "required": ["type"] }
+      ]
+    },
+    "OutputContentPartEvent": {
+      "description": "Streaming Action.output ContentPart in events documents (excludes 'action' parts; type discriminator optional).",
+      "$ref": "#/$defs/OutputContentPartBase"
     },
     "ContentPart": {
       "description": "Consolidated ContentPart (type discriminator required in trajectories documents).",

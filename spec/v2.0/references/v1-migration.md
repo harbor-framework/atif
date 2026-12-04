@@ -12,7 +12,7 @@ source_ref: "harbor-framework/harbor#4134"
 
 # ATIF v1.x to v2.0 Migration
 
-*Normative companion to [ATIF v2.0 Specification](../SPEC.md) · Legacy spec: [ATIF v1.8 Specification](../../v1.8/SPEC.md) · Round-trip extension schema: [`com.harborframework.v1`](./extensions.md#comharborframeworkv1).*
+*Normative companion to [ATIF v2.0 Specification](../SPEC.md) · Legacy spec: [ATIF v1.8 Specification](../../v1.8/SPEC.md) · Round-trip extension schema: [`com.harborframework.v1`](#v1-round-trip-extension).*
 
 ---
 
@@ -91,3 +91,40 @@ Recursively flatten `Trajectory.subagent_trajectories` into sibling `TrajectoryR
    - Otherwise: emit a synthetic `Action { action_id: "<step_id>-obs-<index>", type: "internal", name: "observation", output, canonical }`.
 4. **Multimodal `ObservationResult.content`**: Map each v1 `ContentPart` directly into `Action.output` (`{ type: "text", text }`, or `{ type: "image" | "audio", source: { media_type, uri: path, duration_sec? } }`) preserving exact part order.
 5. **`SubagentTrajectoryRef`**: Map `trajectory_id` → `CanonicalSubagent.trajectory_id`, `trajectory_path` → `CanonicalSubagent.uri`, and `extra.agent_name` / `subagent_type` → `CanonicalSubagent.agent_name` (using `canonical.multi` for `> 1` subagent or `CompactionInfo.compaction_trajectory_id` on compaction steps). Preserve `session_id` and remaining `extra` in `extensions["com.harborframework.v1"].subagent_trajectory_ref`.
+
+---
+
+## v1 Round-Trip Extension
+
+Placed under `extensions["com.harborframework.v1"]` on any container with `extensions` (commonly `Trajectory`, `AgentMetadata`, `ToolDefinition`, `Step`, `CompactionInfo`, `ContentPart`, `Action`) to enable lossless `v1.0–v1.8 <-> v2.0` round-tripping:
+
+```ts
+export interface HarborV1CompatExtension {
+  schema_version?: string;
+  omitted_session_id?: boolean;
+  omitted_trajectory_id?: boolean;
+  llm_call_count?: number;
+  message_was_string?: boolean;
+  continued_trajectory_ref?: string;
+  subagent_trajectory_ref?: Record<string, unknown>[];
+  extra?: Record<string, unknown>;
+  tool_call_extra?: Record<string, unknown>;
+  observation_extra?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+```
+
+Converters MAY store additional lossless round-trip metadata keys under `com.harborframework.v1`.
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | `string` | Original ATIF v1.x schema version string (e.g., `"ATIF-v1.6"`). |
+| `omitted_session_id` | `boolean` | `true` if `Trajectory.session_id` was omitted in the source v1.7+ document. |
+| `omitted_trajectory_id` | `boolean` | `true` if `Trajectory.trajectory_id` was omitted in the source v1.x document. |
+| `llm_call_count` | `number` | Explicit ATIF v1.7 `Step.llm_call_count` (`0`, `1`, or `> 1`) preserved for round-tripping. |
+| `message_was_string` | `boolean` | `true` if v1.x `Step.message` was serialized as a bare string rather than `ContentPart[]`. |
+| `continued_trajectory_ref` | `string` | Original `Trajectory.continued_trajectory_ref` path when upgrading an isolated continuation file. |
+| `subagent_trajectory_ref` | `Record<string, unknown>[]` | Original v1.x `SubagentTrajectoryRef` entries (`session_id`, `extra`, or multi-ref compaction metadata). |
+| `extra` | `Record<string, unknown>` | Unpromoted keys preserved from v1.x `extra`. |
+| `tool_call_extra` | `Record<string, unknown>` | Unpromoted keys preserved from v1.x `ToolCall.extra` on `Action`. |
+| `observation_extra` | `Record<string, unknown>` | Unpromoted keys preserved from v1.x `Observation.extra` / `ObservationResult.extra` on `Action`. |

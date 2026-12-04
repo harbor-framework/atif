@@ -16,8 +16,7 @@ Every page on this site exposes a raw `.md` mirror (append `.md` or send `Accept
 | Core v2.0 Specification (Working Draft) | [`/spec/v2.0/index.md`](/spec/v2.0/index.md) | Dual-mode NDJSON spec, lineage, actions, compaction, blobs |
 | Full Docs Bundle | [`/llms-full.txt`](https://atif.harborframework.com/llms-full.txt) | Complete Mintlify site concatenated in Markdown |
 | Canonical Actions | [`/spec/v2.0/references/canonical-actions.md`](/spec/v2.0/references/canonical-actions.md) | Normative semantic action overlay catalog (Action.canonical) normalizing tool calls across agent harnesses. |
-| Official Extensions | [`/spec/v2.0/references/extensions.md`](/spec/v2.0/references/extensions.md) | Normative schemas for standardized com.harborframework.* extension namespaces covering evaluation grading, RL rollouts, and v1.x round-trip compatibility. |
-| Wire & Warehouse Projections | [`/spec/v2.0/references/projections.md`](/spec/v2.0/references/projections.md) | Normative JSON Schema 2020-12 mapping, Protocol Buffer wire serialization rules, and BigQuery/DuckDB/Parquet warehouse table projections. |
+| Wire & Warehouse Projections | [`/spec/v2.0/references/projections.md`](/spec/v2.0/references/projections.md) | Normative JSON Schema 2020-12 and Protocol Buffer wire projections, plus an informative SQL/Arrow/Parquet semantic warehouse schema. |
 | Harness Examples | [`/spec/v2.0/references/harness-examples.md`](/spec/v2.0/references/harness-examples.md) | Non-normative 1:1 streaming translation examples for Claude Code, OpenAI Codex CLI, Cursor CLI, and end-to-end consolidation fixtures. |
 | v1.x Migration | [`/spec/v2.0/references/v1-migration.md`](/spec/v2.0/references/v1-migration.md) | Normative format detection and lossless ATIF v1.0–v1.8 to v2.0 field mapping and round-trip rules. |
 | Record JSON Schema | [`atif-record.schema.json`](/schema/v2.0/atif-record.schema.json) | Machine-readable schema |

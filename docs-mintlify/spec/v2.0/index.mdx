@@ -17,8 +17,7 @@ description: "Core normative specification for Agent Trajectory Interchange Form
 - **Origin**: [Harbor RFC 0004 (PR #4134)](https://github.com/harbor-framework/harbor/pull/4134)
 - **Companion Documents**:
   - [Canonical Actions Catalog](/spec/v2.0/references/canonical-actions) *(Normative)*
-  - [Official Extension Namespaces](/spec/v2.0/references/extensions) *(Normative)*
-  - [Wire (Protobuf) & Warehouse (SQL) Projections](/spec/v2.0/references/projections) *(Normative)*
+  - [Wire (Protobuf) & Warehouse (SQL) Projections](/spec/v2.0/references/projections) *(JSON Schema & Protobuf normative; SQL warehouse projection informative)*
   - [ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration) *(Normative)*
   - [Translating Native Harness Formats](/spec/v2.0/references/harness-examples) *(Non-normative)*
 - **Machine-Readable Schemas & Fixtures**:
@@ -89,9 +88,9 @@ An implementation MAY conform to one or more of the following roles:
 
 ### Companion Documents and Schema Precedence
 
-This document and its normative companion references ([Canonical Actions Catalog](/spec/v2.0/references/canonical-actions), [Official Extension Namespaces](/spec/v2.0/references/extensions), [Wire & Warehouse Projections](/spec/v2.0/references/projections), and [ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration)) define the authoritative data model, behavioral invariants, and consolidation semantics. [Translating Native Harness Formats](/spec/v2.0/references/harness-examples) is non-normative.
+This document and its normative companion references ([Canonical Actions Catalog](/spec/v2.0/references/canonical-actions), the JSON Schema and Protobuf sections of [Wire & Warehouse Projections](/spec/v2.0/references/projections), and [ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration)) define the authoritative data model, behavioral invariants, and consolidation semantics. [Translating Native Harness Formats](/spec/v2.0/references/harness-examples) and the SQL warehouse table projection ([`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) and the warehouse section of [Wire & Warehouse Projections](/spec/v2.0/references/projections)) are non-normative.
 
-The machine-readable schemas ([`atif-record.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif-record.schema.json), [`canonical-actions.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/canonical-actions.schema.json), [`common-defs.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/common-defs.schema.json), [`atif.proto`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif.proto), and [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql)) are co-maintained projections of this specification. Where a prose behavioral or cross-record invariant cannot be expressed in JSON Schema, Protobuf, or SQL alone, this specification governs.
+The machine-readable wire schemas ([`atif-record.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif-record.schema.json), [`canonical-actions.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/canonical-actions.schema.json), [`common-defs.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/common-defs.schema.json), and [`atif.proto`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif.proto)) are co-maintained normative projections of this specification, while [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) is an informative semantic/structural reference schema. Where a prose behavioral or cross-record invariant cannot be expressed in JSON Schema or Protobuf alone, this specification governs.
 
 ### Notation and Terminology
 
@@ -202,11 +201,11 @@ export type AtifRecord =
 
 ```ts
 export interface DocumentMeta {
-  schema_version: "ATIF-v2.0";
-  document_type: DocumentType;
-  create_time?: Timestamp;
-  manifest?: DocumentManifest;
-  extensions?: Extensions;
+  schema_version: "ATIF-v2.0";   // Required: ATIF wire version
+  document_type: DocumentType;   // Required: "events" | "trajectories"
+  create_time?: Timestamp;       // Optional: RFC 3339 write timestamp
+  manifest?: DocumentManifest;   // Optional ("trajectories" only): head-of-file directory preview
+  extensions?: Extensions;       // Optional: document-level extension metadata
 }
 
 export interface DocumentManifest {
@@ -215,18 +214,10 @@ export interface DocumentManifest {
 }
 ```
 
-| Field | Type | Requirement | Description |
-| :--- | :--- | :--- | :--- |
-| `schema_version` | `"ATIF-v2.0"` | Required | Declares the ATIF wire version. |
-| `document_type` | `DocumentType` | Required | `"events"` or `"trajectories"`. |
-| `create_time` | `Timestamp` | Optional | RFC 3339 timestamp when the document was written. |
-| `manifest` | `DocumentManifest` | Optional (`trajectories` only) | Head-of-file directory preview of sessions and trajectories in this file. |
-| `extensions` | `Extensions` | Optional | Document-level extension metadata. |
-
 **`meta.manifest` preview rules:**
 
-- Entries use the `SessionRecord` and `TrajectoryRecord` shapes with all inner `session` and `trajectory` fields optional (including `trajectory.agent`).
-- Producers SHOULD include lightweight summary fields (`agent: { name, role, model: { name } }`, lineage fields, `title`, `status`, `step_count`, `first_step_id`, `start_time`, `end_time`, `final_metrics`, `tags`) and SHOULD omit large catalogs (`system_instructions`, `tools`, `skills`, `mcp_servers`, `subagents`).
+- Entries use the `SessionRecord` and `TrajectoryRecord` shapes with all inner `session` and `trajectory` fields optional (including `trajectory.agent`). Every populated manifest field MUST agree with the corresponding body record.
+- Producers SHOULD include lightweight summary fields (`agent: { name, role, model: { name } }`, lineage fields, `title`, `status`, `step_count`, `first_step_id`, `start_time`, `end_time`, `final_metrics`, `tags`) and MUST NOT inline large catalogs (`system_instructions`, `tools`, `skills`, `mcp_servers`, `subagents`).
 - Body records remain authoritative during full hydration.
 
 ### Extension Payload
@@ -245,7 +236,7 @@ export interface ExtensionPayload {
 1. **Header dispatch**: Readers MUST dispatch on line 1 `meta.document_type`, never on filename extension alone. For mixed v1.x/v2.0 inputs, apply the 4-step format detection procedure in [ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration#format-detection).
 2. **Compression**: Readers SHOULD transparently decompress `.zst` and `.gz` wrappers.
 3. **Line length floor**: Readers MUST support single NDJSON lines of **at least 16 MiB** (for large `agent.tools` catalogs).
-4. **Forward compatibility**: Readers MUST ignore unknown fields on `DocumentMeta`, MUST skip records with unknown `type` values, and SHOULD accept any `ATIF-v2.x` minor version.
+4. **Forward compatibility and lenient reading**: Readers SHOULD be lenient by default unless strict validation is requested. Readers MUST ignore unknown fields on `DocumentMeta`, MUST skip records with unknown `type` values, and SHOULD accept any `ATIF-v2.x` minor version.
 5. **Lenient `protojson` integer parsing**: Canonical ATIF JSON writers MUST emit integer fields (`step_id`, `input_tokens`, `size_bytes`, `original_bytes`, `seq`, etc.) as JSON numbers. Because standard Proto3 `protojson` encoders quote `int64` values as decimal strings (e.g., `"1200"`), readers SHOULD leniently accept decimal-string representations for integer fields.
 
 ---
@@ -263,27 +254,33 @@ flowchart LR
 
 ### Session
 
-A `Session` groups one or more related trajectories under a shared `session_id`:
+A `Session` groups one or more related trajectories under a shared `session_id` (sharing lightweight [`Principal`](#session) and [`ErrorInfo`](#session) structs reused across `Trajectory`, `Step`, and `Action`):
 
 ```ts
+export interface Principal {
+  identifier?: string;      // Optional caller/actor identifier
+  extensions?: Extensions;  // Vendor/tenant attributes (e.g., tenant_id, service_account)
+}
+
+export interface ErrorInfo {
+  code?: string;            // Optional machine-readable error code
+  message?: string;         // Optional human-readable error message
+  extensions?: Extensions;  // Additional details (e.g., stacktrace, retryable, span IDs)
+}
+
 export interface Session {
-  title?: string;
-  start_time?: Timestamp;
-  end_time?: Timestamp;
-  final_metrics?: FinalMetrics;
-  tags?: string[];
-  extensions?: Extensions;
+  title?: string;                 // Optional human-readable session title
+  principal?: Principal;          // Optional caller/actor attribution
+  start_time?: Timestamp;         // Derived: earliest start_time among trajectories matching session_id
+  end_time?: Timestamp;           // Derived: latest end_time among trajectories matching session_id
+  final_metrics?: FinalMetrics;   // Derived: native-step rollup scoped to matching session_id
+  tags?: string[];                // Optional free-form session tags
+  extensions?: Extensions;        // Optional namespaced session metadata
 }
 ```
 
-| Field | Type | Origin | Description |
-| :--- | :--- | :--- | :--- |
-| `title` | `string` | Optional | Human-readable session title. |
-| `start_time` | `Timestamp` | Derived | Earliest trajectory `start_time` in this file. |
-| `end_time` | `Timestamp` | Derived | Latest trajectory `end_time` in this file. |
-| `final_metrics` | [`FinalMetrics`](#step-and-final-metrics) | Derived | Rollup across native steps (`original_trajectory_id == null`) in this file. |
-| `tags` | `string[]` | Optional | Free-form session tags. |
-| `extensions` | [`Extensions`](#extensions-model) | Optional | Namespaced session metadata. |
+- `start_time`, `end_time`, and `final_metrics` are derived strictly over trajectories matching this `session_id` in the file (see [Step and Final Metrics](#step-and-final-metrics) for native-step rollup rules).
+- Synthesizing a `SessionRecord` during consolidation is optional when no `{ session }` event appeared in the stream; when emitted, it MUST obey the scoped rollup rules.
 
 ### Trajectory
 
@@ -314,8 +311,9 @@ export interface Trajectory {
 
   version?: string;
   title?: string;
+  principal?: Principal;
   status?: "running" | "completed" | "failed" | "cancelled" | "max_steps" | "context_limit" | string;
-  error?: string;
+  error?: ErrorInfo;
   start_time?: Timestamp;
   end_time?: Timestamp;
 
@@ -344,8 +342,10 @@ export interface Trajectory {
 | `child_trajectory_ids` | `string[]` | Derived | Direct child `trajectory_id`s in chronological order. |
 | `trajectory_depth` | `number` | Derived | 0-based tree depth (`0` on root trajectories). |
 | `version` | `string` | Optional | Revision or etag when a trajectory record is updated over time. |
+| `title` | `string` | Optional | Human-readable trajectory title. |
+| `principal` | `Principal` | Optional | Caller/actor identity (`identifier` + optional `extensions`); when omitted, consumers MAY fall back to the parent trajectory or `Session.principal`. |
 | `status` | `string` | Optional / Derived | Open vocabulary: `"running"`, `"completed"`, `"failed"`, `"cancelled"`, `"max_steps"`, `"context_limit"`. |
-| `error` | `string` | Optional | Fatal trajectory-level error when `status` is `"failed"` or `"cancelled"`. |
+| `error` | `ErrorInfo` | Optional | Structured fatal trajectory-level error (`{ code?, message?, extensions? }`) when `status` is `"failed"` or `"cancelled"`. |
 | `start_time` | `Timestamp` | Derived | Earliest step `start_time` (or earliest event timestamp). |
 | `end_time` | `Timestamp` | Derived | Latest step or action timestamp (falls back to event timestamp only when `step_count == 0`). |
 | `agent` | [`AgentMetadata`](#agent-metadata) | Required on full `trajectory` body records; optional in `meta.manifest` | Agent harness and model configuration. |
@@ -391,8 +391,8 @@ export interface Step {
   actions?: Action[];
   citations?: Citation[];
 
-  error?: string;
-  stop_reason?: "completed" | "tools" | "cancelled" | "max_tokens" | "timed_out" | "errored" | "refused" | string;
+  error?: ErrorInfo;
+  stop_reason?: "completed" | "tools" | "cancelled" | "max_tokens" | "context_limit" | "timed_out" | "errored" | "refused" | string;
 
   metrics?: StepMetrics;
   truncated_fields?: Record<string, TruncationInfo>;
@@ -414,8 +414,8 @@ export interface Step {
 | `content` | [`ContentPart[]`](#multimodal-content-and-citations) | Optional | Optional | Interleaved multimodal blocks and `{ type: "action", action_id }` invocation markers in exact generation order. |
 | `actions` | [`Action[]`](#actions-and-approvals) | Optional | Optional | Actions executed during this step. |
 | `citations` | [`Citation[]`](#multimodal-content-and-citations) | Optional | Optional | Cited sources or grounding references returned for this step. |
-| `error` | `string` | Optional | Optional | Error description when the step itself failed (`stop_reason: "errored"`). |
-| `stop_reason` | `string` | Optional | Optional | Open vocabulary: `"completed"`, `"tools"`, `"cancelled"`, `"max_tokens"`, `"timed_out"`, `"errored"`, `"refused"`. |
+| `error` | `ErrorInfo` | Optional | Optional | Structured error (`{ code?, message?, extensions? }`) when the step itself failed (`stop_reason: "errored"`). |
+| `stop_reason` | `string` | Optional | Optional | Open vocabulary: `"completed"`, `"tools"`, `"cancelled"`, `"max_tokens"`, `"context_limit"`, `"timed_out"`, `"errored"`, `"refused"`. |
 | `metrics` | [`StepMetrics`](#step-and-final-metrics) | Optional | Optional | Token, cost, latency, and RL token-ID metrics for this step. |
 | `truncated_fields`, `extensions` | maps | Optional | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
 
@@ -428,8 +428,10 @@ export interface Step {
 ### Multimodal Content and Citations
 
 ```ts
-export type ContentPartType =
-  | "text" | "reasoning" | "data" | "image" | "audio" | "video" | "document" | "action";
+export type OutputContentPartType =
+  | "text" | "reasoning" | "data" | "image" | "audio" | "video" | "document";
+
+export type ContentPartType = OutputContentPartType | "action";
 
 export interface ContentPart {
   type?: ContentPartType;
@@ -440,6 +442,10 @@ export interface ContentPart {
   action_id?: string;
   truncated_fields?: Record<string, TruncationInfo>;
   extensions?: Extensions;
+}
+
+export interface OutputContentPart extends Omit<ContentPart, "type" | "action_id"> {
+  type?: OutputContentPartType;
 }
 
 export interface ReasoningContent {
@@ -467,7 +473,7 @@ export interface Citation {
   - `"reasoning"` → `reasoning` (`text` is verbatim CoT or a summary when `summarized: true`, and is omitted when provider-redacted; `signature` holds a verification signature or encrypted payload)
   - `"data"` → `data` (structured JSON object)
   - `"image"`, `"audio"`, `"video"`, `"document"` → `source` (`MediaSource`, extending `BlobReference` with optional `duration_sec` for audio/video)
-  - `"action"` → `action_id` (interleaved invocation marker referencing an `Action` in `Step.actions[]`)
+  - `"action"` → `action_id` (interleaved invocation marker referencing an `Action` in `Step.actions[]`; valid only in `Step.content`, MUST NOT appear in `Action.output`)
 - `ContentPart` maps 1:1 to a Proto3 `oneof` (`text | reasoning | data | source | action_id`).
 - `ContentPart.type` is optional in `"events"` documents (inferred from the populated key or `source.media_type` prefix `image/*`, `audio/*`, `video/*`, or `"document"` otherwise) and MUST be populated in `"trajectories"` documents and SQL projections.
 - `Citation.uri` is an RFC 3986 URI (web URL, file URI, or document URI); `title`, `cited_text`, and provider-specific `extensions` (such as span offsets, PDF pages, or confidence scores) are optional.
@@ -480,30 +486,19 @@ When an agent or harness compacts, truncates, or injects context mid-trajectory,
 export interface CompactionInfo {
   trigger?: "limit" | "manual" | "agent" | "subagent_handoff" | "pruning" | "injection" | string;
   boundary?: "replace" | "truncate" | "append" | string;
-  event_id_start?: string;
-  event_id_end?: string;
-  step_id_start?: number;
-  step_id_end?: number;
-  summary?: string;
-  tokens_before?: number;
-  tokens_after?: number;
-  compaction_trajectory_id?: string;
+  event_id_start?: string;             // First event_id in the compacted range
+  event_id_end?: string;               // Last event_id in the compacted range
+  step_id_start?: number;              // Derived: 1-based start step_id resolved from event_id_start
+  step_id_end?: number;                // Derived: 1-based end step_id resolved from event_id_end
+  summary?: string;                    // Summary or handoff prompt replacing compacted history
+  tokens_before?: number;              // Context token count before compaction
+  tokens_after?: number;               // Context token count after compaction
+  compaction_trajectory_id?: string;   // Child trajectory_id when parent_reason is "compaction"
   extensions?: Extensions;
 }
 ```
 
-| Field | Type | Origin | Description |
-| :--- | :--- | :--- | :--- |
-| `trigger` | `string` | Optional | Open vocabulary: `"limit"`, `"manual"`, `"agent"`, `"subagent_handoff"`, `"pruning"`, `"injection"`. |
-| `boundary` | `string` | Optional | Open vocabulary: `"replace"`, `"truncate"`, `"append"` (see semantics below). |
-| `event_id_start`, `event_id_end` | `string` | Optional | First and last `event_id` in the compacted range. |
-| `step_id_start`, `step_id_end` | `number` | Derived | 1-based start and end `step_id` resolved from `event_id_start`/`event_id_end`. |
-| `summary` | `string` | Optional | Summary or handoff prompt replacing compacted history. |
-| `tokens_before`, `tokens_after` | `number` | Optional | Context token counts before and after compaction. |
-| `compaction_trajectory_id` | `string` | Optional | Child `trajectory_id` when compaction ran as `parent_reason: "compaction"`. |
-| `extensions` | `Extensions` | Optional | Namespaced compaction metadata. |
-
-**`boundary` semantics:**
+**`boundary` semantics (open vocabulary):**
 
 | Value | Meaning |
 | :--- | :--- |
@@ -530,12 +525,13 @@ export interface Action {
   task_id?: string;
   task_detached?: boolean;
   errored?: boolean;
+  error?: ErrorInfo;
 
   name?: string;
   uri?: ArdUrn | string;
   arguments?: Record<string, unknown>;
   approval?: ApprovalInfo;
-  output?: ContentPart[];
+  output?: OutputContentPart[];
   canonical?: CanonicalAction;
 
   model?: ModelMetadata;
@@ -566,12 +562,13 @@ export interface ApprovalInfo {
 | `environment_name` | `string` | Optional | Optional | Target `EnvironmentDefinition.name` in `Trajectory.environments[]` (defaults to `environments[0]`). |
 | `task_id` | `string` | Optional | Optional | Correlates background launch, status-poll, send-input, and completion actions. |
 | `task_detached` | `boolean` | Optional | Optional | `true` when spawning a background task that outlives this step. |
-| `errored` | `boolean` | Optional | Optional | `true` on tool error or non-zero exit status (sticky during merge). |
+| `errored` | `boolean` | Optional | Optional | `true` on tool error or non-zero exit status (sticky during merge; implied `true` when `error` is set). |
+| `error` | `ErrorInfo` | Optional | Optional | Structured action error (`{ code?, message?, extensions? }`); setting `error` implies sticky `errored: true` during consolidation. |
 | `name` | `string` | Optional on output updates | Required | Raw tool or action name emitted by the harness. |
 | `uri` | `ArdUrn` \| `string` | Optional | Optional | ARD URN or tool URI (see [Resource Identifiers](#resource-identifiers)). |
 | `arguments` | `Record<string, unknown>` | Optional | Optional | Raw tool call arguments. |
 | `approval` | `ApprovalInfo` | Optional | Optional | Human, agent, or policy approval decision (`decision` and `authority` are closed vocabularies). |
-| `output` | [`ContentPart[]`](#multimodal-content-and-citations) | Optional | Optional | Multimodal action result parts. |
+| `output` | [`OutputContentPart[]`](#multimodal-content-and-citations) | Optional | Optional | Multimodal action result parts (excludes `"action"` parts). |
 | `canonical` | [`CanonicalAction`](/spec/v2.0/references/canonical-actions) | Optional | Optional | Harness-agnostic semantic overlay (see [Canonical Actions Catalog](/spec/v2.0/references/canonical-actions)). |
 | `model`, `metrics` | [`ModelMetadata`](#model-metadata), [`StepMetrics`](#step-and-final-metrics) | Optional | Optional | Populated when the action itself performs an internal LLM call. |
 | `start_time`, `end_time` | `Timestamp` | Optional | Optional / Derived | Action start and end timestamps. |
@@ -872,8 +869,10 @@ export interface GranularTokenUsage {
 - `time_to_first_token_ms` measures request-sent to first model token received on streaming calls; `duration_ms` measures total LLM inference wall time (streaming decode time is `duration_ms - time_to_first_token_ms`).
 - `response_id` carries the provider inference ID (e.g., Anthropic `message.id`, OpenAI `response_id`).
 - `prompt_token_ids`, `completion_token_ids`, and `logprobs` preserve token-level RL rollout data.
-- `FinalMetrics.total_llm_calls` sums LLM calls across serialized `step` records and tool-internal `Action.metrics` (counting `1` LLM call per `agent` step carrying non-action content, `metrics`, or `stop_reason`, plus `1` per `Action` carrying `action.metrics`); `total_duration_ms` is `end_time - start_time` in milliseconds.
-- Omit `FinalMetrics.total_cost_usd` if any metric-bearing step or action omits `cost_usd`, and emit `FinalMetrics.cost_source` only when all reported `cost_source` values agree.
+- `FinalMetrics.total_llm_calls` counts LLM calls across serialized `step` records in scope (using explicit non-negative `extensions["com.harborframework.v1"].llm_call_count` when present; otherwise `1` if `step.metrics` is present or `step.source == "agent"` with non-action content or `stop_reason`, else `0`) plus `1` per `Action` carrying `action.metrics`. Informational `canonical.subagent.usage` is never double-counted.
+- `FinalMetrics.total_cost_usd` uses all-or-nothing rollup: emit it only when every rolled-up `StepMetrics` (including tool-internal `Action.metrics`) has `cost_usd` set, and emit `FinalMetrics.cost_source` only when `total_cost_usd` is emitted and all non-null `cost_source` values agree.
+- `FinalMetrics.total_duration_ms` is `end_time - start_time` in milliseconds.
+- `Trajectory.final_metrics` sums that trajectory's serialized steps (plus tool-internal `Action.metrics`); `Session.final_metrics` sums only native steps (`original_trajectory_id == null`) of trajectories matching that `session_id` in the file.
 
 ---
 
@@ -892,7 +891,7 @@ export interface TruncationInfo {
 ```
 
 1. **Consolidation-time truncation by default**: On local disk, `"events"` producers SHOULD emit untruncated payloads and let Phase 3 truncate after folding. Producers MAY pre-populate `truncated_fields` under transport size caps (Phase 2 preserves pre-truncated parts unfolded).
-2. **Inline preview invariant**: When a field exceeds an inline threshold (recommended default: **16 KiB** for text/JSON, **0 bytes** for binary media), the inline field retains a valid preview of its normal type (a UTF-8 excerpt for string fields or a sampled JSON prefix for `data` / `arguments`).
+2. **Inline preview invariant**: When a field exceeds an inline threshold (recommended default: **16 KiB** for text/JSON, **0 bytes** for binary media), the inline field retains a valid preview of its normal type (a UTF-8 excerpt for string fields or a sampled JSON prefix for `data` / `arguments`). Catalog arrays on `AgentMetadata` (`tools`, `skills`, `subagents`, `mcp_servers`) MAY also be offloaded via `AgentMetadata.truncated_fields` with a `BlobReference`; reducing inline entries to summary stubs containing `name` (and `identifier`, when present) is RECOMMENDED.
 3. **Local field keying (no array-index paths)**: `truncated_fields` lives on the immediate owning object (`AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, `Trajectory`), keyed by local field path (e.g., `"system_instructions"`, `"text"`, `"reasoning.text"`, `"arguments.content"`, `"data.stdout"`).
 4. **Lossy truncation vs. lossless offloading**: `TruncationInfo.blob` points to the full payload when archived (`text/plain` for string targets, `application/json` for structured JSON targets) and is omitted for lossy truncation. Binary media parts use `ContentPart.source` (`MediaSource`) directly.
 
@@ -908,7 +907,8 @@ export interface BlobReference {
 }
 ```
 
-- `digest` is `"urn:sha256:<64-lowercase-hex>"`; `size_bytes` is the exact unencoded payload byte length.
+- At least one of `digest` or `uri` MUST be populated on every `BlobReference` (and `MediaSource`).
+- `digest` is `"urn:sha256:<64-lowercase-hex>"`; both `digest` and `size_bytes` are always computed over the exact unencoded, uncompressed logical payload bytes matching `media_type`.
 - `media_type` is an IANA MIME type (e.g., `"text/plain"`, `"application/json"`, `"image/png"`).
 - `uri` is an archive/file-relative URI (e.g., `"blobs/sha256/4a/<hex>"`) or an external RFC 3986 URI. Relative `BlobReference.uri` paths resolve against the archive root (for `.atif.tar.zst`) or the `.atif.jsonl` parent directory.
 
@@ -928,19 +928,13 @@ For single-file packaging of a consolidated trajectory document and its offloade
 
 ATIF v2.0 uses a uniform **`namespace` + JSON object** extension model keyed by reverse-DNS domain (e.g., `"com.anthropic.claude-code"`) or RFC 3986 URI across three layers:
 
-1. **Inline `extensions?: Extensions`**: Present on every record payload (`DocumentMeta`, `Session`/`SessionPatch`, `Trajectory`/`TrajectoryPatch`, `Step`, `TrajectoryEvent`) and first-class nested entity (`ContentPart`, `CompactionInfo`, `Action`, `ApprovalInfo`, `CanonicalAction`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `ModelMetadata`, `ToolDefinition`, `SkillDefinition`, `McpServerDefinition`, `SubagentDefinition`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Citation`). Omitted on the thin `AtifRecord` envelope and small leaf value structs (`DocumentManifest`, `ReasoningContent`, `MediaSource`, `BlobReference`, `TruncationInfo`, `GranularTokenUsage`, `CanonicalMcpProvenance`, and individual `Canonical*` variants).
+1. **Inline `extensions?: Extensions`**: Present on every record payload (`DocumentMeta`, `Session`/`SessionPatch`, `Trajectory`/`TrajectoryPatch`, `Step`, `TrajectoryEvent`) and first-class nested entity (`Principal`, `ErrorInfo`, `ContentPart`, `CompactionInfo`, `Action`, `ApprovalInfo`, `CanonicalAction`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `ModelMetadata`, `ToolDefinition`, `SkillDefinition`, `McpServerDefinition`, `SubagentDefinition`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Citation`). Omitted on the thin `AtifRecord` envelope and small leaf value structs (`DocumentManifest`, `ReasoningContent`, `MediaSource`, `BlobReference`, `TruncationInfo`, `GranularTokenUsage`, `CanonicalMcpProvenance`, and individual `Canonical*` variants).
 2. **Standalone `ExtensionRecord` lines**: Appendable anywhere after line 1 in both `"events"` and `"trajectories"` documents (preserved pass-through by consolidation), carrying `{ namespace, data }` for out-of-band records such as `"com.example.annotation"`.
 3. **Canonical Action extensions (`CanonicalAction.extension`)**: Domain-specific semantic actions using `type: "extension"` and `CanonicalExtension { namespace, data? }` (see [Canonical Actions Catalog](/spec/v2.0/references/canonical-actions#extension)).
 
-### Official Harbor Namespaces
+### v1.x Round-Trip Namespace
 
-The normative schemas for the three official `com.harborframework.*` namespaces are specified in **[Official Extension Namespaces](/spec/v2.0/references/extensions)**:
-
-| Namespace Key | Placement | Summary |
-| :--- | :--- | :--- |
-| `"com.harborframework.evaluation"` | `Trajectory`, `Session` | Verifier grading (`reward`, `correct`, `verdict`, `benchmark`, `task_id`, `trial_id`, `verifier_version`, `rollout_rank`, `breakdown`). |
-| `"com.harborframework.rl"` | `Trajectory`, `Step` | RL rollout metadata (`prompt_id`, `group_index`, `total_reward`, `gamma`, `masked_out`, `target_policy_versions`; step `reward`, `done`, `policy_version`, `assistant_masks`, `env_tokens`, `env_masks`, `prefill_routed_experts`). |
-| `"com.harborframework.v1"` | Any container with `extensions` | Lossless ATIF v1.x round-trip fields (`schema_version`, `omitted_session_id`, `omitted_trajectory_id`, `llm_call_count`, `message_was_string`, `continued_trajectory_ref`, `subagent_trajectory_ref`, `extra`, `tool_call_extra`, `observation_extra`). |
+ATIF v2.0 standardizes one compatibility extension namespace—`"com.harborframework.v1"`—for lossless round-tripping with ATIF v1.0–v1.8 (specified in [ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration#v1-round-trip-extension)). Domain-specific metadata (such as evaluation grading, RL training signals, or observability correlation) SHOULD use reverse-DNS or URI-keyed namespaces defined by the owning tool or platform.
 
 ---
 
@@ -974,6 +968,7 @@ export interface TrajectoryEvent {
 
 export interface SessionPatch {
   title?: string;
+  principal?: Principal;
   tags?: string[];
   final_metrics?: FinalMetrics;
   extensions?: Extensions;
@@ -987,8 +982,9 @@ export interface TrajectoryPatch {
   parent_steps_excluded?: boolean;
   version?: string;
   title?: string;
+  principal?: Principal;
   status?: "running" | "completed" | "failed" | "cancelled" | "max_steps" | "context_limit" | string;
-  error?: string;
+  error?: ErrorInfo;
   agent?: AgentMetadata;
   environments?: EnvironmentDefinition[];
   final_metrics?: FinalMetrics;
@@ -1012,7 +1008,7 @@ export interface TrajectoryPatch {
 | `trajectory` | Optional | `TrajectoryPatch` (partial `agent` fields merge; `environments` upsert by `name` or replace when `name` omitted; explicit `final_metrics` preserved; `extensions` merged by top-level namespace key). |
 | `step` | Optional | Raw step slice or user/system/compaction turn. |
 | `action` | Optional | Standalone action declaration or output/enrichment update. |
-| `extensions` | Optional | Event/transport-level metadata (e.g., OTel `trace_id`/`span_id`, raw log offsets). |
+| `extensions` | Optional | Event/transport-level metadata (e.g., raw log offsets, broker sequence numbers). Persistent correlation (such as OpenTelemetry `trace_id`/`span_id`) belongs on `Trajectory.extensions`, `Step.extensions`, or `Action.extensions`. |
 
 ### Streaming and Branching Rules
 
@@ -1020,7 +1016,7 @@ export interface TrajectoryPatch {
 2. **Crash-tolerant readers**: Readers of `"events"` documents SHOULD ignore an unterminated or unparseable final line (partial crash write), SHOULD tolerate repeated compatible `meta` lines (from concatenated shards), and MAY accept headerless streams whose line 1 has `type: "event"`.
 3. **Linear by default**: Within a `trajectory_id`, each event implicitly follows the current stream head. Producers MUST emit `branch` only when rewinding, retrying, or switching branches—never on normal linear turns or tool outputs.
 4. **Branch payload constraint**: `branch` MAY appear standalone (no payload, e.g., an explicit rollback event) or paired with `step`. It MUST NOT be paired with `action`, `session`, or `trajectory` (consolidators ignore `branch` with a warning on those payloads).
-5. **Branch target locality**: When present, `branch.after_event_id` MUST reference an earlier `event_id` in the same `trajectory_id`. Omitting `after_event_id` branches from root (before all events).
+5. **Branch target locality**: When present, `branch.after_event_id` MUST reference an earlier `step` or `action` `event_id` (or standalone `branch` alias) in the same `trajectory_id` (not a `{ trajectory }` patch event). Omitting `after_event_id` branches from root (before all `step`/`action` events).
 6. **1-to-K event fan-out**: When one native harness record (`<uuid>`) expands into `K > 1` events, emit `"<uuid>#1"`, ..., `"<uuid>#(K-1)"` and bare `"<uuid>"` last so later references to `<uuid>` resolve.
 7. **`response_id` grouping**: Events sharing `response_id` always consolidate into the same `Step`.
 8. **Event-scoped `extensions`**: `TrajectoryEvent.extensions` carries transport-level metadata and is **not** copied onto consolidated `Step` or `Action` records.
@@ -1045,8 +1041,7 @@ A `"trajectories"` document (`.atif.jsonl` or [`.atif.tar.zst`](#portable-archiv
 ### Transitive Lineage and Scoped Rollups
 
 - Root trajectories set `ancestor_trajectory_ids: []` and `trajectory_depth: 0`, so `ancestor_trajectory_ids[0] ?? trajectory_id` yields the root trajectory ID without recursive traversal.
-- `Trajectory.final_metrics` sums that trajectory's serialized `step` records (plus tool-internal `Action.metrics`).
-- `Session.final_metrics` sums only native steps (`original_trajectory_id == null`) present in the file. Partial exports MAY contain lineage pointers referencing trajectories in external files.
+- `Trajectory.final_metrics` and per-`session_id` `Session.final_metrics` follow the scoped rollup rules in [Step and Final Metrics](#step-and-final-metrics). Partial exports MAY contain lineage pointers referencing trajectories in external files.
 
 ### Branching Modes
 
@@ -1081,16 +1076,17 @@ The **Stream Consolidation Algorithm** deterministically transforms an `"events"
 
 1. **Resolve predecessors and track cursor**:
    - Preserve `extension` records pass-through.
-   - Accumulate `{ session }` events per `session_id`.
-   - Deduplicate repeated `[trajectory_id, event_id]` events.
-   - Per `trajectory_id`, track current cursor `head` (initially `null`), predecessor links `prev[event_id]`, and displaced tips `(leaf_id, reason?)`:
-     - **Normal payload event** (`trajectory`, `step`, `action`): Link `prev[event_id] = head` and advance `head = event_id`. If `branch` is paired with `trajectory` or `action`, emit a warning and ignore `branch`.
-     - **Branch jump** (`event.branch` standalone or paired with `step`): Resolve `target = branch.after_event_id ?? null` (following any standalone-branch alias). If `after_event_id` is unknown, emit a warning and fall back to linear chaining. Otherwise, if `head != null and head != target`, record `(head, branch.reason)` as a displaced tip; set `head = target`. A standalone `branch` aliases its `event_id` to `head` without creating a graph node; a `branch + step` event links `prev[event_id] = head` and advances `head = event_id`.
+   - Deduplicate repeated `[trajectory_id, event_id]` (and `[session_id, event_id]` for `{ session }`) events.
+   - **Off-`prev` metadata patches (`{ session }`, `{ trajectory }`)**: Accumulate `{ session }` patches per `session_id` and `{ trajectory }` patches per `trajectory_id` outside `prev` using the [Field-Merge Operators](#field-level-merge-and-folding-rules) (so `prev` tracks only `step` and `action` execution events). If `branch` is paired with `session` or `trajectory`, emit a warning and ignore `branch` while keeping the patch. On `{ trajectory }`, metadata/configuration fields (`version`, `title`, `principal`, `agent`, `environments`, `tags`, `notes`, `truncated_fields`, `extensions`) form the shared base metadata inherited by both the trunk and all extracted off-trunk branches (including root branches); lineage (`parent_*`) and outcome (`status`, `error`, `final_metrics`) fields apply strictly to the **trunk** (off-trunk branches derive their own lineage, `status`, and `final_metrics` in Phase 3).
+   - Per `trajectory_id`, track current cursor `head` (initially `null`), predecessor links `prev[event_id]`, displaced tips `(leaf_id, reason?)`, and a trajectory-tree index of the declaring event for each `action_id` (populated from `step.actions[].action_id` and new standalone `{ action }` declarations):
+     - **Step event (`step` without `branch`)**: Link `prev[event_id] = head`, advance `head = event_id`, and index any newly declared `step.actions[].action_id` values.
+     - **Action event (`action`)**: If `branch` is paired with `action`, emit a warning and ignore `branch`. If `action.action_id` was already declared by an earlier event `decl_id` that is **not** on the active `head`'s predecessor chain (i.e., `decl_id` belongs to a displaced branch), link `prev[event_id]` to the tip of the displaced branch owning `decl_id` and advance that displaced tip without moving trunk `head`. Otherwise (new declaration or update on the active `head`'s chain), link `prev[event_id] = head`, advance `head = event_id`, and record `decl_id = event_id` if `action_id` is new.
+     - **Branch jump (`event.branch` standalone or paired with `step`)**: Resolve `target = branch.after_event_id ?? null` (following any standalone-branch alias). If `after_event_id` is unknown (or references a `{ trajectory }` patch event), emit a warning and fall back to linear chaining. Otherwise, if `head != null and head != target`, record `(head, branch.reason)` as a displaced tip; set `head = target`. A standalone `branch` aliases its `event_id` to `head` without creating a graph node; a `branch + step` event links `prev[event_id] = head`, advances `head = event_id`, and indexes any newly declared `step.actions[].action_id` values.
 2. **Extract trunk**: Walk `prev` backward from the final `head` to `null` and reverse to obtain `trunk = [e_1, ..., e_m]`.
 3. **Extract off-trunk branches**: For each unvisited displaced tip `(leaf_id, branch_reason)` in chronological order:
    - Walk `prev` backward until reaching `fork_event` (an ancestor on `trunk` or an earlier extracted branch) or `null` (root).
    - Skip chains containing no `step` or `action` events.
-   - Clone Phase 2 state immediately after `fork_event` (excluding trajectory `status`, `error`, and `final_metrics`, stamping pre-fork steps with `original_trajectory_id` and `original_trajectory_reason`, and never leaking post-fork parent events), fold the off-trunk events, and emit a child trajectory with:
+   - Seed with the shared base trajectory metadata from Phase 1 and clone Phase 2 step/action state immediately after `fork_event` (stamping pre-fork steps with `original_trajectory_id` and `original_trajectory_reason`, never leaking post-fork parent events), fold the off-trunk events, and emit a child trajectory with:
      - `parent_reason`: `branch_reason` if specified, else `"retry"` (single replaced `agent` step) or `"rewind"` (starts with `user` or spans multiple steps)
      - `trajectory_id`: a unique ID not used by any other trajectory in the document (e.g., `"<parent_id>#<parent_reason>-<k>"`)
      - `parent_trajectory_id`: trajectory owning `fork_event` (or trunk when forked from root)
@@ -1101,56 +1097,52 @@ If another trajectory in the stream references a `parent_event_id` or `parent_ac
 
 ### Phase 2: Turn State Machine and Event Folding
 
-Each linear event sequence (`trunk` and each child trajectory) is folded by a 3-state turn machine (`IDLE`, `GENERATING`, `OBSERVED`) backed by a trajectory-scoped action index `actions_by_id: Map<string, Action>` and a response index `steps_by_response_id: Map<string, Step>`.
+Each linear `step`/`action` event sequence (`trunk` and each child trajectory — `{ session }` and `{ trajectory }` patches are already accumulated off `prev` in Phase 1) is folded by a 3-state turn machine (`IDLE`, `GENERATING`, `OBSERVED`) backed by a trajectory-scoped action index `actions_by_id: Map<string, Action>` and a response index `steps_by_response_id: Map<string, Step>`.
 
 ```mermaid
 stateDiagram-v2
     direction LR
     [*] --> IDLE
-    IDLE --> IDLE : R3
+    IDLE --> IDLE : R3/R4
     IDLE --> GENERATING : R6
     GENERATING --> GENERATING : R7 / R8
     GENERATING --> OBSERVED : R2
     OBSERVED --> OBSERVED : R2 / R9
     OBSERVED --> GENERATING : R10
-    GENERATING --> IDLE : R4
-    OBSERVED --> IDLE : R4
+    GENERATING --> IDLE : R3/R4
+    OBSERVED --> IDLE : R3/R4
 ```
 
-Rules are evaluated in strict precedence order (`R1`, `R2`, `R3`/`R4`, `R5`, `R9`, then `R6`/`R7`/`R8`/`R10`):
+Rules are evaluated in strict precedence order (`R2`, `R3`/`R4`, `R5`, `R9`, then `R6`/`R7`/`R8`/`R10`):
 
 | Rule | State | Incoming Event | Condition | Next State | Action |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `R1` | Any | `{ session }` \| `{ trajectory }` | Always | Unchanged | Field-merge into `Session` (`session_id`) or `Trajectory` (`trajectory_id`). |
 | `R2` | Any | `{ action }` | `action_id` in `actions_by_id` | `OBSERVED` if owned by `current_step`, else unchanged | Update existing `Action` in place (see `R2` procedure below). |
-| `R3` | `IDLE` | `{ step }` (`user` \| `system`) | Always | `IDLE` | Append `user`/`system` `Step` (coalescing a `system` compaction boundary event with an immediately following summary-only compaction event; index declared `actions` in `actions_by_id`). |
-| `R4` | `GENERATING` \| `OBSERVED` | `{ step }` (`user` \| `system`) | Always | `IDLE` | Close `current_step`; append new `user`/`system` `Step` (indexing declared `actions` in `actions_by_id`). |
+| `R3`/`R4` | Any | `{ step }` (`user` \| `system`) | Always | `IDLE` | Close `current_step` if open; append `user`/`system` `Step` (coalescing a `system` compaction boundary event with an immediately following summary-only compaction event; index declared `actions` in `actions_by_id`). |
 | `R5` | Any | `{ step }` (`agent`) \| `{ action }` | `response_id` matches existing `step_k` (and not `R2`) | Unchanged | Merge event directly into `step_k` and index newly declared `actions` (handles out-of-order `response_id`-tagged events). |
 | `R9` | Any | `{ step }` (`agent`) | Event has **only** `metrics` and/or `stop_reason` | Unchanged | Attach late metrics/stop_reason to current or most recent agent `Step` (no-op if none exists). |
-| `R6` | `IDLE` | `{ step }` (`agent`) \| `{ action }` (new) | Has content, actions, or non-empty turn | `GENERATING` | Open new `Step(source="agent")` as `current_step`, merge event, and index declared `actions`. |
 | `R7` | `GENERATING` | `{ step }` (`agent`) \| `{ action }` (new) | (`response_id` matches `current_step`) OR (`response_id` unset AND `current_step.stop_reason` unset) | `GENERATING` | Coalesce into `current_step`: append `event_id`, append `content` (synthesizing `{ type: "action", action_id }` for standalone `{ action }`), upsert `actions`, snapshot-replace `metrics`. |
-| `R8` | `GENERATING` | `{ step }` (`agent`) \| `{ action }` (new) | (`response_id` differs from `current_step`) OR (`response_id` unset AND `current_step.stop_reason` set) | `GENERATING` | Close `current_step`; open new `Step(source="agent")`, merge event, and index declared `actions`. |
-| `R10` | `OBSERVED` | `{ step }` (`agent`) \| `{ action }` (new) | New model `content`, new `response_id`, or new `action_id` after `current_step`'s actions resolved | `GENERATING` | Close `current_step`; open new `Step(source="agent")`, merge event, and index declared `actions`. |
+| `R6`/`R8`/`R10` | `IDLE` / `GENERATING` / `OBSERVED` | `{ step }` (`agent`) \| `{ action }` (new) | Not matched above (`IDLE` non-empty turn `R6`; `GENERATING` mismatched `response_id` or `stop_reason` set `R8`; `OBSERVED` new turn `R10`) | `GENERATING` | Close `current_step` if open; open new `Step(source="agent")` as `current_step`, merge event, and index declared `actions`. |
 
 #### `R2` Action Update Procedure
 
-1. **In-place merge**: Look up the existing `Action` in `actions_by_id` (retaining the entry in `actions_by_id` for the lifetime of the trajectory). Append `event_id` to `Action.event_ids`, append `output` parts (per [`ContentPart` Folding Rules](#field-level-merge-and-folding-rules)), and field-merge present `canonical`, `approval`, `extensions`, and sticky `errored` fields.
+1. **In-place merge**: Look up the existing `Action` in `actions_by_id` (retaining the entry in `actions_by_id` for the lifetime of the trajectory). Append `event_id` to `Action.event_ids`, append `output` parts (per [`ContentPart` Folding Rules](#field-level-merge-and-folding-rules)), and field-merge present `canonical`, `approval`, `error`, `extensions`, and sticky `errored` fields (presence of `action.error` sets sticky `errored = true`).
 2. **Timestamp advancement**: When the incoming event carries `action.end_time` or `output` updates (defaulting `incoming_end_time` to `event.timestamp` if `action.end_time` is omitted), set `Action.end_time = max(Action.end_time, incoming_end_time)` and advance the owning step's `end_time = max(step.end_time, Action.end_time)`. Metadata-only enrichments without `end_time` or `output` leave existing `end_time` values unchanged.
 3. **State transition**: If the updated `Action` is owned by `current_step`, transition to `OBSERVED`. *(Detached background tasks close at launch with their launch output; later polls and completions are distinct actions correlated by `task_id`.)*
 
 #### Live Incremental Consolidation
 
-Phase 2 MAY fold `event` records incrementally for live UIs and online-RL consumers. Because a later `event.branch` jump can retroactively move prior trunk events onto an off-trunk branch in Phase 1, live snapshots are provisional until stream close or checkpoint finalization; persisted `.atif.jsonl` files (carrying derived headers and `meta.manifest`) are batch-written on finalization.
+Phase 2 MAY fold `event` records incrementally for live UIs and online-RL consumers. Because a later `event.branch` jump can retroactively move prior trunk events onto an off-trunk branch in Phase 1, live snapshots are provisional until stream close or checkpoint finalization; persisted `.atif.jsonl` files (carrying derived headers and `meta.manifest`) are batch-written on finalization. Live or pre-finalization references and annotations SHOULD anchor on `event_id` (using `Step.event_ids[0]` as the canonical step-level anchor) rather than `step_id`.
 
 ### Field-Level Merge and Folding Rules
 
-#### Field-Merge Operators (`R1`, `R2`, `R5`–`R10`)
+#### Field-Merge Operators (`Phase 1`, `R2`, `R5`–`R10`)
 
 Consolidation uses deterministic typed merge operators (never arbitrary recursive deep-merge):
 
-- **Scalars, unkeyed arrays, and opaque JSON objects** (`status`, `title`, `tags`, `arguments`, `parameters`, etc.): Last non-null value replaces the prior value.
+- **Scalars, unkeyed arrays, and opaque JSON objects** (`status`, `title`, `tags`, `arguments`, `parameters`, `CanonicalMultiAction.actions`, etc.): Last non-null value replaces the prior value.
 - **Keyed `*Definition[]` catalog arrays** (`AgentMetadata.{skills, mcp_servers, subagents, tools}`, `Trajectory.environments`): Upsert by `name`—when incoming entries specify `name`, field-merge into an existing entry with the same `name` or append if new; when incoming entries omit `name`, replace the array.
-- **Typed sub-structs** (`Session`, `Trajectory`, `AgentMetadata`, `ModelMetadata`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Action`, `ApprovalInfo`, and a matching-variant `CanonicalAction` sub-struct): Merge present non-null fields (omitted fields stay intact). If an incoming `CanonicalAction` selects a different variant, it replaces the prior variant so at most one semantic variant remains populated.
+- **Typed sub-structs** (`Session`, `Trajectory`, `Principal`, `ErrorInfo`, `AgentMetadata`, `ModelMetadata`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Action`, `ApprovalInfo`, and a matching-variant `CanonicalAction` sub-struct): Merge present non-null fields (omitted fields stay intact). If an incoming `CanonicalAction` selects a different variant, it replaces the prior variant so at most one semantic variant remains populated.
 - **Keyed maps** (`extensions`, `truncated_fields`): Top-level key replace (`target[key] = incoming[key]`, with no recursive merge inside a namespace object).
 - **Append-only streams** (`Step.content`, `Step.citations`, `Action.output`, `event_ids`): Append in encounter order, applying the `ContentPart` folding rules below.
 
@@ -1164,7 +1156,7 @@ Consolidation uses deterministic typed merge operators (never arbitrary recursiv
 
 #### In-Place Action Updates, Pre-Truncation, and Metrics Snapshots
 
-- **`Action` & `CanonicalAction` updates**: Every declared `Action` stays in `actions_by_id` for the lifetime of the trajectory, so `R2` supports multi-chunk `output` streaming and post-hoc `canonical`, `approval`, or `extensions` enrichments (e.g., `{ shell_command: { exit_code: 0 } }`) even after the action or step has closed.
+- **`Action` & `CanonicalAction` updates**: Every declared `Action` stays in `actions_by_id` for the lifetime of the trajectory, so `R2` supports multi-chunk `output` streaming and post-hoc `canonical`, `approval`, or `extensions` enrichments (e.g., `{ shell_command: { exit_code: 0 } }`) even after the action or step has closed. Setting `Action.error` implies sticky `errored = true`.
 - **`truncated_fields` preservation**: Pre-existing `truncated_fields` maps on `AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, and `Trajectory` are preserved untouched through Phase 2 (and prevent folding on `ContentPart`). Phase 3 applies configured inline truncation and optional `BlobReference` extraction only to remaining oversized fields.
 - **`Step.metrics` snapshot replacement**: Within a single `Step`, each non-null scalar token/cost field on an incoming `StepMetrics` replaces the step's prior value for that field. When a step carries `metrics`, copy `event.response_id` into `Step.metrics.response_id` if unset (do not create an empty `metrics` object).
 
@@ -1174,10 +1166,10 @@ Consolidation uses deterministic typed merge operators (never arbitrary recursiv
 2. **Apply truncation and blob offloading**: Apply configured inline preview truncation (`16 KiB` recommended default) and optional `BlobReference` extraction to oversized fields not already in `truncated_fields`.
 3. **Resolve lineage indices**: Compute `parent_step_id`, `ancestor_trajectory_ids`, `child_trajectory_ids`, and `trajectory_depth` using an inverted index mapping `Step.event_ids`, `Action.event_ids`, and `Action.action_id` to `step.step_id` (for a non-step `parent_event_id`, `parent_step_id` falls back to the last parent step opened before it).
 4. **Number steps and trim Delta prefixes**: Number `Step.step_id` `1..N` in fold order. For Delta branches (`parent_steps_excluded: true`), drop unchanged leading prefix steps `1..p` and set `first_step_id` to the first remaining `step_id` (omitted when `step_count == 0`).
-5. **Resolve compaction step ranges**: Resolve `CompactionInfo.step_id_start` and `step_id_end` from `event_id_start`/`event_id_end` (header events before Step 1 resolve to `1`).
-6. **Derive `Trajectory.status`**: When unset, derive from the last step's `stop_reason`: `"completed"` → `"completed"`, `"cancelled"` → `"cancelled"`, `"errored" | "timed_out" | "refused"` → `"failed"`, else `"running"`.
-7. **Compute rollups**: Compute `Trajectory.{start_time, end_time, step_count, final_metrics}` (falling back to event timestamps for `end_time` only when `step_count == 0`, and preserving explicit `TrajectoryPatch.final_metrics`), plus `Session.{start_time, end_time, final_metrics}` over native steps (`original_trajectory_id == null`) when emitting a `session` record.
-8. **Emit `"trajectories"` NDJSON**: Write records obeying [Record Ordering and Self-Containment](#record-ordering-and-self-containment): line 1 `MetaRecord` (with `create_time` and recommended `manifest`), optional `SessionRecord`s, `TrajectoryRecord` + ascending `StepRecord`s, and pass-through `ExtensionRecord`s.
+5. **Resolve compaction step ranges**: Resolve `CompactionInfo.step_id_start` and `step_id_end` from `event_id_start`/`event_id_end` (pre-Step-1 header events, including `{ trajectory }` patches emitted before Step 1, resolve to `1`).
+6. **Derive `Trajectory.status`**: When unset, derive from the last step's `stop_reason`: `"completed"` → `"completed"`, `"cancelled"` → `"cancelled"`, `"context_limit"` → `"context_limit"`, `"max_tokens" | "errored" | "timed_out" | "refused"` → `"failed"`, and `"tools"` (or omitted `stop_reason`, non-agent last step, or `step_count == 0`) → `"running"`.
+7. **Compute rollups**: Compute `Trajectory.{start_time, end_time, step_count, final_metrics}` (falling back to event timestamps for `end_time` only when `step_count == 0`, preserving explicit `TrajectoryPatch.final_metrics` on the trunk, and applying the rollup rules in [Step and Final Metrics](#step-and-final-metrics)), plus per-`session_id` `Session.{start_time, end_time, final_metrics}` when emitting a `session` record (optional when no `{ session }` event appeared in the stream).
+8. **Emit `"trajectories"` NDJSON**: Write records obeying [Record Ordering and Self-Containment](#record-ordering-and-self-containment): line 1 `MetaRecord` (with optional `create_time` and recommended `manifest`), optional `SessionRecord`s, `TrajectoryRecord` + ascending `StepRecord`s, and pass-through `ExtensionRecord`s.
 
 ---
 
@@ -1196,14 +1188,14 @@ Consider an 8-event `"events"` stream (`session.atif-e.jsonl`, preceded by line 
 
 | Event | Payload Summary | Phase 1–3 Outcome |
 | :--- | :--- | :--- |
-| `ev-0` | `{ trajectory }` (`agent: claude-code`, `cwd: "/workspace"`) | `R1`: Populates `traj-1.agent` and `traj-1.environments` (inherited by branches). |
+| `ev-0` | `{ trajectory }` (`agent: claude-code`, `cwd: "/workspace"`) | Phase 1: Populates shared base `traj-1.agent` and `traj-1.environments` (inherited by branches). |
 | `ev-1` | `{ step }` (`source: "user"`, `"Run pytest on auth."`) | `R3`: Emits `traj-1` Step 1 (`event_ids: ["ev-1"]`). |
 | `ev-2` | `{ step }` (`response_id: "msg_01"`, `reasoning`, `output_tokens: 0`) | `R6`: Opens `traj-1` Step 2 (`GENERATING`). |
 | `ev-3` | `{ step }` (`response_id: "msg_01"`, `text` + `Bash` `toolu_01`, `output_tokens: 45`) | `R7`: Coalesces into Step 2, registers `toolu_01`, snapshot-replaces `metrics`. |
 | `ev-4` | `{ action }` (`action_id: "toolu_01"`, `output: "1 passed"`, `exit_code: 0`) | `R2`: Attaches `output` and `exit_code: 0` onto `toolu_01` in Step 2 (`OBSERVED`). |
 | `ev-5` | `{ step }` (`response_id: "msg_bad"`, `stop_reason: "cancelled"`) | Off-trunk: Extracted into Delta branch `traj-1#retry-1` (`parent_step_id: 2`, `parent_steps_excluded: true`, `first_step_id: 3`, `step_id: 3`, `status: "cancelled"`). |
 | `ev-6` | `{ step }` (`branch: { after_event_id: "ev-4" }`, `"All auth tests pass."`, `completed`) | `R10`: Resets cursor to `ev-4`, closes Step 2, emits `traj-1` Step 3. |
-| `ev-7` | `{ trajectory }` (`status: "completed"`) | `R1` + Phase 3: Sets `traj-1.status = "completed"` and computes `final_metrics`. |
+| `ev-7` | `{ trajectory }` (`status: "completed"`) | Phase 1 + Phase 3: Sets trunk `traj-1.status = "completed"` and computes `final_metrics`. |
 
 Complete runnable fixtures are available at [`session.atif-e.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif-e.jsonl) and [`session.atif.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif.jsonl) (and annotated in [Harness Examples](/spec/v2.0/references/harness-examples#reference-end-to-end-consolidation-fixture)). Consolidated `StepRecord` for `traj-1` Step 2:
 

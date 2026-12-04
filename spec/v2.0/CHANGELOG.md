@@ -22,7 +22,7 @@ supersedes: "1.8"
 ATIF v2.0 is a major architectural upgrade addressing streaming runtime capture, non-linear execution and branching, unified tool/observation actions with canonical semantic overlays, bounded inline payloads with content-addressed blobs, multi-environment configuration, and 1:1 Protobuf / SQL warehouse projections.
 
 > [!IMPORTANT]
-> **Breaking Changes from ATIF v1.x**: ATIF v2.0 replaces the monolithic single-JSON v1.x format (`trajectory.json`) with a unified NDJSON envelope (`AtifRecord`) and restructures `Step`, `Action`, `AgentMetadata`, `StepMetrics`, and `extensions`. Lossless automated `v1.0–v1.8 <-> v2.0` round-trip rules are specified in [ATIF v1.x to v2.0 Migration](./references/v1-migration.md) and [Official Extension Namespaces](./references/extensions.md).
+> **Breaking Changes from ATIF v1.x**: ATIF v2.0 replaces the monolithic single-JSON v1.x format (`trajectory.json`) with a unified NDJSON envelope (`AtifRecord`) and restructures `Step`, `Action`, `AgentMetadata`, `StepMetrics`, and `extensions`. Lossless automated `v1.0–v1.8 <-> v2.0` round-trip rules and the `com.harborframework.v1` compatibility extension are specified in [ATIF v1.x to v2.0 Migration](./references/v1-migration.md).
 
 ---
 
@@ -60,9 +60,9 @@ ATIF v2.0 is a major architectural upgrade addressing streaming runtime capture,
 
 ### 7. Expanded Inclusive Metrics & Namespaced Extensions
 - Renamed `prompt_tokens`/`completion_tokens`/`cached_tokens` to inclusive **`input_tokens`**, **`output_tokens`**, and **`cache_read_tokens`**, and added **`cache_write_tokens`**, **`reasoning_tokens`**, **`cost_source`**, **`retry_count`**, **`time_to_first_token_ms`**, **`duration_ms`**, **`response_id`**, **`total_llm_calls`**, **`total_duration_ms`**, and **`granular: GranularTokenUsage[]`** while preserving RL `prompt_token_ids`, `completion_token_ids`, and `logprobs`.
-- Replaced untyped `extra` dicts with reverse-DNS / URI-namespaced **`extensions`**, appendable top-level **`ExtensionRecord`** lines, and official **`com.harborframework.{evaluation,rl,v1}`** extension schemas.
+- Replaced untyped `extra` dicts with reverse-DNS / URI-namespaced **`extensions`**, appendable top-level **`ExtensionRecord`** lines, and the **`com.harborframework.v1`** lossless round-trip compatibility namespace.
 
 ### 8. Machine-Readable Wire, Validation, & Warehouse Projections
 - Added normative **Protocol Buffer v3** schema ([`schema/atif.proto`](./schema/atif.proto) + [`schema/buf.yaml`](./schema/buf.yaml)).
 - Added **JSON Schema Draft 2020-12** validation schemas ([`schema/atif-record.schema.json`](./schema/atif-record.schema.json), [`schema/canonical-actions.schema.json`](./schema/canonical-actions.schema.json), [`schema/common-defs.schema.json`](./schema/common-defs.schema.json)).
-- Added **BigQuery / DuckDB / Parquet warehouse SQL DDL** ([`schema/warehouse.sql`](./schema/warehouse.sql)) for `sessions`, `trajectories`, `steps`, `actions`, `extension_records`, and `blobs`.
+- Added an informative **BigQuery / DuckDB / Parquet warehouse SQL DDL** ([`schema/warehouse.sql`](./schema/warehouse.sql)) for the four core spine tables (`sessions`, `trajectories`, `steps`, `actions`) plus Arrow/Parquet type-mapping guidance.

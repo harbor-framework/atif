@@ -1,6 +1,6 @@
 ---
 title: "ATIF v2.0 Wire (Protobuf) & Warehouse (SQL) Projections"
-description: "Normative JSON Schema 2020-12 mapping, Protocol Buffer wire serialization rules, and BigQuery/DuckDB/Parquet warehouse table projections."
+description: "Normative JSON Schema 2020-12 and Protocol Buffer wire projections, plus an informative SQL/Arrow/Parquet semantic warehouse schema."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
 status: "draft"
@@ -12,7 +12,7 @@ source_ref: "harbor-framework/harbor#4134"
 
 # ATIF v2.0 Wire (Protobuf) & Warehouse (SQL) Projections
 
-*Normative companion to [ATIF v2.0 Specification](../SPEC.md).*
+*Companion to [ATIF v2.0 Specification](../SPEC.md). The JSON Schema 2020-12 and Protocol Buffer (`atif.proto`) sections are **normative**; the warehouse SQL (`warehouse.sql`) and Arrow/Parquet table projections below are **informative** (non-normative structural reference).*
 
 - **JSON Schema 2020-12**: [`atif-record.schema.json`](../schema/atif-record.schema.json), [`canonical-actions.schema.json`](../schema/canonical-actions.schema.json), [`common-defs.schema.json`](../schema/common-defs.schema.json)
 - **Protocol Buffers (`proto3`)**: [`atif.proto`](../schema/atif.proto) (Buf config: [`buf.yaml`](../schema/buf.yaml))
@@ -28,9 +28,9 @@ Three [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema) 
 
 - **[`../schema/atif-record.schema.json`](../schema/atif-record.schema.json)**: Top-level `AtifRecord` envelope discriminating on `type` (`"meta"`, `"event"`, `"session"`, `"trajectory"`, `"step"`, `"extension"`).
 - **[`../schema/canonical-actions.schema.json`](../schema/canonical-actions.schema.json)**: `CanonicalAction` union covering all 28 `CanonicalActionType` values, orthogonal `mcp` provenance, and `extensions`.
-- **[`../schema/common-defs.schema.json`](../schema/common-defs.schema.json)**: Shared definitions (`Sha256Urn`, `ArdUrn`, `Timestamp`, `ContentPart`, `BlobReference`, `TruncationInfo`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `EnvironmentDefinition`, `ToolDefinition`, `EventBranch`, `Citation`, `ApprovalInfo`, `CompactionInfo`).
+- **[`../schema/common-defs.schema.json`](../schema/common-defs.schema.json)**: Shared definitions (`Sha256Urn`, `ArdUrn`, `Timestamp`, `Principal`, `ErrorInfo`, `ContentPart`, `OutputContentPart`, `BlobReference`, `TruncationInfo`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `EnvironmentDefinition`, `ToolDefinition`, `EventBranch`, `Citation`, `ApprovalInfo`, `CompactionInfo`).
 
-These schemas strictly validate canonical JSON emission (integer fields encoded as JSON numbers). For ingesting `protojson`-encoded JSON with quoted `int64` strings, see [Universal Reader Requirements](../SPEC.md#universal-reader-requirements).
+These schemas validate **strict `ATIF-v2.0` emission** (including `DocumentMeta.schema_version == "ATIF-v2.0"`, closed `DocumentMeta` keys, and integer fields encoded as JSON numbers). By contrast, readers SHOULD be **lenient by default** unless strict validation is requested — accepting `ATIF-v2.x` minor versions, ignoring unknown fields on `DocumentMeta`, skipping unknown record `type` values, and leniently accepting `protojson` decimal-string integers per [Universal Reader Requirements](../SPEC.md#universal-reader-requirements).
 
 ---
 
@@ -46,9 +46,14 @@ These schemas strictly validate canonical JSON emission (integer fields encoded 
 
 ---
 
-## Warehouse Table Projections (BigQuery / DuckDB / Parquet)
+## Warehouse Table Projections *(Non-normative / Informative)*
 
-The warehouse projection in [`../schema/warehouse.sql`](../schema/warehouse.sql) defines six nested-column tables (`sessions`, `trajectories`, `steps`, `actions`, `extension_records`, `blobs`) in GoogleSQL (BigQuery) syntax.
+The reference warehouse projection in [`../schema/warehouse.sql`](../schema/warehouse.sql) defines a common **semantic and structural schema** across four core spine tables (`sessions`, `trajectories`, `steps`, `actions`) written in GoogleSQL syntax. Physical layout choices — partitioning, clustering/sorting, indexes, retention/TTL, table versioning, soft deletes, and engine-specific constraints — are intentionally omitted and left to individual deployments.
+
+- Offloaded blobs are external references via `BlobReference` (`uri` / `digest`), not an inline SQL table.
+- Top-level `type: "extension"` NDJSON records (`ExtensionRecord`) are intentionally omitted from `warehouse.sql`; consumers define their own tables and keys for out-of-band extension namespaces.
+- Derived convenience text columns (`steps.content_text`, `steps.content_reasoning`, `actions.output_text`) are **optional**; deployments may omit them or compute them in views.
+- `actions.canonical` is modeled as a strongly typed `STRUCT` for portable dot-notation queries (`canonical.shell_command.exit_code`). Implementations that want to avoid wide sparse structs may instead store `canonical_type` alongside a `JSON` payload column.
 
 ### DuckDB Type Equivalents
 
@@ -60,13 +65,25 @@ The warehouse projection in [`../schema/warehouse.sql`](../schema/warehouse.sql)
 | `BOOL` | `BOOLEAN` |
 | `STRUCT<...>` / `ARRAY<T>` | `STRUCT(...)` / `T[]` |
 
-### Partitioning, Clustering, and Keys
+### Arrow / Parquet Type Mapping *(Informative)*
 
-- **`sessions`**: Optional session-level table (1 row per `session_id`), partitioned by `DATE(end_time)` and clustered by `(end_time, session_id)`.
-- **`trajectories`**: Partitioned by `DATE(end_time)` and clustered by `(end_time, trajectory_id)`. `session_id` is nullable for standalone single-trajectory runs.
-- **`steps`** and **`actions`**: Clustered by `(trajectory_id, step_id)` (and optionally partitioned by trajectory date in high-volume BigQuery deployments). Because every branch (subagent, fork, Best-of-N candidate, rewind, or retry) is its own row in `trajectories`, `(trajectory_id, step_id)` and `(trajectory_id, action_id)` are unique 2-column keys across the warehouse.
-- **`extension_records`**: Optional table for top-level `"extension"` records, clustered by `(namespace, trajectory_id)`.
-- **`blobs`**: Clustered by `digest` (`urn:sha256:<hex>`) for content-addressed deduplication.
+| ATIF Logical Type | Arrow Type | Parquet Physical / Logical Type | Iceberg v2 Type |
+| :--- | :--- | :--- | :--- |
+| **Timestamp (UTC)** | `Timestamp(Microsecond, Some("UTC"))` | `INT64` `TIMESTAMP(isAdjustedToUTC=true, unit=MICROS)` | `timestamptz` |
+| **Unbounded String** | `LargeUtf8` (or `Utf8View`) | `BYTE_ARRAY` (`STRING`) | `string` |
+| **JSON Object / Value** | `Utf8` + `ARROW:extension:name=arrow.json` | `BYTE_ARRAY` (`JSON` / `STRING`) | `string` (JSON) |
+| **Integer (`int64` / `int32`)** | `Int64` / `Int32` | `INT64` / `INT32` | `long` / `int` |
+| **Float (`double`)** | `Float64` | `DOUBLE` | `double` |
+| **Schema Evolution** | `PARQUET:field_id` metadata per column | Immutable integer `field_id` | Immutable field ID |
+
+*(Avoid timezone-naive `Timestamp(Microsecond, None)`, which maps to civil `DATETIME` rather than UTC `TIMESTAMP` across lakehouse readers.)*
+
+### Tables and Logical Keys
+
+- **`sessions`**: Optional session-level table (1 row per `session_id`).
+- **`trajectories`**: 1 row per `trajectory_id`. `session_id` is nullable for standalone single-trajectory runs.
+- **`steps`**: 1 row per `(trajectory_id, step_id)`. Because every branch (subagent, fork, Best-of-N candidate, rewind, or retry) is its own row in `trajectories`, `(trajectory_id, step_id)` is a unique 2-column logical key.
+- **`actions`**: 1 row per `(trajectory_id, action_id)`, carrying `step_id` and 0-based `action_index` (position within `Step.actions[]`) to preserve intra-step ordering of parallel actions.
 
 ### Example Cross-Harness Analytical Query *(Non-normative)*
 

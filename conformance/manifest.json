@@ -203,7 +203,7 @@
       "kind": "v2_trajectories",
       "path": "v2/trajectories/valid/extensions-harbor.atif.jsonl",
       "expect_valid": true,
-      "description": "Consolidated trajectory with official com.harborframework.{evaluation,rl,v1} inline and top-level ExtensionRecord payloads."
+      "description": "Consolidated trajectory with com.harborframework.{evaluation,rl,v1} inline and top-level ExtensionRecord payloads."
     },
     {
       "id": "v2-traj-invalid-event-row",

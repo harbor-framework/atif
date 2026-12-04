@@ -25,8 +25,6 @@ EXPECTED_TABLES = {
     "trajectories",
     "steps",
     "actions",
-    "extension_records",
-    "blobs",
 }
 
 

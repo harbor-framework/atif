@@ -33,7 +33,7 @@ This changelog summarizes every finalized release of the **Agent Trajectory Inte
 ## Release Notes Summary
 
 ### ATIF v2.0 (`2026-11-25`)
-See the full [ATIF v2.0 Changelog](./v2.0/CHANGELOG.md), [v1.x to v2.0 Migration](./v2.0/references/v1-migration.md), and [Official Extension Namespaces](./v2.0/references/extensions.md) ([harbor-framework/harbor#4134](https://github.com/harbor-framework/harbor/pull/4134)). Key milestones:
+See the full [ATIF v2.0 Changelog](./v2.0/CHANGELOG.md) and [v1.x to v2.0 Migration](./v2.0/references/v1-migration.md) ([harbor-framework/harbor#4134](https://github.com/harbor-framework/harbor/pull/4134)). Key milestones:
 - Unified NDJSON wire format with two document modes (`events` `.atif-e.jsonl` and `trajectories` `.atif.jsonl` / `.atif.tar.zst`) sharing one `AtifRecord` envelope.
 - Explicit DAG branching via `EventBranch` and a deterministic Three-Phase Stream Consolidation Algorithm producing linear `1..N` steps per trajectory.
 - Colocated `Action` model with closed `Action.executor` (`client`, `environment`, `provider`, `external`), multi-environment targeting (`EnvironmentDefinition[]`), and 28 strongly typed `CanonicalAction` overlays.

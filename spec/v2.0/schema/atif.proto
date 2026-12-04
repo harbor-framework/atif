@@ -39,6 +39,17 @@ message DocumentManifest {
   repeated AtifRecord trajectories = 2; // TrajectoryRecord shape; inner Trajectory fields optional
 }
 
+message Principal {
+  string identifier = 1;
+  google.protobuf.Struct extensions = 2;
+}
+
+message ErrorInfo {
+  string code = 1;
+  string message = 2;
+  google.protobuf.Struct extensions = 3;
+}
+
 message Session {
   string title = 1;
   google.protobuf.Timestamp start_time = 2;
@@ -46,6 +57,7 @@ message Session {
   FinalMetrics final_metrics = 4;
   repeated string tags = 5;
   google.protobuf.Struct extensions = 6;
+  Principal principal = 7;
 }
 
 message SessionPatch {
@@ -53,6 +65,7 @@ message SessionPatch {
   repeated string tags = 2;
   FinalMetrics final_metrics = 3;
   google.protobuf.Struct extensions = 4;
+  Principal principal = 5;
 }
 
 message ExtensionPayload {
@@ -94,7 +107,7 @@ message TrajectoryPatch {
   string version = 6;
   string title = 7;
   string status = 8;
-  string error = 9;
+  ErrorInfo error = 9;
   AgentMetadata agent = 10;
   repeated EnvironmentDefinition environments = 11;
   FinalMetrics final_metrics = 12;
@@ -102,6 +115,7 @@ message TrajectoryPatch {
   string notes = 14;
   map<string, TruncationInfo> truncated_fields = 15;
   google.protobuf.Struct extensions = 16;
+  Principal principal = 17;
 }
 
 message Trajectory {
@@ -121,7 +135,7 @@ message Trajectory {
   string version = 10;
   string title = 11;
   string status = 12;
-  string error = 13;
+  ErrorInfo error = 13;
 
   // Derived. First step start_time and last known timestamp in the trajectory.
   google.protobuf.Timestamp start_time = 14;
@@ -141,6 +155,7 @@ message Trajectory {
   string notes = 22;
   map<string, TruncationInfo> truncated_fields = 23;
   google.protobuf.Struct extensions = 24;
+  Principal principal = 25;
 }
 
 // Canonical non-wire in-memory SDK containers (MUST serialize as NDJSON AtifRecord lines).
@@ -360,7 +375,7 @@ message Step {
   CompactionInfo compaction = 9;
   repeated ContentPart content = 10;
   repeated Action actions = 11;
-  string error = 12;
+  ErrorInfo error = 12;
   string stop_reason = 13;
   StepMetrics metrics = 14;
   map<string, TruncationInfo> truncated_fields = 15;
@@ -452,6 +467,7 @@ message Action {
   google.protobuf.Timestamp end_time = 19;
   map<string, TruncationInfo> truncated_fields = 20;
   google.protobuf.Struct extensions = 21;
+  ErrorInfo error = 22;
 }
 
 message ApprovalInfo {
@@ -614,6 +630,8 @@ message CanonicalFileWrite {
   string operation = 4; // "create", "edit", "append"
   string before_digest = 5; // "urn:sha256:<64-lowercase-hex>"
   string after_digest = 6; // "urn:sha256:<64-lowercase-hex>"
+  optional int32 lines_added = 7;
+  optional int32 lines_deleted = 8;
 }
 
 message CanonicalFileSearch {
@@ -627,7 +645,7 @@ message CanonicalFileList {
   string scope = 1;
   string directory = 2;
   string glob_pattern = 3;
-  optional bool recursive = 4;
+  optional bool recurse = 4;
 }
 
 message CanonicalFileMove {
@@ -639,7 +657,7 @@ message CanonicalFileMove {
 message CanonicalFileDelete {
   string scope = 1;
   string path = 2;
-  optional bool recursive = 3;
+  optional bool recurse = 3;
   string before_digest = 4; // "urn:sha256:<64-lowercase-hex>"
 }
 
@@ -648,6 +666,7 @@ message CanonicalShellCommand {
   string cwd = 2;
   string command = 3;
   optional int32 exit_code = 4;
+  optional double timeout_sec = 5;
 }
 
 message CanonicalShellSendInput {

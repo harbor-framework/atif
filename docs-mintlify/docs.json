@@ -249,7 +249,6 @@
                 "group": "v2.0 References",
                 "pages": [
                   "spec/v2.0/references/canonical-actions",
-                  "spec/v2.0/references/extensions",
                   "spec/v2.0/references/projections",
                   "spec/v2.0/references/harness-examples",
                   "spec/v2.0/references/v1-migration"

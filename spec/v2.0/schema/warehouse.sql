@@ -1,7 +1,16 @@
+-- Informative semantic/structural SQL projection for ATIF v2.0 (GoogleSQL syntax).
+-- Physical layout clauses (partitioning, clustering, indexes, retention/TTL, and
+-- engine-specific constraints) are intentionally omitted and left to deployments.
+
 -- 1. Sessions Table (Optional; 1 row per session_id when "session" rows are present)
 CREATE TABLE IF NOT EXISTS sessions (
+  schema_version STRING NOT NULL,
   session_id STRING NOT NULL,
   title STRING,
+  principal STRUCT<
+    identifier STRING,
+    extensions JSON
+  >,
   start_time TIMESTAMP,
   end_time TIMESTAMP,
   final_metrics STRUCT<
@@ -29,9 +38,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   >,
   tags ARRAY<STRING>,
   extensions JSON
-)
-PARTITION BY DATE(end_time)
-CLUSTER BY end_time, session_id;
+);
 
 -- 2. Trajectory Spine Table (1 row per trajectory_id)
 CREATE TABLE IF NOT EXISTS trajectories (
@@ -49,8 +56,16 @@ CREATE TABLE IF NOT EXISTS trajectories (
   child_trajectory_ids ARRAY<STRING>,
   trajectory_depth INT64,
   title STRING,
+  principal STRUCT<
+    identifier STRING,
+    extensions JSON
+  >,
   status STRING,
-  error STRING,
+  error STRUCT<
+    code STRING,
+    message STRING,
+    extensions JSON
+  >,
   agent STRUCT<
     name STRING,
     version STRING,
@@ -120,7 +135,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
     >>,
     truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
     extensions JSON
-  >,
+  > NOT NULL,
   environments ARRAY<STRUCT<
     name STRING,
     os STRING,
@@ -187,9 +202,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
   notes STRING,
   truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
   extensions JSON
-)
-PARTITION BY DATE(end_time)
-CLUSTER BY end_time, trajectory_id;
+);
 
 -- 3. Steps Table (1 row per (trajectory_id, step_id))
 CREATE TABLE IF NOT EXISTS steps (
@@ -201,7 +214,7 @@ CREATE TABLE IF NOT EXISTS steps (
   original_trajectory_reason STRING, -- "subagent", "fork", "rewind", "retry", "candidate", "compaction", "continuation", "other"
   start_time TIMESTAMP,
   end_time TIMESTAMP,
-  source STRING,
+  source STRING NOT NULL,
   agent_name STRING,
   model STRUCT<
     name STRING,
@@ -228,7 +241,7 @@ CREATE TABLE IF NOT EXISTS steps (
     compaction_trajectory_id STRING,
     extensions JSON
   >,
-  -- Derived convenience text columns concatenating `content[].text` and raw `content[].reasoning.text`
+  -- Optional derived convenience text columns concatenating `content[].text` and raw `content[].reasoning.text`
   content_text STRING,
   content_reasoning STRING,
   content ARRAY<STRUCT<
@@ -258,7 +271,11 @@ CREATE TABLE IF NOT EXISTS steps (
     cited_text STRING,
     extensions JSON
   >>,
-  error STRING,
+  error STRUCT<
+    code STRING,
+    message STRING,
+    extensions JSON
+  >,
   stop_reason STRING,
   metrics STRUCT<
     input_tokens INT64,
@@ -289,8 +306,7 @@ CREATE TABLE IF NOT EXISTS steps (
   >,
   truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
   extensions JSON
-)
-CLUSTER BY trajectory_id, step_id;
+);
 
 -- 4. Actions Table (1 row per (trajectory_id, action_id), with strongly typed `canonical` STRUCT)
 CREATE TABLE IF NOT EXISTS actions (
@@ -298,6 +314,7 @@ CREATE TABLE IF NOT EXISTS actions (
   session_id STRING,
   trajectory_id STRING NOT NULL,
   step_id INT64 NOT NULL,
+  action_index INT64, -- 0-based position within Step.actions[] preserving intra-step ordering
   original_trajectory_id STRING, -- Denormalized from owning step so queries can filter `original_trajectory_id IS NULL` directly
   event_ids ARRAY<STRING>,
   parent_action_id STRING,
@@ -307,7 +324,12 @@ CREATE TABLE IF NOT EXISTS actions (
   task_detached BOOL,
   type STRING,
   errored BOOL,
-  name STRING,
+  error STRUCT<
+    code STRING,
+    message STRING,
+    extensions JSON
+  >,
+  name STRING NOT NULL,
   uri STRING,
   arguments JSON,
   approval STRUCT<
@@ -318,7 +340,7 @@ CREATE TABLE IF NOT EXISTS actions (
     decision_time TIMESTAMP,
     extensions JSON
   >,
-  -- Derived convenience text column concatenating `output[].text` for fast SQL LIKE / regex queries
+  -- Optional derived convenience text column concatenating `output[].text`
   output_text STRING,
   output ARRAY<STRUCT<
     type STRING, -- "text", "reasoning", "data", "image", "audio", "video", "document"
@@ -340,6 +362,8 @@ CREATE TABLE IF NOT EXISTS actions (
     truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
     extensions JSON
   >>,
+  -- Strongly typed semantic overlay. Implementations wanting to avoid wide sparse structs
+  -- may instead store `canonical_type STRING` alongside a `JSON` payload column.
   canonical STRUCT<
     type STRING, -- "shell_command", "file_read", "file_write", "subagent", "mcp_tool", "multi", etc.
     reason STRING,
@@ -366,6 +390,16 @@ CREATE TABLE IF NOT EXISTS actions (
         total_steps INT64,
         total_llm_calls INT64,
         total_duration_ms FLOAT64,
+        granular ARRAY<STRUCT<
+          model_name STRING,
+          modality STRING,
+          input_tokens INT64,
+          output_tokens INT64,
+          cache_read_tokens INT64,
+          cache_write_tokens INT64,
+          reasoning_tokens INT64,
+          cost_usd FLOAT64
+        >>,
         extensions JSON
       >
     >,
@@ -430,7 +464,8 @@ CREATE TABLE IF NOT EXISTS actions (
       task_id STRING,
       cwd STRING,
       command STRING,
-      exit_code INT64
+      exit_code INT64,
+      timeout_sec FLOAT64
     >,
     shell_send_input STRUCT<
       task_id STRING,
@@ -456,6 +491,8 @@ CREATE TABLE IF NOT EXISTS actions (
       path STRING,
       operation STRING,
       diff STRING,
+      lines_added INT64,
+      lines_deleted INT64,
       before_digest STRING,
       after_digest STRING
     >,
@@ -469,7 +506,7 @@ CREATE TABLE IF NOT EXISTS actions (
       scope STRING,
       directory STRING,
       glob_pattern STRING,
-      `recursive` BOOL
+      recurse BOOL
     >,
     file_move STRUCT<
       scope STRING,
@@ -479,7 +516,7 @@ CREATE TABLE IF NOT EXISTS actions (
     file_delete STRUCT<
       scope STRING,
       path STRING,
-      `recursive` BOOL,
+      recurse BOOL,
       before_digest STRING
     >,
     search STRUCT<
@@ -580,25 +617,4 @@ CREATE TABLE IF NOT EXISTS actions (
   end_time TIMESTAMP,
   truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
   extensions JSON
-)
-CLUSTER BY trajectory_id, step_id;
-
--- 5. Extension Records Table (Optional; top-level "extension" NDJSON rows)
-CREATE TABLE IF NOT EXISTS extension_records (
-  namespace STRING NOT NULL,
-  session_id STRING,
-  trajectory_id STRING,
-  data JSON
-)
-CLUSTER BY namespace, trajectory_id;
-
--- 6. Blobs Table (Content-addressed offloaded payloads keyed by `urn:sha256:<hex>`)
-CREATE TABLE IF NOT EXISTS blobs (
-  digest STRING NOT NULL,
-  media_type STRING NOT NULL,
-  size_bytes INT64,
-  uri STRING,
-  content_bytes BYTES,
-  create_time TIMESTAMP
-)
-CLUSTER BY digest;
+);

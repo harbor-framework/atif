@@ -7,7 +7,7 @@ description: "Practical migration guide from ATIF v1.0–v1.8 monolithic JSON do
 ATIF v2.0 is a major revision designed for streaming harnesses, non-linear execution (rewinds, retries, subagents, compaction), cross-harness canonical actions, content-addressed blobs, and direct SQL/Protobuf projections.
 
 <Tip>
-  **Interactive Visual Walkthrough & Normative Mapping:** For a visual, side-by-side tour of how ATIF evolved from v1.x to v2.0, open the **[ATIF 2.0 Interactive Explainer](https://mbleigh.github.io/harbor/)**. For the complete field-by-field normative upgrade contract and round-trip rules, see **[ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration)** and **[Official Extension Namespaces](/spec/v2.0/references/extensions)**.
+  **Interactive Visual Walkthrough & Normative Mapping:** For a visual, side-by-side tour of how ATIF evolved from v1.x to v2.0, open the **[ATIF 2.0 Interactive Explainer](https://mbleigh.github.io/harbor/)**. For the complete field-by-field normative upgrade contract and `com.harborframework.v1` round-trip schema, see **[ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration)**.
 </Tip>
 
 ## Transition Strategy: Lossless Round-Tripping & Dual-Write
@@ -30,7 +30,7 @@ During ecosystem migration, producers are encouraged to **dual-write** legacy `t
 | **Context Compaction** | Multi-file `continued_trajectory_ref` or `step.extra.context_management` | In-trajectory `Step.compaction: CompactionInfo`; v1 continuation chains merge into a single trajectory |
 | **Agent & Environment** | `Agent.{name, version, model_name, tool_definitions}` (OpenAI wrapper); ad-hoc `extra.{cwd, git}` | `AgentMetadata` (`model`, `system_instructions`, `skills`, `mcp_servers`, `subagents`, MCP-aligned `tools`) + `Trajectory.environments: EnvironmentDefinition[]` |
 | **Metrics & Tokens** | `prompt_tokens`, `completion_tokens`, `cached_tokens` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `time_to_first_token_ms`, `duration_ms`, `cost_source` |
-| **Custom Metadata** | Untyped `extra: dict[str, Any]` | Reverse-DNS / URL-namespaced `extensions`, top-level `"extension"` rows, and official `com.harborframework.{evaluation,rl,v1}` namespaces |
+| **Custom Metadata** | Untyped `extra: dict[str, Any]` | Reverse-DNS / URL-namespaced `extensions`, top-level `"extension"` records, and the `com.harborframework.v1` round-trip namespace |
 
 ---
 

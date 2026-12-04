@@ -401,11 +401,13 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null) {
       if (ev.branch && ev.branch.after_event_id !== undefined) {
         if (!seenEvs.has(ev.branch.after_event_id)) {
           errors.push(
-            `line ${lineNo}: event.branch.after_event_id "${ev.branch.after_event_id}" does not reference an earlier event in "${tid}"`
+            `line ${lineNo}: event.branch.after_event_id "${ev.branch.after_event_id}" does not reference an earlier step/action/branch event in "${tid}"`
           );
         }
       }
-      seenEvs.add(ev.event_id);
+      if (ev.trajectory === undefined && ev.session === undefined) {
+        seenEvs.add(ev.event_id);
+      }
 
       if (ev.step?.metrics) {
         checkTokenInclusivity(ev.step.metrics, `line ${lineNo} event.step.metrics`, errors);

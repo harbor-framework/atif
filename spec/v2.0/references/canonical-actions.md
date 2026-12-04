@@ -338,12 +338,14 @@ export interface CanonicalShellCommand {
   cwd?: string;
   command: string;
   exit_code?: number;
+  timeout_sec?: number;
 }
 ```
 
 - `task_id`: Background task ID if backgrounded or running in a persistent PTY.
 - `cwd`: Working directory in which the command executed.
 - `exit_code`: Process exit status code (`0` for success).
+- `timeout_sec`: Optional execution timeout limit in seconds.
 
 *Example mappings:* `Bash` (Claude Code); `exec_command`, `shell`, `local_shell_call` (Codex); `bash` (OpenCode, Pi); `run_command` (Antigravity); `run_terminal_cmd` (Cursor); `bash_command` (Terminus 2); `execute_bash` (OpenHands).
 
@@ -437,6 +439,8 @@ export interface CanonicalFileWrite {
   path: string;
   operation?: "create" | "edit" | "append";
   diff?: string;
+  lines_added?: number;
+  lines_deleted?: number;
   before_digest?: Sha256Urn;
   after_digest?: Sha256Urn;
 }
@@ -444,6 +448,7 @@ export interface CanonicalFileWrite {
 
 - `operation`: Closed vocabulary (`"create"` for a new file, `"edit"` for modifying/replacing an existing file, `"append"` for appending).
 - `diff`: Unified diff (`--- a/...`, `+++ b/...`, `@@ ... @@`) representing the change.
+- `lines_added`, `lines_deleted`: Optional count of lines added and deleted (useful when `diff` is truncated or omitted).
 - `before_digest`, `after_digest`: Optional pre-write (omitted on `"create"`) and post-write SHA-256 digests.
 
 *Example mappings:* `Edit`, `MultiEdit`, `Write` (Claude Code); `apply_patch` (Codex); `edit`, `write`, `patch` (OpenCode, Pi); `edit_file`, `write_file` (Antigravity); `editToolCall` (Cursor); `str_replace_editor` (SWE-Agent, OpenHands).
@@ -472,7 +477,7 @@ export interface CanonicalFileList {
   scope?: FileScope;
   directory: string;
   glob_pattern?: string;
-  recursive?: boolean;
+  recurse?: boolean;
 }
 ```
 
@@ -500,7 +505,7 @@ Deleting a file or directory.
 export interface CanonicalFileDelete {
   scope?: FileScope;
   path: string;
-  recursive?: boolean;
+  recurse?: boolean;
   before_digest?: Sha256Urn;
 }
 ```

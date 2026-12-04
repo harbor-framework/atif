@@ -28,7 +28,7 @@ See **[Translating Native Harness Formats](/spec/v2.0/references/harness-example
 ATIF complements runtime telemetry standards like **OpenTelemetry (OTel)** rather than competing with them:
 
 - **OpenTelemetry Bridge (`harbor-atif2otel`)**: Converts consolidated ATIF trajectories into structured OTel traces and spans (trajectory → root trace, steps → LLM spans, actions → tool execution spans) so agent runs appear natively inside existing APM and tracing backends.
-- **Native Trace Correlation**: Streaming harnesses can attach OTel `trace_id`, `span_id`, and raw log offsets inside `TrajectoryEvent.extensions` without polluting consolidated `Step` or `Action` payloads.
+- **Native Trace Correlation**: Attach persistent OpenTelemetry `trace_id`/`span_id` correlation in `Trajectory.extensions`, `Step.extensions`, or `Action.extensions` (which survive consolidation), while transport-only metadata (such as raw log offsets or broker sequence numbers) lives in `TrajectoryEvent.extensions`.
 - **Observability Platforms**: External tracing and evaluation tools — including **Arize Phoenix**, **NVIDIA NeMo Relay**, **Langfuse**, and **Letta (`@letta-ai/trajectory`)** — integrate ATIF trajectories for debugging, prompt inspection, and cross-agent comparison.
 
 ---
@@ -37,16 +37,14 @@ ATIF complements runtime telemetry standards like **OpenTelemetry (OTel)** rathe
 
 ATIF v2.0 is architected so consolidated `.atif.jsonl` documents load cleanly into columnar warehouses without fragile nested JSON parsing.
 
-The canonical DDL in [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) defines **six normalized tables** (detailed in [Wire & Warehouse Projections](/spec/v2.0/references/projections)):
+The informative reference DDL in [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) defines **four core spine tables** (detailed in [Wire & Warehouse Projections](/spec/v2.0/references/projections); partitioning, clustering, retention, out-of-band extension tables, and external blob storage are left to individual deployments):
 
-| Table | Primary Key | Partition / Cluster Clauses | Purpose |
-| :--- | :--- | :--- | :--- |
-| **`sessions`** | `session_id` | `PARTITION BY DATE(end_time)`<br />`CLUSTER BY end_time, session_id` | Cross-trajectory session summaries and native-step token/cost rollups. |
-| **`trajectories`** | `trajectory_id` | `PARTITION BY DATE(end_time)`<br />`CLUSTER BY end_time, trajectory_id` | Agent/model configuration, `environments[]`, transitive lineage (`ancestor_trajectory_ids`), status, and `final_metrics`. |
-| **`steps`** | `(trajectory_id, step_id)` | `CLUSTER BY trajectory_id, step_id` | Interleaved `content[]`, `compaction`, `citations`, `stop_reason`, and `StepMetrics` (including `time_to_first_token_ms`, `duration_ms`). |
-| **`actions`** | `(trajectory_id, action_id)` | `CLUSTER BY trajectory_id, step_id` | Colocated tool inputs, outputs, `errored`, `approval`, `executor`, `environment_name`, and typed `canonical` structs. |
-| **`extension_records`** | `(namespace, trajectory_id)` | `CLUSTER BY namespace, trajectory_id` | Appendable out-of-band annotations, human labels, and benchmark grading records. |
-| **`blobs`** | `digest` (`urn:sha256:...`) | `CLUSTER BY digest` | Deduplicated registry of offloaded large payloads and binary media assets. |
+| Table | Logical Key | Purpose |
+| :--- | :--- | :--- |
+| **`sessions`** | `session_id` | Cross-trajectory session summaries, optional `principal`, and native-step token/cost rollups. |
+| **`trajectories`** | `trajectory_id` | Agent/model configuration, optional `principal`, `environments[]`, transitive lineage (`ancestor_trajectory_ids`), status, structured `error`, and `final_metrics`. |
+| **`steps`** | `(trajectory_id, step_id)` | Interleaved `content[]`, `compaction`, `citations`, structured `error`, `stop_reason`, and `StepMetrics` (including `time_to_first_token_ms`, `duration_ms`). |
+| **`actions`** | `(trajectory_id, action_id)` | Colocated tool inputs, outputs, `action_index`, `errored`, structured `error`, `approval`, `executor`, `environment_name`, and typed `canonical` structs. |
 
 ### Querying `.atif.jsonl` Locally with DuckDB
 
@@ -86,10 +84,10 @@ ORDER BY total_shell_cmds DESC;
 
 ## Evaluation, SFT, & Reinforcement Learning Pipelines
 
-ATIF v2.0 promotes first-class fields and official `com.harborframework.*` extension namespaces specifically for benchmark grading, Supervised Fine-Tuning (SFT), and online/offline Reinforcement Learning (RL):
+ATIF v2.0 promotes first-class fields and namespaced `extensions` specifically for benchmark grading, Supervised Fine-Tuning (SFT), and online/offline Reinforcement Learning (RL):
 
-- **Benchmark Evaluation (`com.harborframework.evaluation`)**: Attach standardized `reward`, `correct`, `verdict` (`pass` | `fail` | `error` | `unknown`), `benchmark`, `task_id`, `trial_id`, `verifier_version`, `rollout_rank`, and rubric `breakdown` on `Trajectory` or `Session` rows — or append them after grading as standalone `"extension"` rows without rewriting the trajectory file.
-- **RL Training Rollouts (`StepMetrics` + `com.harborframework.rl`)**: Preserve exact `prompt_token_ids`, `completion_token_ids`, and `logprobs` on `StepMetrics` (compatible with pipelines like **SkyRL** and GRPO/PPO/RLOO trainers), paired with `prompt_id`, `group_index`, `assistant_masks`, `env_tokens`, `env_masks`, `policy_version`, and `prefill_routed_experts`.
+- **Benchmark Evaluation (namespaced `extensions`)**: Attach verifier grading metadata (such as `reward`, `correct`, `verdict`, `benchmark`, `task_id`, and rubric breakdowns under a platform namespace like `com.harborframework.evaluation`) on `Trajectory` or `Session` records — or append them after grading as standalone `"extension"` records without rewriting the trajectory file.
+- **RL Training Rollouts (`StepMetrics` + `extensions`)**: Preserve exact `prompt_token_ids`, `completion_token_ids`, and `logprobs` directly on `StepMetrics` (compatible with pipelines like **SkyRL** and GRPO/PPO/RLOO trainers), paired with framework-specific training masks and policy metadata in `extensions`.
 - **Clean SFT & Deduplicated Training Data**: Every trajectory presents a strictly linear `1..N` path while discarded rewinds and retries live on separate sibling trajectories. Filter `Step.original_trajectory_id IS NULL` to guarantee forked or candidate-merged prefix steps are never double-counted in token rollups or training batches.
 - **Canonical Resource Identifiers (`ArdUrn`)**: Catalog entities (`AgentMetadata`, `ModelMetadata`, `ToolDefinition`, `SkillDefinition`, `McpServerDefinition`, `EnvironmentDefinition`) accept optional `urn:air:<publisher>:<namespace>:<name>` identifiers aligned with [AI Catalog / Agentic Resource Discovery](https://ai-catalog.io/spec/) so datasets join cleanly across vendors.
 
