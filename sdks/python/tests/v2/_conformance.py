@@ -50,6 +50,7 @@ OPAQUE_OBJECT_KEYS: frozenset[str] = frozenset(
 TIMESTAMP_FIELDS: frozenset[str] = frozenset(
     {
         "create_time",
+        "decision_time",
         "end_time",
         "expire_time",
         "start_time",

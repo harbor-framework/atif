@@ -59,6 +59,7 @@ from atif.v2.models import (
     GranularTokenUsage,
     ManifestTrajectory,
     ModelMetadata,
+    OutputContentPart,
     Step,
     StepMetrics,
 )
@@ -122,7 +123,7 @@ _TOKEN_FIELDS: tuple[tuple[str, str], ...] = (
     ("reasoning_tokens", "total_reasoning_tokens"),
 )
 
-_FAILED_STOP_REASONS: frozenset[str] = frozenset({"errored", "timed_out", "refused"})
+_FAILED_STOP_REASONS: frozenset[str] = frozenset({"max_tokens", "errored", "timed_out", "refused"})
 _IMMUTABLE_TYPES = (type(None), bool, int, float, str, bytes, Path)
 
 
@@ -310,7 +311,7 @@ def _clear_default_list(model: BaseModel, field_name: str) -> None:
     model.model_fields_set.discard(field_name)
 
 
-def _infer_content_part_type(part: ContentPart) -> str | None:
+def _infer_content_part_type(part: ContentPart | OutputContentPart) -> str | None:
     """Infer ``ContentPart.type`` when missing or when a known v2.0 enum contradicts payload.
 
     Preserves unknown forward-compatible ``type`` values (including parts carrying ``model_extra``
@@ -320,7 +321,7 @@ def _infer_content_part_type(part: ContentPart) -> str | None:
     cur_type = part.type
     if cur_type and cur_type not in _KNOWN_CONTENT_PART_TYPES:
         return None
-    present = [key for key in _CONTENT_PART_PAYLOAD_KEYS if getattr(part, key) is not None]
+    present = [key for key in _CONTENT_PART_PAYLOAD_KEYS if getattr(part, key, None) is not None]
     if len(present) != 1:
         return None
     key = present[0]
@@ -343,7 +344,7 @@ def _infer_content_part_type(part: ContentPart) -> str | None:
     return key
 
 
-def _hydrate_content_parts(parts: list[ContentPart]) -> None:
+def _hydrate_content_parts(parts: Sequence[ContentPart | OutputContentPart]) -> None:
     for part in parts:
         inferred = _infer_content_part_type(part)
         if inferred is not None:
@@ -392,6 +393,8 @@ def _derive_trajectory_status(steps: Sequence[Step]) -> str:
         return "completed"
     if stop_reason == "cancelled":
         return "cancelled"
+    if stop_reason == "context_limit":
+        return "context_limit"
     if stop_reason in _FAILED_STOP_REASONS:
         return "failed"
     return "running"
