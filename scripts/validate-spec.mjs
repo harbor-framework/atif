@@ -298,6 +298,7 @@ function buildRelaxedV2MinorSchemas(loaded) {
     'StepSource',
     'ActionExecutor',
     'ContentPartType',
+    'OutputContentPartType',
     'TruncationStrategy',
     'FileScope',
   ];
@@ -358,6 +359,31 @@ function buildRelaxedV2MinorSchemas(loaded) {
       anyOf: [
         ...cpPayloadKeys.map((k) => ({ required: [k] })),
         { type: 'object', properties: knownCpProps, additionalProperties: false },
+      ],
+    },
+  });
+
+  // OutputContentPartBase: same single-payload exclusivity without `action_id` (and reject `type: "action"`).
+  const ocpBase = commonDefs.$defs.OutputContentPartBase;
+  const ocpPayloadKeys = ['text', 'reasoning', 'data', 'source'];
+  ocpBase.oneOf = ocpBase.oneOf.map((branch) => {
+    const reqKey = branch.required?.[0];
+    const others = ocpPayloadKeys.filter((k) => k !== reqKey).map((k) => ({ required: [k] }));
+    const updated = { ...branch, not: { anyOf: others } };
+    if (reqKey === 'source') {
+      updated.properties = {
+        type: { not: { enum: ['text', 'reasoning', 'data', 'action'] } },
+      };
+    }
+    return updated;
+  });
+  const knownOcpProps = Object.fromEntries(Object.keys(ocpBase.properties).map((k) => [k, {}]));
+  ocpBase.oneOf.push({
+    description: 'Forward-compatible unknown OutputContentPart payload in ATIF-v2.<n> (n > 0).',
+    not: {
+      anyOf: [
+        ...ocpPayloadKeys.map((k) => ({ required: [k] })),
+        { type: 'object', properties: knownOcpProps, additionalProperties: false },
       ],
     },
   });
@@ -918,6 +944,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
   const trajectoriesSeenForSession = new Set();
   const seenTrajectories = new Map(); // trajectory_id -> { lineNo, trajectory, stepIds: [], actionIds: Set }
   const seenEventsByTraj = new Map(); // trajectory_id -> Set<event_id>
+  const branchableEventsByTraj = new Map(); // trajectory_id -> Set<event_id> (non-trajectory/session events)
   const eventTrajStates = new Map(); // trajectory_id -> R2/R5/R7/R8/R9/R10 step-coalescing tracker
   let lastEventSeq = null;
 
@@ -942,6 +969,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       st = {
         actionOwnerStep: new Map(),
         stepDeclaredActions: new Map(),
+        allDeclaredActions: new Set(),
         responseIdToStep: new Map(),
         pendingActionRefs: [],
         frozenUnresolvedRefs: [],
@@ -1082,23 +1110,33 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
       }
       const tid = obj.trajectory_id ?? `__session__:${obj.session_id}`;
       if (!seenEventsByTraj.has(tid)) seenEventsByTraj.set(tid, new Set());
+      if (!branchableEventsByTraj.has(tid)) branchableEventsByTraj.set(tid, new Set());
       const seenEvs = seenEventsByTraj.get(tid);
+      const branchableEvs = branchableEventsByTraj.get(tid);
 
       if (isPlainObject(ev.branch) && ev.branch.after_event_id !== undefined) {
-        if (!seenEvs.has(ev.branch.after_event_id)) {
+        if (!branchableEvs.has(ev.branch.after_event_id)) {
           errors.push(
             `line ${lineNo}: event.branch.after_event_id "${ev.branch.after_event_id}" does not reference an earlier step/action/branch event in "${tid}"`
           );
         }
       }
       const isDuplicateEv = typeof ev.event_id === 'string' && seenEvs.has(ev.event_id);
-      if (typeof ev.event_id === 'string' && ev.trajectory === undefined && ev.session === undefined) {
+      if (typeof ev.event_id === 'string' && !isDuplicateEv) {
         seenEvs.add(ev.event_id);
+        if (ev.trajectory === undefined && ev.session === undefined) {
+          branchableEvs.add(ev.event_id);
+        }
       }
 
       if (typeof obj.trajectory_id === 'string' && obj.trajectory_id.length > 0) {
         const st = getEventTrajState(obj.trajectory_id);
-        if (ev.branch !== undefined) {
+        if (
+          ev.branch !== undefined &&
+          ev.action === undefined &&
+          ev.trajectory === undefined &&
+          ev.session === undefined
+        ) {
           const afterId =
             isPlainObject(ev.branch) && typeof ev.branch.after_event_id === 'string'
               ? ev.branch.after_event_id
@@ -1175,6 +1213,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
                   stepActs.add(act.action_id);
                 }
                 seenInEvent.add(act.action_id);
+                st.allDeclaredActions.add(act.action_id);
               }
             }
             if (Array.isArray(ev.step.content)) {
@@ -1194,6 +1233,7 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             }
           }
         }
+        let isDisplacedActionUpdate = false;
         if (isPlainObject(ev.action) && typeof ev.action.action_id === 'string') {
           const owner = st.actionOwnerStep.get(ev.action.action_id);
           if (owner !== undefined) {
@@ -1202,6 +1242,10 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
               st.stepDeclaredActions.set(owner, new Set());
             }
             st.stepDeclaredActions.get(owner).add(ev.action.action_id);
+          } else if (st.allDeclaredActions.has(ev.action.action_id)) {
+            // Late { action } update for a displaced branch routes onto that branch's tip
+            // without opening a phantom trunk step or advancing trunk headEventId.
+            isDisplacedActionUpdate = true;
           } else {
             const stepToken = resolveAgentStepToken(st, respId, addedRespBox, 'agent');
             st.actionOwnerStep.set(ev.action.action_id, stepToken);
@@ -1211,8 +1255,16 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null, opti
             st.stepDeclaredActions.get(stepToken).add(ev.action.action_id);
             addedActions.push([ev.action.action_id, stepToken]);
           }
+          st.allDeclaredActions.add(ev.action.action_id);
         }
+        const isOffPrevPatch =
+          (ev.trajectory !== undefined || ev.session !== undefined) &&
+          ev.step === undefined &&
+          ev.action === undefined &&
+          ev.branch === undefined;
         if (
+          !isOffPrevPatch &&
+          !isDisplacedActionUpdate &&
           typeof ev.event_id === 'string' &&
           ev.event_id.length > 0 &&
           !isDuplicateEv &&

@@ -111,6 +111,9 @@ _ENUM_ACTION_EXECUTOR: frozenset[str] = frozenset({"client", "environment", "pro
 _ENUM_CONTENT_PART_TYPE: frozenset[str] = frozenset(
     {"text", "reasoning", "data", "image", "audio", "video", "document", "action"}
 )
+_ENUM_OUTPUT_CONTENT_PART_TYPE: frozenset[str] = frozenset(
+    {"text", "reasoning", "data", "image", "audio", "video", "document"}
+)
 _ENUM_TRUNCATION_STRATEGY: frozenset[str] = frozenset({"head", "tail", "head_tail"})
 _ENUM_FILE_SCOPE: frozenset[str] = frozenset(
     {"workspace", "computer", "memory", "session", "scratch", "artifact"}
@@ -188,6 +191,12 @@ _CONTENT_PART_PAYLOAD_KEYS: tuple[str, ...] = (
     "source",
     "action_id",
 )
+_OUTPUT_CONTENT_PART_PAYLOAD_KEYS: tuple[str, ...] = (
+    "text",
+    "reasoning",
+    "data",
+    "source",
+)
 _CONTENT_PART_TYPE_TO_PAYLOAD: dict[str, str] = {
     "text": "text",
     "reasoning": "reasoning",
@@ -246,8 +255,11 @@ class _ObjectSpec:
     required: tuple[str, ...] = ()
     special: (
         Literal[
+            "blob_reference",
             "content_part_strict",
             "content_part_event",
+            "output_content_part_strict",
+            "output_content_part_event",
             "canonical_strict",
             "canonical_full",
             "canonical_partial",
@@ -315,6 +327,15 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "truncated_fields": _S_TRUNCATED,
         "extensions": _S_EXTENSIONS,
     }
+    output_content_part_fields: dict[str, _FieldSpec] = {
+        "type": _enum(_ENUM_OUTPUT_CONTENT_PART_TYPE),
+        "text": _S_STR,
+        "reasoning": _obj("ReasoningContent"),
+        "data": _S_JSON_OBJ,
+        "source": _obj("MediaSource"),
+        "truncated_fields": _S_TRUNCATED,
+        "extensions": _S_EXTENSIONS,
+    }
 
     agent_fields: dict[str, _FieldSpec] = {
         "name": _S_NONEMPTY,
@@ -343,8 +364,9 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "trajectory_depth": _S_INT32_NN,
         "version": _S_STR,
         "title": _S_STR,
+        "principal": _obj("Principal"),
         "status": _S_NONEMPTY,
-        "error": _S_STR,
+        "error": _obj("ErrorInfo"),
         "start_time": _S_TS,
         "end_time": _S_TS,
         "agent": _obj("AgentMetadata"),
@@ -368,8 +390,9 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "parent_steps_excluded": _S_BOOL,
         "version": _S_STR,
         "title": _S_STR,
+        "principal": _obj("Principal"),
         "status": _S_NONEMPTY,
-        "error": _S_STR,
+        "error": _obj("ErrorInfo"),
         "agent": _obj("AgentMetadataPatch"),
         "environments": _obj_list("EnvironmentDefinition"),
         "final_metrics": _obj("FinalMetrics"),
@@ -389,6 +412,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "task_id": _S_STR,
         "task_detached": _S_BOOL,
         "errored": _S_BOOL,
+        "error": _obj("ErrorInfo"),
         "name": _S_NONEMPTY,
         "uri": _S_NONEMPTY,
         "arguments": _S_JSON_OBJ,
@@ -413,7 +437,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "model": _obj("ModelMetadata"),
         "compaction": _obj("CompactionInfo"),
         "citations": _obj_list("Citation"),
-        "error": _S_STR,
+        "error": _obj("ErrorInfo"),
         "stop_reason": _S_NONEMPTY,
         "metrics": _obj("StepMetrics"),
         "truncated_fields": _S_TRUNCATED,
@@ -490,6 +514,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "Session": _ObjectSpec(
             fields={
                 "title": _S_STR,
+                "principal": _obj("Principal"),
                 "start_time": _S_TS,
                 "end_time": _S_TS,
                 "final_metrics": _obj("FinalMetrics"),
@@ -501,6 +526,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "SessionPatch": _ObjectSpec(
             fields={
                 "title": _S_STR,
+                "principal": _obj("Principal"),
                 "tags": _S_STR_LIST,
                 "final_metrics": _obj("FinalMetrics"),
                 "extensions": _S_EXTENSIONS,
@@ -573,7 +599,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "Action": _ObjectSpec(
             fields={
                 **action_base,
-                "output": _obj_list("ContentPart"),
+                "output": _obj_list("OutputContentPart"),
                 "canonical": _obj("CanonicalActionStrict"),
             },
             required=("action_id", "name"),
@@ -582,7 +608,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "ActionEvent": _ObjectSpec(
             fields={
                 **action_base,
-                "output": _obj_list("ContentPartEvent"),
+                "output": _obj_list("OutputContentPartEvent"),
                 "canonical": _obj("CanonicalActionPartial"),
             },
             required=("action_id",),
@@ -624,6 +650,19 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
             required=("type", "extension"),
         ),
         # Common definitions
+        "Principal": _ObjectSpec(
+            fields={
+                "identifier": _S_NONEMPTY,
+                "extensions": _S_EXTENSIONS,
+            },
+        ),
+        "ErrorInfo": _ObjectSpec(
+            fields={
+                "code": _S_STR,
+                "message": _S_STR,
+                "extensions": _S_EXTENSIONS,
+            },
+        ),
         "BlobReference": _ObjectSpec(
             fields={
                 "digest": _S_SHA256,
@@ -633,6 +672,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "filename": _S_STR,
             },
             required=("media_type",),
+            special="blob_reference",
         ),
         "TruncationInfo": _ObjectSpec(
             fields={
@@ -651,6 +691,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "duration_sec": _S_NUM_NN,
             },
             required=("media_type",),
+            special="blob_reference",
         ),
         "ReasoningContent": _ObjectSpec(
             fields={"text": _S_STR, "summarized": _S_BOOL, "signature": _S_STR},
@@ -662,6 +703,14 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "ContentPartEvent": _ObjectSpec(
             fields=content_part_fields,
             special="content_part_event",
+        ),
+        "OutputContentPart": _ObjectSpec(
+            fields=output_content_part_fields,
+            special="output_content_part_strict",
+        ),
+        "OutputContentPartEvent": _ObjectSpec(
+            fields=output_content_part_fields,
+            special="output_content_part_event",
         ),
         "Citation": _ObjectSpec(
             fields={
@@ -964,6 +1013,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "cwd": _S_STR,
                 "command": _S_STR,
                 "exit_code": _S_INT32,
+                "timeout_sec": _S_NUM_NN,
             },
         ),
         "CanonicalShellSendInput": _ObjectSpec(
@@ -994,6 +1044,8 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "path": _S_NONEMPTY,
                 "operation": _enum(_ENUM_FILE_WRITE_OPERATION),
                 "diff": _S_STR,
+                "lines_added": _S_INT32_NN,
+                "lines_deleted": _S_INT32_NN,
                 "before_digest": _S_SHA256,
                 "after_digest": _S_SHA256,
             },
@@ -1011,7 +1063,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "scope": _enum(_ENUM_FILE_SCOPE),
                 "directory": _S_NONEMPTY,
                 "glob_pattern": _S_STR,
-                "recursive": _S_BOOL,
+                "recurse": _S_BOOL,
             },
         ),
         "CanonicalFileMove": _ObjectSpec(
@@ -1025,7 +1077,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
             fields={
                 "scope": _enum(_ENUM_FILE_SCOPE),
                 "path": _S_NONEMPTY,
-                "recursive": _S_BOOL,
+                "recurse": _S_BOOL,
                 "before_digest": _S_SHA256,
             },
         ),
@@ -1170,6 +1222,7 @@ class ValidationContext:
     seen_trajectories: dict[str, TrajectoryState] = field(default_factory=dict)
     parent_edges: dict[str, tuple[str, int | None]] = field(default_factory=dict)
     seen_events: dict[str, set[str]] = field(default_factory=dict)
+    branchable_events: dict[str, set[str]] = field(default_factory=dict)
     last_event_seq: int | None = None
     event_trajectories: dict[str, _EventTrajectoryState] = field(default_factory=dict)
     event_all_action_ids: dict[str, set[str]] = field(default_factory=dict)
@@ -1267,7 +1320,7 @@ _DEFAULT_RULE_SPECS: tuple[tuple[str, str], ...] = (
     (
         "invalid-branch",
         "event.branch must not pair with action/session/trajectory and must target an earlier "
-        "event.",
+        "step/action/branch event.",
     ),
     (
         "duplicate-event-id",
@@ -2094,8 +2147,33 @@ def _validate_v2_object_tree(
                     field_path=_join_path(path, "branch"),
                 )
 
-        elif special in ("content_part_strict", "content_part_event"):
-            is_strict_part = special == "content_part_strict"
+        elif special == "blob_reference":
+            if "digest" not in obj and "uri" not in obj:
+                emit(
+                    "schema-violation",
+                    Severity.ERROR,
+                    "BlobReference requires at least one of 'digest' or 'uri'.",
+                    line=line,
+                    trajectory_id=tid,
+                    step_id=sid,
+                    action_id=aid,
+                    field_path=path,
+                )
+
+        elif special in (
+            "content_part_strict",
+            "content_part_event",
+            "output_content_part_strict",
+            "output_content_part_event",
+        ):
+            is_output_part = special.startswith("output_")
+            is_strict_part = special.endswith("_strict")
+            allowed_payloads = (
+                _OUTPUT_CONTENT_PART_PAYLOAD_KEYS if is_output_part else _CONTENT_PART_PAYLOAD_KEYS
+            )
+            allowed_types = (
+                _ENUM_OUTPUT_CONTENT_PART_TYPE if is_output_part else _ENUM_CONTENT_PART_TYPE
+            )
             if is_strict_part and "type" not in obj:
                 emit(
                     "invalid-content-part",
@@ -2107,7 +2185,7 @@ def _validate_v2_object_tree(
                     action_id=aid,
                     field_path=_join_path(path, "type"),
                 )
-            present_payloads = [k for k in _CONTENT_PART_PAYLOAD_KEYS if k in obj]
+            present_payloads = [k for k in allowed_payloads if k in obj]
             if len(present_payloads) != 1:
                 cp_severity = (
                     Severity.INFO
@@ -2118,7 +2196,7 @@ def _validate_v2_object_tree(
                     "invalid-content-part",
                     cp_severity,
                     "ContentPart must populate exactly one payload key "
-                    f"({', '.join(_CONTENT_PART_PAYLOAD_KEYS)}), got {present_payloads}.",
+                    f"({', '.join(allowed_payloads)}), got {present_payloads}.",
                     line=line,
                     trajectory_id=tid,
                     step_id=sid,
@@ -2128,7 +2206,7 @@ def _validate_v2_object_tree(
             else:
                 pk = present_payloads[0]
                 raw_ptype = obj.get("type")
-                if type(raw_ptype) is str and raw_ptype in _ENUM_CONTENT_PART_TYPE:
+                if type(raw_ptype) is str and raw_ptype in allowed_types:
                     expected_pk = _CONTENT_PART_TYPE_TO_PAYLOAD[raw_ptype]
                     if pk != expected_pk:
                         emit(
@@ -3189,15 +3267,16 @@ def _update_event_state(
 
     if scope_key is not None:
         seen_evs = ctx.seen_events.setdefault(scope_key, set())
+        branchable_evs = ctx.branchable_events.setdefault(scope_key, set())
         branch = ev.get("branch")
         if type(branch) is dict and "after_event_id" in branch:
             after_id = branch.get("after_event_id")
-            if type(after_id) is str and len(after_id) > 0 and after_id not in seen_evs:
+            if type(after_id) is str and len(after_id) > 0 and after_id not in branchable_evs:
                 emit(
                     "invalid-branch",
                     Severity.ERROR,
                     f"event.branch.after_event_id {after_id!r} does not reference an earlier "
-                    f"event in {env_tid or env_sid!r}.",
+                    f"step/action/branch event in {env_tid or env_sid!r}.",
                     line=line,
                     trajectory_id=env_tid,
                     field_path="event.branch.after_event_id",
@@ -3216,6 +3295,8 @@ def _update_event_state(
                 )
             else:
                 seen_evs.add(ev_id_str)
+                if "trajectory" not in ev and "session" not in ev:
+                    branchable_evs.add(ev_id_str)
 
     if env_tid is None:
         return
@@ -3227,7 +3308,7 @@ def _update_event_state(
             ctx.parent_edges[env_tid] = (raw_parent, line)
 
     ev_state = ctx.event_trajectories.setdefault(env_tid, _EventTrajectoryState())
-    if "branch" in ev:
+    if "branch" in ev and "action" not in ev and "trajectory" not in ev and "session" not in ev:
         branch_obj = ev.get("branch")
         target_after_id: str | None = None
         if type(branch_obj) is dict and "after_event_id" in branch_obj:
@@ -3368,23 +3449,42 @@ def _update_event_state(
                         ev_state.pending_action_refs.append(ref_entry)
                         added_action_refs.append(ref_entry)
 
+    is_displaced_action_update = False
     act_ev = ev.get("action")
     if type(act_ev) is dict:
         act_id = act_ev.get("action_id")
         if type(act_id) is str and len(act_id) > 0:
+            all_acts = ctx.event_all_action_ids.setdefault(env_tid, set())
             owner = ev_state.action_owner_step.get(act_id)
             if owner is not None:
                 if owner == ev_state.current_step_token:
                     ev_state.current_step_observed = True
                 ev_state.step_declared_actions.setdefault(owner, set()).add(act_id)
+            elif act_id in all_acts:
+                # Late { action } update for an action declared on a displaced branch:
+                # consolidation routes it onto the displaced branch's tip without moving
+                # the active trunk head or opening a phantom trunk step.
+                is_displaced_action_update = True
             else:
                 act_step_token = _resolve_agent_step_token(step_source="agent")
                 ev_state.action_owner_step[act_id] = act_step_token
                 ev_state.step_declared_actions.setdefault(act_step_token, set()).add(act_id)
                 added_actions.append((act_id, act_step_token))
-            ctx.event_all_action_ids.setdefault(env_tid, set()).add(act_id)
+            all_acts.add(act_id)
 
-    if ev_id_str is not None and not is_duplicate_ev and ev_id_str not in ev_state.snapshots:
+    is_off_prev_patch = (
+        ("trajectory" in ev or "session" in ev)
+        and "step" not in ev
+        and "action" not in ev
+        and "branch" not in ev
+    )
+    if (
+        not is_off_prev_patch
+        and not is_displaced_action_update
+        and ev_id_str is not None
+        and not is_duplicate_ev
+        and ev_id_str not in ev_state.snapshots
+    ):
         ev_state.snapshots[ev_id_str] = _EventStepSnapshot(
             parent_event_id=parent_for_snap,
             current_step_token=ev_state.current_step_token,

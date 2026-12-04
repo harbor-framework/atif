@@ -41,7 +41,7 @@
       "severities": [
         "ERROR"
       ],
-      "summary": "event.branch paired with action, session, or trajectory, or branch.after_event_id not referencing an earlier event_id in the same trajectory_id."
+      "summary": "event.branch paired with action, session, or trajectory, or branch.after_event_id not referencing an earlier step/action event or standalone branch alias in the same trajectory_id."
     },
     "invalid-canonical-action": {
       "category": "semantics",
