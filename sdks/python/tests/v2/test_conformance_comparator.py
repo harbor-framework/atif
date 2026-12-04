@@ -622,3 +622,44 @@ def test_consolidation_optional_session_record_and_pinned_id_extraction() -> Non
         no_session, expected, optional_session_ids=opt_with, pinned_trajectory_ids={"t1"}
     )
     assert errs and any("missing required SessionRecord" in e for e in errs)
+
+
+def test_extensible_v1_compat_allows_converter_private_keys_only() -> None:
+    """``allow_extensible_v1_compat`` ignores private ``com.harborframework.v1`` keys only."""
+    expected = _base_doc()
+    expected[2]["trajectory"]["extensions"] = {
+        "com.harborframework.v1": {
+            "schema_version": "ATIF-v1.6",
+            "omitted_final_metrics": True,
+        },
+        "com.example.other": {"k": 1},
+    }
+    expected[3]["step"]["extensions"] = {
+        "com.harborframework.v1": {"original_timestamp": "2026-10-30"}
+    }
+
+    # Different private keys on Trajectory and omitted private-only extensions on Step PASS.
+    actual = copy.deepcopy(expected)
+    actual[2]["trajectory"]["extensions"]["com.harborframework.v1"] = {
+        "schema_version": "ATIF-v1.6",
+        "go_sdk_private_marker": 42,
+    }
+    actual[3]["step"].pop("extensions")
+    assert_trajectories_semantically_equal(actual, expected, allow_extensible_v1_compat=True)
+
+    # Without allow_extensible_v1_compat, private key differences FAIL.
+    assert compare_trajectories_documents(actual, expected, allow_extensible_v1_compat=False)
+
+    # Spec-defined key mismatch (`schema_version`) MUST still fail even with flag enabled.
+    bad_spec_key = copy.deepcopy(actual)
+    bad_spec_key[2]["trajectory"]["extensions"]["com.harborframework.v1"]["schema_version"] = (
+        "ATIF-v1.8"
+    )
+    errs = compare_trajectories_documents(bad_spec_key, expected, allow_extensible_v1_compat=True)
+    assert errs and any("schema_version" in e for e in errs)
+
+    # Non-v1 namespace mismatch (`com.example.other`) MUST still fail.
+    bad_other_ns = copy.deepcopy(actual)
+    bad_other_ns[2]["trajectory"]["extensions"]["com.example.other"]["k"] = 999
+    errs = compare_trajectories_documents(bad_other_ns, expected, allow_extensible_v1_compat=True)
+    assert errs and any("com.example.other" in e for e in errs)
