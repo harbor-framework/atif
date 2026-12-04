@@ -647,14 +647,12 @@ def test_downgrade_to_v1_native_v2_lossy_constructs_and_errors() -> None:
     assert len(downgraded[1].steps) == 1
     assert downgraded[1].steps[0].source == "system"
 
-    # Explicit downgrade of Delta child resolves prefix steps.
+    # Explicit downgrade of a gapped Delta child (parent lacks steps 1..9) raises MigrationError
+    # rather than silently dropping the inherited prefix.
     delta_findings: list[Finding] = []
-    delta_rt = atif.downgrade_to_v1(
-        doc, trajectory_id="root-1#retry-1", on_finding=delta_findings.append
-    )
-    assert len(delta_rt) == 1
-    assert len(delta_rt[0].steps) == 1
-    V1Trajectory.model_validate(delta_rt[0].model_dump(mode="python"))
+    with pytest.raises(MigrationError, match="Cannot downgrade Delta Mode trajectory"):
+        atif.downgrade_to_v1(doc, trajectory_id="root-1#retry-1", on_finding=delta_findings.append)
+    assert not any("Resolved Delta Mode prefix" in f.message for f in delta_findings)
 
     # Unknown trajectory_id raises MigrationError.
     with pytest.raises(MigrationError, match="not found"):
@@ -1791,4 +1789,307 @@ def test_v16_session_id_only_subagent_ref_upgrades_and_roundtrips() -> None:
     assert _json_equal(
         _normalize_v1(restored[0].to_json_dict()),
         _normalize_v1(raw),
+    )
+
+
+def test_downgrade_deep_delta_chain_over_256_hops_and_broken_delta_raises() -> None:
+    """Deep (>256 hop) acyclic Delta chains preserve inherited prefix; broken chains raise."""
+    shared_step = Step(
+        step_id=1,
+        source="user",
+        start_time="2026-10-30T10:00:00Z",
+        content=[ContentPart(type="text", text="shared prompt")],
+    )
+    trajectories: list[TrajectoryWithSteps] = [
+        TrajectoryWithSteps(
+            session_id="sess-deep",
+            trajectory_id="root",
+            trajectory=Trajectory(agent=AgentMetadata(name="agent-a", version="1.0")),
+            steps=[
+                shared_step,
+                Step(
+                    step_id=2,
+                    source="agent",
+                    start_time="2026-10-30T10:00:01Z",
+                    content=[ContentPart(type="text", text="root reply")],
+                ),
+            ],
+        )
+    ]
+    prev_tid = "root"
+    for hop in range(1, 257):
+        cur_tid = f"retry-{hop}"
+        trajectories.append(
+            TrajectoryWithSteps(
+                session_id="sess-deep",
+                trajectory_id=cur_tid,
+                trajectory=Trajectory(
+                    parent_trajectory_id=prev_tid,
+                    parent_reason="retry",
+                    parent_step_id=1,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    Step(
+                        step_id=2,
+                        source="agent",
+                        start_time="2026-10-30T10:00:02Z",
+                        content=[ContentPart(type="text", text=f"reply-{hop}")],
+                    )
+                ],
+            )
+        )
+        prev_tid = cur_tid
+
+    deep_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(document_type="trajectories"),
+        trajectories=trajectories,
+    )
+    assert len(deep_doc.trajectories) == 257
+
+    leaf_findings: list[Finding] = []
+    exported_list = atif.downgrade_to_v1(
+        deep_doc, trajectory_id=prev_tid, on_finding=leaf_findings.append
+    )
+    assert len(exported_list) == 1
+    leaf_v1 = exported_list[0]
+    assert [s.step_id for s in leaf_v1.steps] == [1, 2]
+    assert [s.is_copied_context for s in leaf_v1.steps] == [True, None]
+    assert leaf_v1.steps[0].message == "shared prompt"
+    assert leaf_v1.steps[1].message == "reply-256"
+    V1Trajectory.model_validate(leaf_v1.model_dump(mode="python"))
+    assert not has_errors(atif.validate_bytes(atif.dumps(leaf_v1), format="v1_trajectory"))
+
+    # Cyclic Delta chain raises MigrationError instead of silently dropping inherited prefix.
+    cyclic_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="s-cyc",
+                trajectory_id="a",
+                trajectory=Trajectory(
+                    parent_trajectory_id="b",
+                    parent_reason="retry",
+                    parent_step_id=1,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    Step(step_id=2, source="agent", content=[ContentPart(type="text", text="a")])
+                ],
+            ),
+            TrajectoryWithSteps(
+                session_id="s-cyc",
+                trajectory_id="b",
+                trajectory=Trajectory(
+                    parent_trajectory_id="a",
+                    parent_reason="retry",
+                    parent_step_id=1,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    Step(step_id=2, source="agent", content=[ContentPart(type="text", text="b")])
+                ],
+            ),
+        ],
+    )
+    cyc_findings: list[Finding] = []
+    with pytest.raises(MigrationError, match="Cannot downgrade Delta Mode trajectory"):
+        atif.downgrade_to_v1(cyclic_doc, trajectory_id="a", on_finding=cyc_findings.append)
+    assert not any("Resolved Delta Mode prefix" in f.message for f in cyc_findings)
+
+    # Gapped Delta chain (child starts at step 3 while parent only supplies step 1) raises.
+    gapped_doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="s-gap",
+                trajectory_id="parent",
+                trajectory=Trajectory(agent=AgentMetadata(name="agent-a", version="1.0")),
+                steps=[
+                    Step(step_id=1, source="user", content=[ContentPart(type="text", text="p")])
+                ],
+            ),
+            TrajectoryWithSteps(
+                session_id="s-gap",
+                trajectory_id="child",
+                trajectory=Trajectory(
+                    parent_trajectory_id="parent",
+                    parent_reason="retry",
+                    parent_step_id=2,
+                    parent_steps_excluded=True,
+                    agent=AgentMetadata(name="agent-a", version="1.0"),
+                ),
+                steps=[
+                    Step(step_id=3, source="agent", content=[ContentPart(type="text", text="c")])
+                ],
+            ),
+        ],
+    )
+    with pytest.raises(MigrationError, match="Cannot downgrade Delta Mode trajectory"):
+        atif.downgrade_to_v1(gapped_doc, trajectory_id="child")
+
+
+def test_v16_session_only_ref_bumped_to_v18_by_audio_strips_unrepresentable_ref() -> None:
+    """Upgraded v1.6 session_id-only ref + added audio exports valid ATIF-v1.8 with warning."""
+    raw = {
+        "schema_version": "ATIF-v1.6",
+        "session_id": "sess-v16",
+        "agent": {"name": "legacy-agent", "version": "1.0.0"},
+        "steps": [
+            {
+                "step_id": 1,
+                "timestamp": "2026-10-30T10:00:00Z",
+                "source": "agent",
+                "message": "spawned worker",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "tc-1",
+                        "function_name": "delegate",
+                        "arguments": {},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "tc-1",
+                            "content": "ok",
+                            "subagent_trajectory_ref": [{"session_id": "worker"}],
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    loaded = atif.loads(json.dumps(raw).encode("utf-8"), format="v1_trajectory")
+    assert isinstance(loaded, V1Trajectory)
+    doc = atif.upgrade_v1(loaded)
+
+    # Edit v2 document to add an audio ContentPart (forces target schema_version -> ATIF-v1.8).
+    step = doc.trajectories[0].steps[0]
+    audio_part = ContentPart(
+        type="audio",
+        source=MediaSource(media_type="audio/mpeg", uri="clip.mp3"),
+    )
+    doc.trajectories[0].steps[0] = step.model_copy(update={"content": [*step.content, audio_part]})
+    assert not has_errors(atif.validate_document(doc))
+
+    down_findings: list[Finding] = []
+    exported_list = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
+    assert len(exported_list) == 1
+    exported = exported_list[0]
+    assert exported.schema_version == "ATIF-v1.8"
+    assert exported.steps[0].observation is not None
+    assert exported.steps[0].observation.results[0].subagent_trajectory_ref is None
+    assert any(
+        f.rule_id == "migration-lossy-downgrade"
+        and f.severity == Severity.WARNING
+        and "session_id-only" in f.message
+        for f in down_findings
+    )
+    assert any(
+        f.rule_id == "migration-lossy-downgrade" and "ATIF-v1.8" in f.message for f in down_findings
+    )
+
+    # Must pass BOTH Pydantic model_validate AND strict wire validate_bytes with 0 errors.
+    V1Trajectory.model_validate(exported.model_dump(mode="python"))
+    assert not has_errors(atif.validate_bytes(atif.dumps(exported), format="v1_trajectory"))
+
+
+def test_orphan_subset_tokens_unpromoted_validates_strictly_and_roundtrips() -> None:
+    """Orphan subset tokens stay in com.harborframework.v1, validate strictly, and round-trip."""
+    v1_traj = V1Trajectory(
+        schema_version="ATIF-v1.6",
+        session_id="sess-orphan-toks",
+        agent=V1Agent(name="demo", version="1.0"),
+        steps=[
+            V1Step(
+                step_id=1,
+                timestamp="2026-10-30T10:00:00Z",
+                source="agent",
+                message="step with orphan subset metrics",
+                metrics=V1Metrics(
+                    cached_tokens=40,
+                    extra={"cache_write_tokens": 10, "reasoning_tokens": 15},
+                ),
+            ),
+            V1Step(
+                step_id=2,
+                timestamp="2026-10-30T10:00:01Z",
+                source="agent",
+                message="step with cached_tokens > prompt_tokens",
+                metrics=V1Metrics(
+                    prompt_tokens=20,
+                    cached_tokens=50,
+                ),
+            ),
+        ],
+        final_metrics=V1FinalMetrics(
+            total_cached_tokens=90,
+            total_steps=2,
+            extra={"total_cache_write_tokens": 10, "total_reasoning_tokens": 15},
+        ),
+    )
+
+    findings: list[Finding] = []
+    upgraded = atif.upgrade_v1(v1_traj, on_finding=findings.append)
+
+    # Every unpromoted token field emits migration-unpromoted-metric-alias WARNING.
+    assert [f.field_path for f in findings] == [
+        "metrics.cached_tokens",
+        "metrics.extra.cache_write_tokens",
+        "metrics.extra.reasoning_tokens",
+        "metrics.cached_tokens",
+        "final_metrics.total_cached_tokens",
+        "final_metrics.extra.total_cache_write_tokens",
+        "final_metrics.extra.total_reasoning_tokens",
+    ]
+    assert all(
+        f.rule_id == "migration-unpromoted-metric-alias" and f.severity == Severity.WARNING
+        for f in findings
+    )
+
+    # Upgraded ATIF v2 document must pass strict validation (no non-inclusive-tokens errors!).
+    assert atif.validate_document(upgraded) == []
+    assert atif.validate_bytes(atif.dumps(upgraded), format="v2_trajectories") == []
+
+    # Verify subset fields were not promoted into invalid v2 token slots.
+    traj = upgraded.trajectories[0]
+    m1 = traj.steps[0].metrics
+    assert m1 is not None
+    assert m1.input_tokens is None
+    assert m1.output_tokens is None
+    assert m1.cache_read_tokens is None
+    assert m1.cache_write_tokens is None
+    assert m1.reasoning_tokens is None
+    assert m1.extensions is not None
+    assert m1.extensions["com.harborframework.v1"]["unpromoted_cached_tokens"] == 40
+
+    m2 = traj.steps[1].metrics
+    assert m2 is not None
+    assert m2.input_tokens == 20
+    assert m2.cache_read_tokens is None
+    assert m2.extensions is not None
+    assert m2.extensions["com.harborframework.v1"]["unpromoted_cached_tokens"] == 50
+
+    fm = traj.trajectory.final_metrics
+    assert fm is not None
+    assert fm.total_input_tokens is None
+    assert fm.total_output_tokens is None
+    assert fm.total_cache_read_tokens is None
+    assert fm.total_cache_write_tokens is None
+    assert fm.total_reasoning_tokens is None
+    assert fm.extensions is not None
+    assert fm.extensions["com.harborframework.v1"]["unpromoted_total_cached_tokens"] == 90
+
+    # Downgrade losslessly restores cached_tokens, total_cached_tokens, and extra.
+    down_findings: list[Finding] = []
+    restored = atif.downgrade_to_v1(upgraded, on_finding=down_findings.append)
+    assert down_findings == []
+    assert len(restored) == 1
+    assert _json_equal(
+        _normalize_v1(restored[0].to_json_dict()),
+        _normalize_v1(v1_traj.to_json_dict()),
     )

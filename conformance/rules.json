@@ -191,7 +191,7 @@
       "severities": [
         "WARNING"
       ],
-      "summary": "Skipped promoting a v1.x metrics.extra or final_metrics.extra token alias because promotion would violate ATIF v2.0 inclusive token accounting (original extra preserved verbatim)."
+      "summary": "Skipped promoting a v1.x cached_tokens/total_cached_tokens field or metrics.extra/final_metrics.extra token alias because promotion would violate ATIF v2.0 inclusive token accounting (enclosing input/output total unset or exceeded; value preserved in com.harborframework.v1 for lossless round-trip)."
     },
     "migration-unresolved-external-ref": {
       "category": "migration",

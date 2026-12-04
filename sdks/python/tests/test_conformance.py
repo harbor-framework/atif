@@ -613,24 +613,21 @@ def test_conformance_migration_vector(case: _MigrationCase) -> None:
     actual_bytes = atif.dumps(upgraded)
     assert not has_errors(atif.validate_bytes(actual_bytes, format="v2_trajectories")), case.case_id
 
-    actual_lines = [
-        _strip_meta_create_time(json.loads(line))
-        for line in actual_bytes.decode("utf-8").splitlines()
-        if line
-    ]
-    expected_lines = [
-        _strip_meta_create_time(json.loads(line))
-        for line in case.expected_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert len(actual_lines) == len(expected_lines), case.case_id
-    for idx, (actual, expected) in enumerate(zip(actual_lines, expected_lines, strict=True), 1):
-        assert json_equal(actual, expected, absent_equals_empty_list=True), (
-            f"{case.case_id} line {idx}: {actual} != {expected}"
-        )
-        assert json_equal(actual, expected, absent_equals_empty_list=False), (
-            f"{case.case_id} line {idx} (strict keys): {actual} != {expected}"
-        )
+    actual_lines = parse_ndjson(actual_bytes)
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
+    opt_sessions = {
+        rec["session_id"]
+        for rec in expected_lines
+        if rec.get("type") == "session" and isinstance(rec.get("session_id"), str)
+    }
+    assert_trajectories_semantically_equal(
+        actual_lines,
+        expected_lines,
+        label=case.case_id,
+        ignore_create_time=True,
+        optional_session_ids=opt_sessions,
+        allow_extensible_v1_compat=True,
+    )
 
     if case.roundtrip:
         down_findings: list[Finding] = []

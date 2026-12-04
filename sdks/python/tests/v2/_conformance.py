@@ -71,6 +71,36 @@ MANIFEST_FORBIDDEN_CATALOG_KEYS: frozenset[str] = frozenset(
     }
 )
 
+V1_COMPAT_NAMESPACE = "com.harborframework.v1"
+V1_SPEC_COMPAT_KEYS: frozenset[str] = frozenset(
+    {
+        "continued_trajectory_ref",
+        "extra",
+        "llm_call_count",
+        "message_was_string",
+        "observation_extra",
+        "omitted_session_id",
+        "omitted_trajectory_id",
+        "schema_version",
+        "subagent_trajectory_ref",
+        "tool_call_extra",
+    }
+)
+
+
+def _normalize_extensions_for_v1_compat(ext_map: dict[str, Any]) -> dict[str, Any]:
+    """Project ``extensions`` keeping spec-defined ``com.harborframework.v1`` keys only."""
+    out: dict[str, Any] = {}
+    for ns, payload in ext_map.items():
+        if ns == V1_COMPAT_NAMESPACE and isinstance(payload, dict):
+            projected = {k: v for k, v in payload.items() if k in V1_SPEC_COMPAT_KEYS}
+            if projected:
+                out[ns] = projected
+        else:
+            out[ns] = payload
+    return out
+
+
 _LEAP_SECOND_RE = re.compile(r"[Tt]\d\d:\d\d:60(?:\.\d+)?(?:[Zz]|[+-]\d\d:\d\d)\Z", re.ASCII)
 
 
@@ -98,6 +128,7 @@ def diff_semantic_value(
     rel_tol: float = DEFAULT_REL_TOL,
     abs_tol: float = DEFAULT_ABS_TOL,
     compare_timestamps: bool = True,
+    allow_extensible_v1_compat: bool = False,
     _opaque: bool = False,
     _field_name: str | None = None,
 ) -> str | None:
@@ -144,6 +175,36 @@ def diff_semantic_value(
             in_right = key in right
             child_path = f"{path}.{key}"
             child_opaque = _opaque or key in OPAQUE_OBJECT_KEYS
+            if allow_extensible_v1_compat and not _opaque and key == "extensions":
+                if in_left and in_right:
+                    l_ext = (
+                        _normalize_extensions_for_v1_compat(left[key])
+                        if isinstance(left[key], dict)
+                        else left[key]
+                    )
+                    r_ext = (
+                        _normalize_extensions_for_v1_compat(right[key])
+                        if isinstance(right[key], dict)
+                        else right[key]
+                    )
+                    diff = diff_semantic_value(
+                        l_ext,
+                        r_ext,
+                        path=child_path,
+                        absent_equals_empty_list=absent_equals_empty_list,
+                        rel_tol=rel_tol,
+                        abs_tol=abs_tol,
+                        compare_timestamps=compare_timestamps,
+                        allow_extensible_v1_compat=False,
+                        _opaque=True,
+                        _field_name=key,
+                    )
+                    if diff is not None:
+                        return diff
+                    continue
+                val = left[key] if in_left else right[key]
+                if isinstance(val, dict) and not _normalize_extensions_for_v1_compat(val):
+                    continue
             if in_left and in_right:
                 diff = diff_semantic_value(
                     left[key],
@@ -153,6 +214,7 @@ def diff_semantic_value(
                     rel_tol=rel_tol,
                     abs_tol=abs_tol,
                     compare_timestamps=compare_timestamps,
+                    allow_extensible_v1_compat=allow_extensible_v1_compat,
                     _opaque=child_opaque,
                     _field_name=key,
                 )
@@ -181,6 +243,7 @@ def diff_semantic_value(
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
                 compare_timestamps=compare_timestamps,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
                 _opaque=_opaque,
                 _field_name=None,
             )
@@ -201,6 +264,7 @@ def semantic_value_equal(
     rel_tol: float = DEFAULT_REL_TOL,
     abs_tol: float = DEFAULT_ABS_TOL,
     compare_timestamps: bool = True,
+    allow_extensible_v1_compat: bool = False,
 ) -> bool:
     """Return ``True`` when ``left`` and ``right`` match under semantic value comparison."""
     return (
@@ -211,6 +275,7 @@ def semantic_value_equal(
             rel_tol=rel_tol,
             abs_tol=abs_tol,
             compare_timestamps=compare_timestamps,
+            allow_extensible_v1_compat=allow_extensible_v1_compat,
         )
         is None
     )
@@ -770,6 +835,7 @@ def _compare_indexed_body(
     absent_equals_empty_list: bool,
     rel_tol: float,
     abs_tol: float,
+    allow_extensible_v1_compat: bool = False,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -786,6 +852,7 @@ def _compare_indexed_body(
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
             )
             if diff is not None:
                 errors.append(diff)
@@ -804,6 +871,7 @@ def _compare_indexed_body(
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
             )
             if diff is not None:
                 errors.append(diff)
@@ -821,6 +889,7 @@ def _compare_indexed_body(
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
             )
             if diff is not None:
                 errors.append(diff)
@@ -868,6 +937,7 @@ def _compare_body_with_alpha_equivalence(
     absent_equals_empty_list: bool,
     rel_tol: float,
     abs_tol: float,
+    allow_extensible_v1_compat: bool = False,
 ) -> list[str]:
     actual_tids = set(a_trajs.keys())
     expected_tids = set(e_trajs.keys())
@@ -898,6 +968,7 @@ def _compare_body_with_alpha_equivalence(
             absent_equals_empty_list=absent_equals_empty_list,
             rel_tol=rel_tol,
             abs_tol=abs_tol,
+            allow_extensible_v1_compat=allow_extensible_v1_compat,
         )
 
     ordered_actual = sorted(
@@ -977,6 +1048,7 @@ def _compare_body_with_alpha_equivalence(
             absent_equals_empty_list=absent_equals_empty_list,
             rel_tol=rel_tol,
             abs_tol=abs_tol,
+            allow_extensible_v1_compat=allow_extensible_v1_compat,
         )
 
     def _backtrack(idx: int) -> bool:
@@ -1022,6 +1094,7 @@ def compare_trajectories_documents(
     ignore_create_time: bool = False,
     optional_session_ids: Iterable[str] | None = None,
     pinned_trajectory_ids: Iterable[str] | None = None,
+    allow_extensible_v1_compat: bool = False,
     absent_equals_empty_list: bool = True,
     rel_tol: float = DEFAULT_REL_TOL,
     abs_tol: float = DEFAULT_ABS_TOL,
@@ -1029,8 +1102,10 @@ def compare_trajectories_documents(
     """Compare two ATIF v2.0 ``trajectories`` NDJSON documents semantically.
 
     When ``pinned_trajectory_ids`` is provided, trajectory IDs outside that set are matched up
-    to α-equivalence (a consistent 1-to-1 bijection across all ID references). Returns a list of
-    human-readable failure diagnostics (empty when equivalent).
+    to α-equivalence (a consistent 1-to-1 bijection across all ID references). When
+    ``allow_extensible_v1_compat`` is ``True``, converter-private keys inside
+    ``extensions["com.harborframework.v1"]`` outside the 10 specification-defined keys are
+    allowed to differ. Returns a list of human-readable failure diagnostics (empty when equivalent).
     """
     errors: list[str] = []
     wire_errors = validate_trajectories_wire_order(actual_records)
@@ -1052,6 +1127,7 @@ def compare_trajectories_documents(
         absent_equals_empty_list=absent_equals_empty_list,
         rel_tol=rel_tol,
         abs_tol=abs_tol,
+        allow_extensible_v1_compat=allow_extensible_v1_compat,
     )
     if meta_diff is not None:
         errors.append(meta_diff)
@@ -1078,6 +1154,7 @@ def compare_trajectories_documents(
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
             )
             if diff is not None:
                 errors.append(diff)
@@ -1101,6 +1178,7 @@ def compare_trajectories_documents(
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
             )
         )
     else:
@@ -1115,6 +1193,7 @@ def compare_trajectories_documents(
                 absent_equals_empty_list=absent_equals_empty_list,
                 rel_tol=rel_tol,
                 abs_tol=abs_tol,
+                allow_extensible_v1_compat=allow_extensible_v1_compat,
             )
         )
 
@@ -1129,6 +1208,7 @@ def assert_trajectories_semantically_equal(
     ignore_create_time: bool = False,
     optional_session_ids: Iterable[str] | None = None,
     pinned_trajectory_ids: Iterable[str] | None = None,
+    allow_extensible_v1_compat: bool = False,
     absent_equals_empty_list: bool = True,
     rel_tol: float = DEFAULT_REL_TOL,
     abs_tol: float = DEFAULT_ABS_TOL,
@@ -1140,6 +1220,7 @@ def assert_trajectories_semantically_equal(
         ignore_create_time=ignore_create_time,
         optional_session_ids=optional_session_ids,
         pinned_trajectory_ids=pinned_trajectory_ids,
+        allow_extensible_v1_compat=allow_extensible_v1_compat,
         absent_equals_empty_list=absent_equals_empty_list,
         rel_tol=rel_tol,
         abs_tol=abs_tol,

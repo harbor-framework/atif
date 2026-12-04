@@ -38,7 +38,11 @@ from atif.v2.canonical_actions import (
     CanonicalMultiAction,
     CanonicalSubagent,
 )
-from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
+from atif.v2.documents import (
+    DEFAULT_MAX_DELTA_DEPTH,
+    AtifTrajectoriesDocument,
+    TrajectoryWithSteps,
+)
 from atif.v2.extensions import V1_EXTENSION_NAMESPACE
 from atif.v2.models import (
     Action,
@@ -642,11 +646,36 @@ def _upgrade_step_metrics(
 
     input_tokens = v1_metrics.prompt_tokens
     output_tokens = v1_metrics.completion_tokens
-    cache_read_tokens = v1_metrics.cached_tokens
+    cache_read_tokens: int | None = None
     cache_write_tokens: int | None = None
     reasoning_tokens: int | None = None
     cost_source: str | None = None
     v1_ext: dict[str, Any] = {}
+
+    if v1_metrics.cached_tokens is not None:
+        if input_tokens is None or v1_metrics.cached_tokens > input_tokens:
+            v1_ext["unpromoted_cached_tokens"] = v1_metrics.cached_tokens
+            reason = (
+                "input_tokens is unset"
+                if input_tokens is None
+                else f"{v1_metrics.cached_tokens} exceeds input_tokens ({input_tokens})"
+            )
+            _emit(
+                on_finding,
+                Finding(
+                    rule_id="migration-unpromoted-metric-alias",
+                    severity=Severity.WARNING,
+                    message=(
+                        f"Skipped promoting metrics.cached_tokens={v1_metrics.cached_tokens} to "
+                        f"cache_read_tokens because {reason}."
+                    ),
+                    trajectory_id=trajectory_id,
+                    step_id=step_id,
+                    field_path="metrics.cached_tokens",
+                ),
+            )
+        else:
+            cache_read_tokens = v1_metrics.cached_tokens
 
     if v1_metrics.extra is not None:
         extra_copy = _deep_copy_value(v1_metrics.extra)
@@ -655,7 +684,15 @@ def _upgrade_step_metrics(
         cw_match = _find_nonneg_int_alias(extra_copy, _CACHE_WRITE_ALIASES)
         if cw_match is not None:
             alias_key, cw_val = cw_match
-            if input_tokens is not None and (cache_read_tokens or 0) + cw_val > input_tokens:
+            if input_tokens is None or (cache_read_tokens or 0) + cw_val > input_tokens:
+                reason = (
+                    "input_tokens is unset"
+                    if input_tokens is None
+                    else (
+                        f"cache_read_tokens ({cache_read_tokens or 0}) + {cw_val} "
+                        f"exceeds input_tokens ({input_tokens})"
+                    )
+                )
                 _emit(
                     on_finding,
                     Finding(
@@ -663,9 +700,7 @@ def _upgrade_step_metrics(
                         severity=Severity.WARNING,
                         message=(
                             f"Skipped promoting metrics.extra.{alias_key}={cw_val} to "
-                            f"cache_write_tokens because cache_read_tokens "
-                            f"({cache_read_tokens or 0}) "
-                            f"+ {cw_val} exceeds input_tokens ({input_tokens})."
+                            f"cache_write_tokens because {reason}."
                         ),
                         trajectory_id=trajectory_id,
                         step_id=step_id,
@@ -678,7 +713,12 @@ def _upgrade_step_metrics(
         rt_match = _find_nonneg_int_alias(extra_copy, _REASONING_TOKEN_ALIASES)
         if rt_match is not None:
             alias_key, rt_val = rt_match
-            if output_tokens is not None and rt_val > output_tokens:
+            if output_tokens is None or rt_val > output_tokens:
+                reason = (
+                    "output_tokens is unset"
+                    if output_tokens is None
+                    else f"{rt_val} exceeds output_tokens ({output_tokens})"
+                )
                 _emit(
                     on_finding,
                     Finding(
@@ -686,8 +726,7 @@ def _upgrade_step_metrics(
                         severity=Severity.WARNING,
                         message=(
                             f"Skipped promoting metrics.extra.{alias_key}={rt_val} to "
-                            f"reasoning_tokens because {rt_val} exceeds "
-                            f"output_tokens ({output_tokens})."
+                            f"reasoning_tokens because {reason}."
                         ),
                         trajectory_id=trajectory_id,
                         step_id=step_id,
@@ -740,12 +779,36 @@ def _upgrade_final_metrics(
 
     total_input = v1_fm.total_prompt_tokens
     total_output = v1_fm.total_completion_tokens
-    total_cache_read = v1_fm.total_cached_tokens
+    total_cache_read: int | None = None
     total_cache_write: int | None = None
     total_reasoning: int | None = None
     total_duration_ms: float | None = None
     cost_source: str | None = None
     v1_ext: dict[str, Any] = {}
+
+    if v1_fm.total_cached_tokens is not None:
+        if total_input is None or v1_fm.total_cached_tokens > total_input:
+            v1_ext["unpromoted_total_cached_tokens"] = v1_fm.total_cached_tokens
+            reason = (
+                "total_input_tokens is unset"
+                if total_input is None
+                else f"{v1_fm.total_cached_tokens} exceeds total_input_tokens ({total_input})"
+            )
+            _emit(
+                on_finding,
+                Finding(
+                    rule_id="migration-unpromoted-metric-alias",
+                    severity=Severity.WARNING,
+                    message=(
+                        f"Skipped promoting final_metrics.total_cached_tokens="
+                        f"{v1_fm.total_cached_tokens} to total_cache_read_tokens because {reason}."
+                    ),
+                    trajectory_id=trajectory_id,
+                    field_path="final_metrics.total_cached_tokens",
+                ),
+            )
+        else:
+            total_cache_read = v1_fm.total_cached_tokens
 
     if v1_fm.extra is not None:
         extra_copy = _deep_copy_value(v1_fm.extra)
@@ -754,7 +817,15 @@ def _upgrade_final_metrics(
         cw_match = _find_nonneg_int_alias(extra_copy, _TOTAL_CACHE_WRITE_ALIASES)
         if cw_match is not None:
             alias_key, cw_val = cw_match
-            if total_input is not None and (total_cache_read or 0) + cw_val > total_input:
+            if total_input is None or (total_cache_read or 0) + cw_val > total_input:
+                reason = (
+                    "total_input_tokens is unset"
+                    if total_input is None
+                    else (
+                        f"total_cache_read_tokens ({total_cache_read or 0}) + {cw_val} "
+                        f"exceeds total_input_tokens ({total_input})"
+                    )
+                )
                 _emit(
                     on_finding,
                     Finding(
@@ -762,9 +833,7 @@ def _upgrade_final_metrics(
                         severity=Severity.WARNING,
                         message=(
                             f"Skipped promoting final_metrics.extra.{alias_key}={cw_val} to "
-                            f"total_cache_write_tokens because total_cache_read_tokens "
-                            f"({total_cache_read or 0}) + {cw_val} exceeds total_input_tokens "
-                            f"({total_input})."
+                            f"total_cache_write_tokens because {reason}."
                         ),
                         trajectory_id=trajectory_id,
                         field_path=f"final_metrics.extra.{alias_key}",
@@ -776,7 +845,12 @@ def _upgrade_final_metrics(
         rt_match = _find_nonneg_int_alias(extra_copy, _TOTAL_REASONING_TOKEN_ALIASES)
         if rt_match is not None:
             alias_key, rt_val = rt_match
-            if total_output is not None and rt_val > total_output:
+            if total_output is None or rt_val > total_output:
+                reason = (
+                    "total_output_tokens is unset"
+                    if total_output is None
+                    else f"{rt_val} exceeds total_output_tokens ({total_output})"
+                )
                 _emit(
                     on_finding,
                     Finding(
@@ -784,8 +858,7 @@ def _upgrade_final_metrics(
                         severity=Severity.WARNING,
                         message=(
                             f"Skipped promoting final_metrics.extra.{alias_key}={rt_val} to "
-                            f"total_reasoning_tokens because {rt_val} exceeds "
-                            f"total_output_tokens ({total_output})."
+                            f"total_reasoning_tokens because {reason}."
                         ),
                         trajectory_id=trajectory_id,
                         field_path=f"final_metrics.extra.{alias_key}",
@@ -2321,19 +2394,70 @@ def _bump_v1_schema_version(
     trajectory_id: str,
     on_finding: FindingCallback | None,
 ) -> V1Trajectory:
-    """Ensure ``traj.schema_version`` is high enough for every emitted v1.x construct."""
+    """Ensure ``traj.schema_version`` and version-gated refs are valid for the target v1.x."""
     min_minor = _compute_min_v1_minor(traj)
     cur_minor = int(traj.schema_version.split(".")[1])
+    target_minor = max(cur_minor, min_minor)
+    final_sv: V1SchemaVersion = traj.schema_version
     if cur_minor < min_minor:
-        new_sv = cast(V1SchemaVersion, f"ATIF-v1.{min_minor}")
+        final_sv = cast(V1SchemaVersion, f"ATIF-v1.{min_minor}")
         _emit_lossy(
             on_finding,
-            f"Bumped schema_version from {traj.schema_version!r} to {new_sv!r} "
+            f"Bumped schema_version from {traj.schema_version!r} to {final_sv!r} "
             f"to satisfy ATIF-v1.{min_minor} feature version gates.",
             trajectory_id=trajectory_id,
             field_path="schema_version",
         )
-        return traj.model_copy(update={"schema_version": new_sv})
+
+    updated_steps: list[Any] | None = None
+    if target_minor >= 7:
+        for s_idx, step in enumerate(traj.steps):
+            if step.observation is None:
+                continue
+            updated_results: list[Any] | None = None
+            for r_idx, res in enumerate(step.observation.results):
+                if not res.subagent_trajectory_ref:
+                    continue
+                kept_refs = []
+                dropped_any = False
+                for ref in res.subagent_trajectory_ref:
+                    if ref.trajectory_id is None and ref.trajectory_path is None:
+                        dropped_any = True
+                        _emit_lossy(
+                            on_finding,
+                            f"Dropped unrepresentable session_id-only SubagentTrajectoryRef "
+                            f"(session_id={ref.session_id!r}) because target schema_version "
+                            f"{final_sv!r} requires trajectory_id or trajectory_path.",
+                            trajectory_id=trajectory_id,
+                            step_id=step.step_id,
+                            field_path="observation.results.subagent_trajectory_ref",
+                        )
+                    else:
+                        kept_refs.append(ref)
+                if dropped_any:
+                    if updated_results is None:
+                        updated_results = list(step.observation.results)
+                    updated_results[r_idx] = res.model_copy(
+                        update={"subagent_trajectory_ref": kept_refs or None}
+                    )
+            if updated_results is not None:
+                if updated_steps is None:
+                    updated_steps = list(traj.steps)
+                updated_steps[s_idx] = step.model_copy(
+                    update={
+                        "observation": step.observation.model_copy(
+                            update={"results": updated_results}
+                        )
+                    }
+                )
+
+    updates: dict[str, Any] = {}
+    if final_sv != traj.schema_version:
+        updates["schema_version"] = final_sv
+    if updated_steps is not None:
+        updates["steps"] = updated_steps
+    if updates:
+        return traj.model_copy(update=updates)
     return traj
 
 
@@ -2653,10 +2777,17 @@ def _downgrade_step_metrics(
     )
     logprobs = list(m.logprobs) if (m.logprobs or "logprobs" in m.model_fields_set) else None
 
+    raw_unpromoted_cached = m_v1.get("unpromoted_cached_tokens")
+    cached_tokens = (
+        m.cache_read_tokens
+        if m.cache_read_tokens is not None
+        else (raw_unpromoted_cached if type(raw_unpromoted_cached) is int else None)
+    )
+
     return V1Metrics(
         prompt_tokens=m.input_tokens,
         completion_tokens=m.output_tokens,
-        cached_tokens=m.cache_read_tokens,
+        cached_tokens=cached_tokens,
         cost_usd=m.cost_usd,
         prompt_token_ids=prompt_ids,
         completion_token_ids=completion_ids,
@@ -2702,10 +2833,17 @@ def _downgrade_final_metrics(
             field_path="final_metrics",
         )
 
+    raw_unpromoted_total_cached = fm_v1.get("unpromoted_total_cached_tokens")
+    total_cached_tokens = (
+        fm.total_cache_read_tokens
+        if fm.total_cache_read_tokens is not None
+        else (raw_unpromoted_total_cached if type(raw_unpromoted_total_cached) is int else None)
+    )
+
     return V1FinalMetrics(
         total_prompt_tokens=fm.total_input_tokens,
         total_completion_tokens=fm.total_output_tokens,
-        total_cached_tokens=fm.total_cache_read_tokens,
+        total_cached_tokens=total_cached_tokens,
         total_cost_usd=fm.total_cost_usd,
         total_steps=fm.total_steps if (fm.total_steps is None or fm.total_steps >= 0) else None,
         extra=orig_extra,
@@ -3491,21 +3629,26 @@ def _downgrade_entry(
         )
 
     # Resolve Delta Mode steps if needed, preserving inherited-prefix provenance across
-    # single-hop and nested Delta chains so inherited steps map to ``is_copied_context=True``.
+    # single-hop and arbitrarily deep acyclic Delta chains so inherited steps map to
+    # ``is_copied_context=True``. Propagate resolution failures as MigrationError instead
+    # of silently dropping inherited prefix steps.
     effective_v2_steps: list[Step]
     inherited_prefix_count = 0
     if traj.parent_steps_excluded is True:
+        effective_max_depth = max(DEFAULT_MAX_DELTA_DEPTH, len(doc.trajectories) + 1)
+        try:
+            effective_v2_steps = doc.resolve_delta_steps(tid, max_depth=effective_max_depth)
+        except (KeyError, ValueError) as exc:
+            raise MigrationError(
+                f"Cannot downgrade Delta Mode trajectory {tid!r} to standalone v1: {exc}"
+            ) from exc
+        inherited_prefix_count = max(0, len(effective_v2_steps) - len(entry.steps))
         _emit_lossy(
             on_finding,
             f"Resolved Delta Mode prefix steps for trajectory {tid!r} during v1 downgrade.",
             trajectory_id=tid,
             field_path="parent_steps_excluded",
         )
-        try:
-            effective_v2_steps = doc.resolve_delta_steps(tid)
-            inherited_prefix_count = max(0, len(effective_v2_steps) - len(entry.steps))
-        except (KeyError, ValueError):
-            effective_v2_steps = list(entry.steps)
     else:
         effective_v2_steps = list(entry.steps)
     inherited_step_ids: frozenset[int] = frozenset(
@@ -3855,7 +3998,8 @@ def downgrade_to_v1(
 
     Raises:
         TypeError: If ``doc`` is not an :class:`~atif.v2.documents.AtifTrajectoriesDocument`.
-        MigrationError: If an explicit ``trajectory_id`` is not found in ``doc``.
+        MigrationError: If an explicit ``trajectory_id`` is not found in ``doc`` or if a
+            Delta Mode trajectory's inherited prefix cannot be resolved.
     """
     if not isinstance(doc, AtifTrajectoriesDocument):
         raise TypeError(f"Expected AtifTrajectoriesDocument, got {type(doc).__name__}")

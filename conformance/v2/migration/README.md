@@ -23,7 +23,7 @@ Every ATIF v1.x `extra` dictionary (`Trajectory.extra`, `Agent.extra`, `Step.ext
 
 ### Metric Alias Precedence (`metrics.extra` & `final_metrics.extra`)
 
-Aliases are evaluated in strict precedence order. Only non-negative signed 64-bit JSON integers (`type(v) is int`, never `bool` or `float`) are eligible for token promotion. If promoting the highest-precedence integer candidate would violate ATIF v2.0 inclusive token accounting (`input_tokens < cache_read_tokens + cache_write_tokens` or `output_tokens < reasoning_tokens`, including `total_*` on `FinalMetrics`), promotion is skipped and a `migration-unpromoted-metric-alias` `WARNING` is emitted (while the original `extra` remains intact).
+Aliases are evaluated in strict precedence order. Only non-negative signed 64-bit JSON integers (`type(v) is int`, never `bool` or `float`) are eligible for token promotion. Because ATIF v2.0 inclusive token accounting requires `input_tokens` whenever `cache_read_tokens` or `cache_write_tokens` is set (`input_tokens >= cache_read_tokens + cache_write_tokens`) and `output_tokens` whenever `reasoning_tokens` is set (`output_tokens >= reasoning_tokens`, including `total_*` on `FinalMetrics`), promoting `cached_tokens`/`total_cached_tokens` or any highest-precedence `extra` token alias is skipped whenever its enclosing input/output total is unset or exceeded, emitting a `migration-unpromoted-metric-alias` `WARNING` while keeping the value under `extensions["com.harborframework.v1"]` for lossless round-tripping.
 
 | v2.0 Target Field | v1.x `extra` Alias Precedence (first valid non-negative int wins) |
 | :--- | :--- |
@@ -37,7 +37,7 @@ Aliases are evaluated in strict precedence order. Only non-negative signed 64-bi
 
 ## `com.harborframework.v1` Extension Key Contract
 
-`HarborV1CompatExtension` allows additional round-trip keys (`extra="allow"`). The tables below document both the 10 specification-defined keys and the SDK round-trip keys used by this conformance suite.
+`HarborV1CompatExtension` is open (`[key: string]: unknown` / `extra="allow"`). The Semantic Conformance Comparator verifies all normative ATIF v2.0 fields and the 10 specification-defined keys in `extensions["com.harborframework.v1"]` strictly, while allowing converter-private round-trip keys outside those 10 keys to vary across SDKs — relying on `roundtrip: true` `downgrade_to_v1()` equivalence to prove lossless round-tripping. The tables below document both the 10 specification-defined keys and the additional reference keys used by the Python SDK's golden fixtures.
 
 ### Specification-Defined Keys (`extensions.md`)
 
@@ -82,6 +82,8 @@ Aliases are evaluated in strict precedence order. Only non-negative signed 64-bi
 | `has_empty_observation_result` | `Action` | `boolean` | `true` when a 1:1 matched `ObservationResult` existed with `content`, `subagent_trajectory_ref`, and `extra` all omitted. |
 | `observation_results` | `Action` | `object[]` | Boundary descriptors for 1:N `ObservationResult`s sharing one `tool_call_id`: `{"result_index", "part_count", "content_kind": "none"|"string"|"parts", "subagent_trajectory_ref"?, "extra"?}`. |
 | `original_media_type` | `ContentPart` | `string` | Original v1.8 audio MIME alias when normalized from an unvalidated in-memory model instance. |
+| `unpromoted_cached_tokens` | `StepMetrics` | `integer` | Original v1.x `Metrics.cached_tokens` preserved when `prompt_tokens` was unset or smaller than `cached_tokens`. |
+| `unpromoted_total_cached_tokens` | `FinalMetrics` | `integer` | Original v1.x `FinalMetrics.total_cached_tokens` preserved when `total_prompt_tokens` was unset or smaller than `total_cached_tokens`. |
 
 ## Media Path & Subagent Cost Semantics
 
