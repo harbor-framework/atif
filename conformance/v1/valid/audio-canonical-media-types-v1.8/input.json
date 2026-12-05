@@ -1,0 +1,74 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "v1-sess-audio-types",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": [
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/wav",
+            "path": "audio/a.wav"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/mpeg",
+            "path": "audio/b.mp3",
+            "duration_sec": 0
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/mp4",
+            "path": "audio/c.m4a",
+            "duration_sec": 12.5
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/aac",
+            "path": "audio/d.aac"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/ogg",
+            "path": "audio/e.ogg"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/flac",
+            "path": "audio/f.flac"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/webm",
+            "path": "audio/g.webm"
+          }
+        },
+        {
+          "type": "audio",
+          "source": {
+            "media_type": "audio/aiff",
+            "path": "audio/h.aiff"
+          }
+        }
+      ]
+    }
+  ]
+}

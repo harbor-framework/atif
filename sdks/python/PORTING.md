@@ -50,5 +50,5 @@ Beyond extracting and maintaining v1.x compatibility for Harbor, the `atif` v2.0
 - **Format & Version Auto-Detection**: Inspect JSON vs NDJSON inputs to distinguish ATIF v1.0–v1.8 JSON files from ATIF v2.0 `.atif-e.jsonl` event streams and `.atif.jsonl` consolidated trajectory files.
 - **Event Consolidation**: Deterministic `.atif-e.jsonl` → `.atif.jsonl` consolidation handling branching/rewinds (`EventBranch`), parallel out-of-order tool results, compaction, and metric aggregation.
 - **v1.x ↔ v2.0 Migration**: Lossless up-conversion from ATIF v1.x trajectories into ATIF v2.0 `.atif.jsonl` per [`spec/v2.0/references/v1-migration.md`](../../spec/v2.0/references/v1-migration.md).
-- **Conformance Suite Integration**: Automated pytest runner executing every fixture in [`conformance/manifest.json`](../../conformance/manifest.json) (valid/invalid v1, valid/invalid v2 events & trajectories, and v2 consolidation golden pairs).
+- **Conformance Suite Integration**: Automated pytest runner executing every folder-per-case fixture under [`conformance/`](../../conformance/README.md) (valid/invalid v1, valid/invalid v2 events & trajectories, and v2 consolidation golden pairs).
 - **Harbor Re-Integration**: Update `harbor-framework/harbor` to depend on `atif` and re-export legacy symbols where needed for backwards compatibility.

@@ -1,0 +1,23 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "v1-bad-tc-extra",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "agent",
+      "message": "calling tool",
+      "tool_calls": [
+        {
+          "tool_call_id": "c1",
+          "function_name": "f",
+          "arguments": {},
+          "unknown_field": "nope"
+        }
+      ]
+    }
+  ]
+}

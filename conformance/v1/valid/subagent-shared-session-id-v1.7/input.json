@@ -1,0 +1,49 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "shared-run",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "hi"
+    }
+  ],
+  "subagent_trajectories": [
+    {
+      "schema_version": "ATIF-v1.7",
+      "session_id": "shared-run",
+      "trajectory_id": "sub-a",
+      "agent": {
+        "name": "test-agent",
+        "version": "1.0.0"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "source": "user",
+          "message": "hi"
+        }
+      ]
+    },
+    {
+      "schema_version": "ATIF-v1.7",
+      "session_id": "shared-run",
+      "trajectory_id": "sub-b",
+      "agent": {
+        "name": "test-agent",
+        "version": "1.0.0"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "source": "user",
+          "message": "hi"
+        }
+      ]
+    }
+  ]
+}

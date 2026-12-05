@@ -1,0 +1,3 @@
+{
+  "description": "Standalone EventBranch rollback (reason='rewind') consolidating into winning trunk + Delta child trajectory (steps 3..4)."
+}

@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - "sdks/python/**"
+      - "conformance/**"
       - ".github/workflows/python-sdk-ci.yml"
   pull_request:
     paths:
       - "sdks/python/**"
+      - "conformance/**"
       - ".github/workflows/python-sdk-ci.yml"
   workflow_dispatch:
 

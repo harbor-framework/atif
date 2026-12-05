@@ -1,0 +1,45 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "v1-sess-llm-count",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "hi",
+      "llm_call_count": null
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "follow-up",
+      "llm_call_count": 0
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "message": "single inference",
+      "llm_call_count": 1
+    },
+    {
+      "step_id": 4,
+      "source": "agent",
+      "message": "aggregated inference",
+      "llm_call_count": 2,
+      "metrics": {
+        "prompt_tokens": 10,
+        "completion_tokens": 5
+      },
+      "reasoning_content": "aggregated across 2 calls"
+    },
+    {
+      "step_id": 5,
+      "source": "agent",
+      "message": "many inferences",
+      "llm_call_count": 10
+    }
+  ]
+}

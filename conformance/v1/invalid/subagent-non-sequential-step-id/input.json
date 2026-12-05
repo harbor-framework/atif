@@ -1,0 +1,38 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "parent",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "hi"
+    }
+  ],
+  "subagent_trajectories": [
+    {
+      "schema_version": "ATIF-v1.7",
+      "session_id": "bad-sub",
+      "trajectory_id": "bad-sub",
+      "agent": {
+        "name": "test-agent",
+        "version": "1.0.0"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "source": "user",
+          "message": "hi"
+        },
+        {
+          "step_id": 3,
+          "source": "agent",
+          "message": "skip"
+        }
+      ]
+    }
+  ]
+}

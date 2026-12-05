@@ -1,0 +1,3 @@
+{
+  "description": "ATIF-v1.6 trajectory accepting relative paths, absolute paths, and https://, s3://, and gs:// URLs in ImageSource.path."
+}

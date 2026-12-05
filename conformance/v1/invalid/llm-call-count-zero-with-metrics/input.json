@@ -1,0 +1,19 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "v1-bad-llm-metrics",
+  "agent": {
+    "name": "test-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "agent",
+      "message": "x",
+      "llm_call_count": 0,
+      "metrics": {
+        "prompt_tokens": 1
+      }
+    }
+  ]
+}

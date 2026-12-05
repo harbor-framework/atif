@@ -9,8 +9,10 @@
  * 2. Relative Markdown links inside spec/v2.0/**\/*.md resolve to existing files.
  * 3. JSON Schema Draft 2020-12 meta-validation & compilation of spec/v2.0/schema/*.schema.json.
  * 4. All spec/v2.0/examples/*.jsonl (and spec/v1.8/examples/*.json if present).
- * 5. Every entry in conformance/manifest.json (v1_trajectory, v2_events,
- *    v2_trajectories, and both input + expected of v2_consolidation).
+ * 5. Conformance suite under conformance/: rules.json registry, strict tree hygiene,
+ *    optional case.json metadata, and every discovered folder-per-case fixture
+ *    (v1/valid, v1/invalid, v2/events/{valid,invalid}, v2/trajectories/{valid,invalid},
+ *    and v2/consolidation input + expected pairs).
  */
 
 import fs from 'node:fs';
@@ -519,11 +521,219 @@ function validateV2Document(text, validateRecord, ajv, expectedMode = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. ATIF v1.x Document Validator (for conformance/v1/* & spec/v1.8/examples/*)
+// 5. ATIF v1.x Document Validator (for conformance/v1/*)
+// Checks keys against the union of v1.x fields while version-gating
+// `session_id` (<= 1.6), `subagent_trajectory_ref` resolvability/lookup (>= 1.7),
+// and `audio` ContentPart (>= 1.8).
 // ---------------------------------------------------------------------------
 
+const V1_TRAJECTORY_KEYS = new Set([
+  'schema_version',
+  'session_id',
+  'trajectory_id',
+  'agent',
+  'steps',
+  'notes',
+  'final_metrics',
+  'continued_trajectory_ref',
+  'extra',
+  'subagent_trajectories',
+]);
+const V1_AGENT_KEYS = new Set(['name', 'version', 'model_name', 'tool_definitions', 'extra']);
+const V1_FINAL_METRICS_KEYS = new Set([
+  'total_prompt_tokens',
+  'total_completion_tokens',
+  'total_cached_tokens',
+  'total_cost_usd',
+  'total_steps',
+  'extra',
+]);
+const V1_STEP_KEYS = new Set([
+  'step_id',
+  'timestamp',
+  'source',
+  'model_name',
+  'reasoning_effort',
+  'message',
+  'reasoning_content',
+  'tool_calls',
+  'observation',
+  'metrics',
+  'is_copied_context',
+  'llm_call_count',
+  'extra',
+]);
+const V1_AGENT_ONLY_STEP_FIELDS = [
+  'model_name',
+  'reasoning_effort',
+  'reasoning_content',
+  'tool_calls',
+  'metrics',
+];
+const V1_TOOL_CALL_KEYS = new Set(['tool_call_id', 'function_name', 'arguments', 'extra']);
+const V1_METRICS_KEYS = new Set([
+  'prompt_tokens',
+  'completion_tokens',
+  'cached_tokens',
+  'cost_usd',
+  'prompt_token_ids',
+  'completion_token_ids',
+  'logprobs',
+  'extra',
+]);
+const V1_OBSERVATION_KEYS = new Set(['results']);
+const V1_OBSERVATION_RESULT_KEYS = new Set([
+  'source_call_id',
+  'content',
+  'subagent_trajectory_ref',
+  'extra',
+]);
+const V1_SUBAGENT_REF_KEYS = new Set(['trajectory_id', 'session_id', 'trajectory_path', 'extra']);
+const V1_CONTENT_PART_KEYS = new Set(['type', 'text', 'source']);
+const V1_IMAGE_SOURCE_KEYS = new Set(['media_type', 'path']);
+const V1_AUDIO_SOURCE_KEYS = new Set(['media_type', 'path', 'duration_sec']);
+const V1_IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+const V1_AUDIO_MEDIA_TYPES = new Set([
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/ogg',
+  'audio/flac',
+  'audio/webm',
+  'audio/aiff',
+]);
+const V1_AUDIO_MEDIA_TYPE_ALIASES = new Set([
+  'audio/mp3',
+  'audio/mpga',
+  'audio/x-mpeg',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/vnd.wave',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/x-aac',
+  'audio/x-flac',
+  'audio/x-aiff',
+]);
+const V1_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/.+/;
+const V1_ISO_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonNullish(value) {
+  return value !== undefined && value !== null;
+}
+
+function checkAllowedKeys(obj, allowed, label, errors) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      errors.push(`${label}.${key}: unexpected field (extra fields are forbidden)`);
+    }
+  }
+}
+
+function checkOptionalString(obj, key, label, errors) {
+  if (isNonNullish(obj[key]) && typeof obj[key] !== 'string') {
+    errors.push(`${label}.${key}: must be a string if present`);
+  }
+}
+
+function checkOptionalObject(obj, key, label, errors) {
+  if (isNonNullish(obj[key]) && !isPlainObject(obj[key])) {
+    errors.push(`${label}.${key}: must be a JSON object if present`);
+  }
+}
+
+function checkOptionalInteger(obj, key, label, errors, { min = null } = {}) {
+  if (!isNonNullish(obj[key])) return;
+  const val = obj[key];
+  if (typeof val !== 'number' || !Number.isInteger(val)) {
+    errors.push(`${label}.${key}: must be an integer, got ${JSON.stringify(val)}`);
+  } else if (min !== null && val < min) {
+    errors.push(`${label}.${key}: must be >= ${min}, got ${val}`);
+  }
+}
+
+function checkOptionalNumber(obj, key, label, errors, { min = null } = {}) {
+  if (!isNonNullish(obj[key])) return;
+  const val = obj[key];
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    errors.push(`${label}.${key}: must be a finite number, got ${JSON.stringify(val)}`);
+  } else if (min !== null && val < min) {
+    errors.push(`${label}.${key}: must be >= ${min}, got ${val}`);
+  }
+}
+
+function isValidV1MediaPath(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (value.includes('://')) return V1_URL_SCHEME_RE.test(value);
+  return true;
+}
+
+function validateV1ContentParts(parts, minor, sv, label, errors) {
+  const validTypes = minor >= 8 ? ['text', 'image', 'audio'] : ['text', 'image'];
+  for (let pi = 0; pi < parts.length; pi += 1) {
+    const part = parts[pi];
+    const pp = `${label}[${pi}]`;
+    if (!isPlainObject(part)) {
+      errors.push(`${pp}: expected object`);
+      continue;
+    }
+    checkAllowedKeys(part, V1_CONTENT_PART_KEYS, pp, errors);
+    if (!validTypes.includes(part.type)) {
+      errors.push(`${pp}.type: invalid type ${JSON.stringify(part.type)} for ${sv}`);
+      continue;
+    }
+    if (part.type === 'text') {
+      if (typeof part.text !== 'string') {
+        errors.push(`${pp}.text: required string when type="text"`);
+      }
+      if (isNonNullish(part.source)) {
+        errors.push(`${pp}.source: not allowed when type="text"`);
+      }
+      continue;
+    }
+    if (isNonNullish(part.text)) {
+      errors.push(`${pp}.text: not allowed when type="${part.type}"`);
+    }
+    if (!isPlainObject(part.source)) {
+      errors.push(`${pp}.source: required object when type="${part.type}"`);
+      continue;
+    }
+    const src = part.source;
+    const sp = `${pp}.source`;
+    if (part.type === 'image') {
+      checkAllowedKeys(src, V1_IMAGE_SOURCE_KEYS, sp, errors);
+      if (typeof src.media_type !== 'string' || !V1_IMAGE_MEDIA_TYPES.has(src.media_type)) {
+        errors.push(`${sp}.media_type: unsupported image media_type ${JSON.stringify(src.media_type)}`);
+      }
+      if (!isValidV1MediaPath(src.path)) {
+        errors.push(`${sp}.path: required non-empty path or valid URL`);
+      }
+    } else {
+      checkAllowedKeys(src, V1_AUDIO_SOURCE_KEYS, sp, errors);
+      const normalizedAudioType =
+        typeof src.media_type === 'string' ? src.media_type.trim().toLowerCase() : '';
+      if (
+        !V1_AUDIO_MEDIA_TYPES.has(normalizedAudioType) &&
+        !V1_AUDIO_MEDIA_TYPE_ALIASES.has(normalizedAudioType)
+      ) {
+        errors.push(`${sp}.media_type: unsupported audio media_type ${JSON.stringify(src.media_type)}`);
+      }
+      if (!isValidV1MediaPath(src.path)) {
+        errors.push(`${sp}.path: required non-empty path or valid URL`);
+      }
+      checkOptionalNumber(src, 'duration_sec', sp, errors, { min: 0 });
+    }
+  }
+}
+
 function collectEmbeddedV1TrajectoryIds(traj, out = new Set()) {
-  if (!traj || typeof traj !== 'object') return out;
+  if (!isPlainObject(traj)) return out;
   if (typeof traj.trajectory_id === 'string' && traj.trajectory_id.length > 0) {
     out.add(traj.trajectory_id);
   }
@@ -537,9 +747,10 @@ function collectEmbeddedV1TrajectoryIds(traj, out = new Set()) {
 
 function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
   const errors = [];
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+  if (!isPlainObject(doc)) {
     return [`${pathPrefix}: expected JSON object`];
   }
+  checkAllowedKeys(doc, V1_TRAJECTORY_KEYS, pathPrefix, errors);
 
   const sv = doc.schema_version;
   const svMatch = typeof sv === 'string' ? sv.match(/^ATIF-v1\.([0-8])$/) : null;
@@ -553,19 +764,53 @@ function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
     if (typeof doc.session_id !== 'string' || doc.session_id.length === 0) {
       errors.push(`${pathPrefix}.session_id: required non-empty string in ${sv}`);
     }
-  } else if (doc.session_id !== undefined && doc.session_id !== null && typeof doc.session_id !== 'string') {
-    errors.push(`${pathPrefix}.session_id: must be a string if present`);
+  } else {
+    checkOptionalString(doc, 'session_id', pathPrefix, errors);
   }
+  checkOptionalString(doc, 'trajectory_id', pathPrefix, errors);
+  checkOptionalString(doc, 'notes', pathPrefix, errors);
+  checkOptionalString(doc, 'continued_trajectory_ref', pathPrefix, errors);
+  checkOptionalObject(doc, 'extra', pathPrefix, errors);
 
   // agent required with name & version
-  if (!doc.agent || typeof doc.agent !== 'object' || Array.isArray(doc.agent)) {
+  if (!isPlainObject(doc.agent)) {
     errors.push(`${pathPrefix}.agent: required object`);
   } else {
+    const ap = `${pathPrefix}.agent`;
+    checkAllowedKeys(doc.agent, V1_AGENT_KEYS, ap, errors);
     if (typeof doc.agent.name !== 'string' || doc.agent.name.length === 0) {
-      errors.push(`${pathPrefix}.agent.name: required non-empty string`);
+      errors.push(`${ap}.name: required non-empty string`);
     }
     if (typeof doc.agent.version !== 'string' || doc.agent.version.length === 0) {
-      errors.push(`${pathPrefix}.agent.version: required non-empty string`);
+      errors.push(`${ap}.version: required non-empty string`);
+    }
+    checkOptionalString(doc.agent, 'model_name', ap, errors);
+    if (isNonNullish(doc.agent.tool_definitions)) {
+      if (!Array.isArray(doc.agent.tool_definitions)) {
+        errors.push(`${ap}.tool_definitions: must be an array if present`);
+      } else {
+        for (let ti = 0; ti < doc.agent.tool_definitions.length; ti += 1) {
+          if (!isPlainObject(doc.agent.tool_definitions[ti])) {
+            errors.push(`${ap}.tool_definitions[${ti}]: expected object`);
+          }
+        }
+      }
+    }
+    checkOptionalObject(doc.agent, 'extra', ap, errors);
+  }
+
+  if (isNonNullish(doc.final_metrics)) {
+    const fp = `${pathPrefix}.final_metrics`;
+    if (!isPlainObject(doc.final_metrics)) {
+      errors.push(`${fp}: expected object`);
+    } else {
+      checkAllowedKeys(doc.final_metrics, V1_FINAL_METRICS_KEYS, fp, errors);
+      checkOptionalInteger(doc.final_metrics, 'total_prompt_tokens', fp, errors);
+      checkOptionalInteger(doc.final_metrics, 'total_completion_tokens', fp, errors);
+      checkOptionalInteger(doc.final_metrics, 'total_cached_tokens', fp, errors);
+      checkOptionalNumber(doc.final_metrics, 'total_cost_usd', fp, errors);
+      checkOptionalInteger(doc.final_metrics, 'total_steps', fp, errors, { min: 0 });
+      checkOptionalObject(doc.final_metrics, 'extra', fp, errors);
     }
   }
 
@@ -577,51 +822,191 @@ function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
     for (let i = 0; i < doc.steps.length; i += 1) {
       const step = doc.steps[i];
       const sp = `${pathPrefix}.steps[${i}]`;
-      if (!step || typeof step !== 'object') {
+      if (!isPlainObject(step)) {
         errors.push(`${sp}: expected object`);
         continue;
       }
+      checkAllowedKeys(step, V1_STEP_KEYS, sp, errors);
       if (step.step_id !== i + 1) {
         errors.push(`${sp}.step_id: expected sequential ${i + 1}, got ${JSON.stringify(step.step_id)}`);
+      }
+      if (isNonNullish(step.timestamp)) {
+        if (
+          typeof step.timestamp !== 'string' ||
+          !V1_ISO_TIMESTAMP_RE.test(step.timestamp) ||
+          Number.isNaN(Date.parse(step.timestamp))
+        ) {
+          errors.push(`${sp}.timestamp: invalid ISO 8601 timestamp ${JSON.stringify(step.timestamp)}`);
+        }
       }
       if (!['system', 'user', 'agent'].includes(step.source)) {
         errors.push(`${sp}.source: expected "system"|"user"|"agent", got ${JSON.stringify(step.source)}`);
       }
-      if (step.message !== undefined && step.message !== null) {
-        if (typeof step.message !== 'string' && !Array.isArray(step.message)) {
-          errors.push(`${sp}.message: expected string or ContentPart[]`);
-        } else if (Array.isArray(step.message)) {
-          for (let pi = 0; pi < step.message.length; pi += 1) {
-            const part = step.message[pi];
-            if (!part || typeof part !== 'object') {
-              errors.push(`${sp}.message[${pi}]: expected object`);
-              continue;
-            }
-            const validTypes = minor >= 8 ? ['text', 'image', 'audio'] : ['text', 'image'];
-            if (!validTypes.includes(part.type)) {
-              errors.push(`${sp}.message[${pi}].type: invalid type ${JSON.stringify(part.type)} for ${sv}`);
-            }
-            if (part.type === 'audio' && (!part.source || !part.source.media_type || !part.source.path)) {
-              errors.push(`${sp}.message[${pi}].source: audio part requires media_type and path`);
-            }
-            if (part.type === 'image' && (!part.source || !part.source.media_type || !part.source.path)) {
-              errors.push(`${sp}.message[${pi}].source: image part requires media_type and path`);
-            }
+      checkOptionalString(step, 'model_name', sp, errors);
+      if (
+        isNonNullish(step.reasoning_effort) &&
+        typeof step.reasoning_effort !== 'string' &&
+        (typeof step.reasoning_effort !== 'number' || !Number.isFinite(step.reasoning_effort))
+      ) {
+        errors.push(`${sp}.reasoning_effort: must be a string or finite number if present`);
+      }
+      checkOptionalString(step, 'reasoning_content', sp, errors);
+      if (isNonNullish(step.is_copied_context) && typeof step.is_copied_context !== 'boolean') {
+        errors.push(`${sp}.is_copied_context: must be a boolean if present`);
+      }
+      checkOptionalInteger(step, 'llm_call_count', sp, errors, { min: 0 });
+      checkOptionalObject(step, 'extra', sp, errors);
+
+      if (step.source !== 'agent') {
+        for (const field of V1_AGENT_ONLY_STEP_FIELDS) {
+          if (isNonNullish(step[field])) {
+            errors.push(`${sp}.${field}: only allowed when source is "agent"`);
+          }
+        }
+      } else if (step.llm_call_count === 0) {
+        for (const field of ['metrics', 'reasoning_content']) {
+          if (isNonNullish(step[field])) {
+            errors.push(`${sp}.${field}: must be absent when llm_call_count is 0 on an agent step`);
           }
         }
       }
 
-      if (step.observation && Array.isArray(step.observation.results)) {
-        for (let ri = 0; ri < step.observation.results.length; ri += 1) {
-          const res = step.observation.results[ri];
-          if (res && Array.isArray(res.subagent_trajectory_ref)) {
-            for (let sri = 0; sri < res.subagent_trajectory_ref.length; sri += 1) {
-              const ref = res.subagent_trajectory_ref[sri];
-              if (minor >= 7 && ref && ref.trajectory_id && !ref.trajectory_path) {
-                if (!embeddedIds.has(ref.trajectory_id)) {
-                  errors.push(
-                    `${sp}.observation.results[${ri}].subagent_trajectory_ref[${sri}]: trajectory_id "${ref.trajectory_id}" not found in subagent_trajectories`
-                  );
+      if (typeof step.message !== 'string' && !Array.isArray(step.message)) {
+        errors.push(`${sp}.message: required string or ContentPart[]`);
+      } else if (Array.isArray(step.message)) {
+        validateV1ContentParts(step.message, minor, sv, `${sp}.message`, errors);
+      }
+
+      const stepToolCallIds = new Set();
+      if (isNonNullish(step.tool_calls)) {
+        if (!Array.isArray(step.tool_calls)) {
+          errors.push(`${sp}.tool_calls: expected array`);
+        } else {
+          for (let ti = 0; ti < step.tool_calls.length; ti += 1) {
+            const tc = step.tool_calls[ti];
+            const tcp = `${sp}.tool_calls[${ti}]`;
+            if (!isPlainObject(tc)) {
+              errors.push(`${tcp}: expected object`);
+              continue;
+            }
+            checkAllowedKeys(tc, V1_TOOL_CALL_KEYS, tcp, errors);
+            if (typeof tc.tool_call_id !== 'string') {
+              errors.push(`${tcp}.tool_call_id: required string`);
+            } else {
+              stepToolCallIds.add(tc.tool_call_id);
+            }
+            if (typeof tc.function_name !== 'string') {
+              errors.push(`${tcp}.function_name: required string`);
+            }
+            if (!isPlainObject(tc.arguments)) {
+              errors.push(`${tcp}.arguments: required JSON object`);
+            }
+            checkOptionalObject(tc, 'extra', tcp, errors);
+          }
+        }
+      }
+
+      if (isNonNullish(step.metrics)) {
+        const mp = `${sp}.metrics`;
+        if (!isPlainObject(step.metrics)) {
+          errors.push(`${mp}: expected object`);
+        } else {
+          checkAllowedKeys(step.metrics, V1_METRICS_KEYS, mp, errors);
+          checkOptionalInteger(step.metrics, 'prompt_tokens', mp, errors);
+          checkOptionalInteger(step.metrics, 'completion_tokens', mp, errors);
+          checkOptionalInteger(step.metrics, 'cached_tokens', mp, errors);
+          checkOptionalNumber(step.metrics, 'cost_usd', mp, errors);
+          for (const key of ['prompt_token_ids', 'completion_token_ids']) {
+            if (isNonNullish(step.metrics[key])) {
+              if (
+                !Array.isArray(step.metrics[key]) ||
+                !step.metrics[key].every((v) => typeof v === 'number' && Number.isInteger(v))
+              ) {
+                errors.push(`${mp}.${key}: must be an array of integers`);
+              }
+            }
+          }
+          if (isNonNullish(step.metrics.logprobs)) {
+            if (
+              !Array.isArray(step.metrics.logprobs) ||
+              !step.metrics.logprobs.every((v) => typeof v === 'number' && Number.isFinite(v))
+            ) {
+              errors.push(`${mp}.logprobs: must be an array of finite numbers`);
+            }
+          }
+          checkOptionalObject(step.metrics, 'extra', mp, errors);
+        }
+      }
+
+      if (isNonNullish(step.observation)) {
+        const op = `${sp}.observation`;
+        if (!isPlainObject(step.observation)) {
+          errors.push(`${op}: expected object`);
+        } else {
+          checkAllowedKeys(step.observation, V1_OBSERVATION_KEYS, op, errors);
+          if (!Array.isArray(step.observation.results)) {
+            errors.push(`${op}.results: required array`);
+          } else {
+            for (let ri = 0; ri < step.observation.results.length; ri += 1) {
+              const res = step.observation.results[ri];
+              const rp = `${op}.results[${ri}]`;
+              if (!isPlainObject(res)) {
+                errors.push(`${rp}: expected object`);
+                continue;
+              }
+              checkAllowedKeys(res, V1_OBSERVATION_RESULT_KEYS, rp, errors);
+              checkOptionalString(res, 'source_call_id', rp, errors);
+              if (typeof res.source_call_id === 'string' && !stepToolCallIds.has(res.source_call_id)) {
+                errors.push(
+                  `${rp}.source_call_id: "${res.source_call_id}" not found in ${sp}.tool_calls`
+                );
+              }
+              if (isNonNullish(res.content)) {
+                if (typeof res.content !== 'string' && !Array.isArray(res.content)) {
+                  errors.push(`${rp}.content: expected string or ContentPart[]`);
+                } else if (Array.isArray(res.content)) {
+                  validateV1ContentParts(res.content, minor, sv, `${rp}.content`, errors);
+                }
+              }
+              checkOptionalObject(res, 'extra', rp, errors);
+              if (isNonNullish(res.subagent_trajectory_ref)) {
+                if (!Array.isArray(res.subagent_trajectory_ref)) {
+                  errors.push(`${rp}.subagent_trajectory_ref: expected array`);
+                } else {
+                  for (let sri = 0; sri < res.subagent_trajectory_ref.length; sri += 1) {
+                    const ref = res.subagent_trajectory_ref[sri];
+                    const srp = `${rp}.subagent_trajectory_ref[${sri}]`;
+                    if (!isPlainObject(ref)) {
+                      errors.push(`${srp}: expected object`);
+                      continue;
+                    }
+                    checkAllowedKeys(ref, V1_SUBAGENT_REF_KEYS, srp, errors);
+                    checkOptionalString(ref, 'trajectory_id', srp, errors);
+                    checkOptionalString(ref, 'session_id', srp, errors);
+                    checkOptionalString(ref, 'trajectory_path', srp, errors);
+                    checkOptionalObject(ref, 'extra', srp, errors);
+                    if (
+                      minor >= 7 &&
+                      !isNonNullish(ref.trajectory_id) &&
+                      !isNonNullish(ref.trajectory_path)
+                    ) {
+                      errors.push(
+                        `${srp}: must specify at least one of trajectory_id or trajectory_path`
+                      );
+                    }
+                    if (
+                      minor >= 7 &&
+                      typeof ref.trajectory_id === 'string' &&
+                      ref.trajectory_id.length > 0 &&
+                      !isNonNullish(ref.trajectory_path)
+                    ) {
+                      if (!embeddedIds.has(ref.trajectory_id)) {
+                        errors.push(
+                          `${srp}: trajectory_id "${ref.trajectory_id}" not found in subagent_trajectories`
+                        );
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -631,11 +1016,27 @@ function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
     }
   }
 
-  if (Array.isArray(doc.subagent_trajectories)) {
-    for (let i = 0; i < doc.subagent_trajectories.length; i += 1) {
-      errors.push(
-        ...validateV1Document(doc.subagent_trajectories[i], `${pathPrefix}.subagent_trajectories[${i}]`, embeddedIds)
-      );
+  if (isNonNullish(doc.subagent_trajectories)) {
+    if (!Array.isArray(doc.subagent_trajectories)) {
+      errors.push(`${pathPrefix}.subagent_trajectories: expected array`);
+    } else {
+      const seenSubIds = new Set();
+      for (let i = 0; i < doc.subagent_trajectories.length; i += 1) {
+        const sub = doc.subagent_trajectories[i];
+        const subPath = `${pathPrefix}.subagent_trajectories[${i}]`;
+        if (isPlainObject(sub)) {
+          if (typeof sub.trajectory_id !== 'string' || sub.trajectory_id.length === 0) {
+            errors.push(`${subPath}.trajectory_id: required non-empty string for embedded subagents`);
+          } else if (seenSubIds.has(sub.trajectory_id)) {
+            errors.push(
+              `${subPath}.trajectory_id: duplicate trajectory_id "${sub.trajectory_id}" within subagent_trajectories`
+            );
+          } else {
+            seenSubIds.add(sub.trajectory_id);
+          }
+        }
+        errors.push(...validateV1Document(sub, subPath, embeddedIds));
+      }
     }
   }
 
@@ -643,7 +1044,7 @@ function validateV1Document(doc, pathPrefix = 'root', knownSubagentIds = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Validate Examples & Conformance Manifest
+// 6. Validate Examples & Conformance Suite
 // ---------------------------------------------------------------------------
 
 function validateExamples(v2) {
@@ -681,102 +1082,450 @@ function validateExamples(v2) {
   }
 }
 
-function validateConformance(v2) {
-  const manifestPath = path.join(REPO_ROOT, 'conformance', 'manifest.json');
-  if (!fs.existsSync(manifestPath)) {
-    recordFail('conformance/manifest.json', 'Missing conformance manifest');
-    return;
-  }
+const CONFORMANCE_RULE_SLUG_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+const CONFORMANCE_CASE_DIR_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const CONFORMANCE_RULE_CATEGORIES = new Set([
+  'framing',
+  'identity',
+  'ordering',
+  'semantics',
+  'v1',
+  'reader',
+  'consolidation',
+  'migration',
+]);
+const CONFORMANCE_RULE_SEVERITIES = new Set(['ERROR', 'WARNING', 'INFO']);
+const CONFORMANCE_CASE_META_KEYS = new Set(['description', 'rules']);
+const CONFORMANCE_CASE_OPTIONAL_FILES = new Set(['case.json', 'NOTES.md']);
 
-  let manifest;
+const CONFORMANCE_SUITES = [
+  { relDir: 'v1/valid', kind: 'v1_trajectory', expectValid: true, inputFile: 'input.json' },
+  { relDir: 'v1/invalid', kind: 'v1_trajectory', expectValid: false, inputFile: 'input.json' },
+  { relDir: 'v2/events/valid', kind: 'v2_events', expectValid: true, inputFile: 'input.atif-e.jsonl' },
+  { relDir: 'v2/events/invalid', kind: 'v2_events', expectValid: false, inputFile: 'input.atif-e.jsonl' },
+  {
+    relDir: 'v2/trajectories/valid',
+    kind: 'v2_trajectories',
+    expectValid: true,
+    inputFile: 'input.atif.jsonl',
+  },
+  {
+    relDir: 'v2/trajectories/invalid',
+    kind: 'v2_trajectories',
+    expectValid: false,
+    inputFile: 'input.atif.jsonl',
+  },
+  {
+    relDir: 'v2/consolidation',
+    kind: 'v2_consolidation',
+    expectValid: true,
+    inputFile: 'input.atif-e.jsonl',
+    expectedFile: 'expected.atif.jsonl',
+  },
+];
+
+function compareAscii(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function hasExactKeys(obj, expectedKeys) {
+  const keys = Object.keys(obj);
+  return keys.length === expectedKeys.length && expectedKeys.every((k) => Object.hasOwn(obj, k));
+}
+
+function isRealDirectory(dirPath) {
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  } catch (err) {
-    recordFail('conformance/manifest.json', `Invalid JSON: ${err.message}`);
-    return;
+    const stat = fs.lstatSync(dirPath);
+    return !stat.isSymbolicLink() && stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    return !stat.isSymbolicLink() && stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function checkFixedDirectory(dirPath, relLabel, expectedFiles, expectedDirs) {
+  if (!isRealDirectory(dirPath)) {
+    recordFail(relLabel, 'Missing or non-directory path (symlinks are forbidden)');
+    return false;
   }
 
-  if (!Array.isArray(manifest.cases) || manifest.cases.length === 0) {
-    recordFail('conformance/manifest.json', 'manifest.cases must be a non-empty array');
-    return;
-  }
+  const allowedFiles = new Set(expectedFiles);
+  const allowedDirs = new Set(expectedDirs);
+  const seenFiles = new Set();
+  const seenDirs = new Set();
+  const errs = [];
 
-  const seenIds = new Set();
-  for (const tc of manifest.cases) {
-    const label = `conformance[${tc.id}]`;
-    if (!tc.id || seenIds.has(tc.id)) {
-      recordFail(label, 'Missing or duplicate test case id');
-      continue;
-    }
-    seenIds.add(tc.id);
+  const entries = fs
+    .readdirSync(dirPath, { withFileTypes: true })
+    .sort((a, b) => compareAscii(a.name, b.name));
 
-    const fullPath = path.join(REPO_ROOT, 'conformance', tc.path);
-    if (!fs.existsSync(fullPath)) {
-      recordFail(label, `Fixture file not found: conformance/${tc.path}`);
-      continue;
-    }
-
-    if (tc.kind === 'v1_trajectory') {
-      let errs = [];
-      try {
-        const doc = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
-        errs = validateV1Document(doc);
-      } catch (err) {
-        errs = [`Invalid JSON: ${err.message}`];
-      }
-      const isValid = errs.length === 0;
-      if (isValid !== tc.expect_valid) {
-        recordFail(
-          label,
-          tc.expect_valid
-            ? `Expected valid v1 fixture but failed: ${errs.join(' | ')}`
-            : 'Expected invalid v1 fixture to fail, but it passed!'
-        );
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      errs.push(`forbidden symlink "${entry.name}"`);
+    } else if (entry.isFile()) {
+      if (!allowedFiles.has(entry.name)) {
+        errs.push(`unexpected file "${entry.name}"`);
       } else {
-        recordPass();
+        seenFiles.add(entry.name);
       }
-    } else if (tc.kind === 'v2_events' || tc.kind === 'v2_trajectories') {
-      const mode = tc.kind === 'v2_events' ? 'events' : 'trajectories';
-      const errs = validateV2Document(fs.readFileSync(fullPath, 'utf8'), v2.validateRecord, v2.ajv, mode);
-      const isValid = errs.length === 0;
-      if (isValid !== tc.expect_valid) {
-        recordFail(
-          label,
-          tc.expect_valid
-            ? `Expected valid ${mode} fixture but failed: ${errs.join(' | ')}`
-            : `Expected invalid ${mode} fixture to fail, but it passed!`
-        );
+    } else if (entry.isDirectory()) {
+      if (!allowedDirs.has(entry.name)) {
+        errs.push(`unexpected directory "${entry.name}"`);
       } else {
-        recordPass();
-      }
-    } else if (tc.kind === 'v2_consolidation') {
-      const inputErrs = validateV2Document(fs.readFileSync(fullPath, 'utf8'), v2.validateRecord, v2.ajv, 'events');
-      if (inputErrs.length > 0) {
-        recordFail(label, `Invalid consolidation input (${tc.path}): ${inputErrs.join(' | ')}`);
-        continue;
-      }
-      if (!tc.expected_path) {
-        recordFail(label, 'v2_consolidation case missing expected_path');
-        continue;
-      }
-      const expectedFull = path.join(REPO_ROOT, 'conformance', tc.expected_path);
-      if (!fs.existsSync(expectedFull)) {
-        recordFail(label, `Missing consolidation expected_path: conformance/${tc.expected_path}`);
-        continue;
-      }
-      const expErrs = validateV2Document(
-        fs.readFileSync(expectedFull, 'utf8'),
-        v2.validateRecord,
-        v2.ajv,
-        'trajectories'
-      );
-      if (expErrs.length > 0) {
-        recordFail(label, `Invalid consolidation expected (${tc.expected_path}): ${expErrs.join(' | ')}`);
-      } else {
-        recordPass();
+        seenDirs.add(entry.name);
       }
     } else {
-      recordFail(label, `Unknown conformance kind "${tc.kind}"`);
+      errs.push(`unexpected non-regular entry "${entry.name}"`);
+    }
+  }
+
+  for (const name of expectedFiles) {
+    if (!seenFiles.has(name)) {
+      errs.push(`missing required file "${name}"`);
+    }
+  }
+  for (const name of expectedDirs) {
+    if (!seenDirs.has(name)) {
+      errs.push(`missing required directory "${name}"`);
+    }
+  }
+
+  if (errs.length > 0) {
+    recordFail(relLabel, errs.join('; '));
+    return false;
+  }
+  recordPass();
+  return true;
+}
+
+function validateConformanceRules(conformanceDir) {
+  const rulesPath = path.join(conformanceDir, 'rules.json');
+  const label = 'conformance/rules.json';
+  if (!isRealFile(rulesPath)) {
+    recordFail(label, 'Missing or non-regular file conformance/rules.json');
+    return null;
+  }
+
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(rulesPath, 'utf8'));
+  } catch (err) {
+    recordFail(label, `Invalid JSON: ${err.message}`);
+    return null;
+  }
+
+  if (!isPlainObject(doc)) {
+    recordFail(label, 'Expected top-level JSON object');
+    return null;
+  }
+
+  const errs = [];
+  if (!hasExactKeys(doc, ['schema_version', 'rules'])) {
+    errs.push(
+      `Expected exact top-level keys ["schema_version", "rules"], got ${JSON.stringify(Object.keys(doc))}`
+    );
+  }
+  if (doc.schema_version !== '1.0') {
+    errs.push(`schema_version must be "1.0", got ${JSON.stringify(doc.schema_version)}`);
+  }
+  if (!isPlainObject(doc.rules)) {
+    errs.push('rules must be a JSON object');
+    recordFail(label, errs.join('; '));
+    return null;
+  }
+
+  const knownRules = new Set();
+  for (const slug of Object.keys(doc.rules).sort(compareAscii)) {
+    knownRules.add(slug);
+    const rp = `rules[${JSON.stringify(slug)}]`;
+    if (!CONFORMANCE_RULE_SLUG_RE.test(slug)) {
+      errs.push(`${rp}: rule key must match ${CONFORMANCE_RULE_SLUG_RE}`);
+    }
+    const def = doc.rules[slug];
+    if (!isPlainObject(def)) {
+      errs.push(`${rp}: expected JSON object`);
+      continue;
+    }
+    if (!hasExactKeys(def, ['category', 'severities', 'summary'])) {
+      errs.push(
+        `${rp}: expected exact keys ["category", "severities", "summary"], got ${JSON.stringify(Object.keys(def))}`
+      );
+    }
+    if (typeof def.category !== 'string' || !CONFORMANCE_RULE_CATEGORIES.has(def.category)) {
+      errs.push(`${rp}.category: invalid category ${JSON.stringify(def.category)}`);
+    }
+    if (!Array.isArray(def.severities) || def.severities.length === 0) {
+      errs.push(`${rp}.severities: must be a non-empty array`);
+    } else {
+      const seenSev = new Set();
+      for (let i = 0; i < def.severities.length; i += 1) {
+        const sev = def.severities[i];
+        if (typeof sev !== 'string' || !CONFORMANCE_RULE_SEVERITIES.has(sev)) {
+          errs.push(`${rp}.severities[${i}]: invalid severity ${JSON.stringify(sev)}`);
+        } else if (seenSev.has(sev)) {
+          errs.push(`${rp}.severities[${i}]: duplicate severity ${JSON.stringify(sev)}`);
+        } else {
+          seenSev.add(sev);
+        }
+      }
+    }
+    if (typeof def.summary !== 'string' || def.summary.trim().length === 0) {
+      errs.push(`${rp}.summary: must be a non-empty string`);
+    }
+  }
+
+  if (errs.length > 0) {
+    recordFail(label, errs.join('; '));
+  } else {
+    recordPass();
+  }
+  return knownRules;
+}
+
+function validateCaseMetadata(caseJsonPath, caseId, knownRules) {
+  const label = `conformance[${caseId}]/case.json`;
+  let meta;
+  try {
+    meta = JSON.parse(fs.readFileSync(caseJsonPath, 'utf8'));
+  } catch (err) {
+    recordFail(label, `Invalid JSON: ${err.message}`);
+    return;
+  }
+
+  if (!isPlainObject(meta)) {
+    recordFail(label, 'Expected JSON object');
+    return;
+  }
+
+  const errs = [];
+  for (const key of Object.keys(meta)) {
+    if (!CONFORMANCE_CASE_META_KEYS.has(key)) {
+      errs.push(`unexpected key "${key}"`);
+    }
+  }
+  if (Object.hasOwn(meta, 'description')) {
+    if (typeof meta.description !== 'string' || meta.description.trim().length === 0) {
+      errs.push('description must be a non-empty string');
+    }
+  }
+  if (Object.hasOwn(meta, 'rules')) {
+    if (!Array.isArray(meta.rules)) {
+      errs.push('rules must be an array of rule slugs');
+    } else {
+      const seen = new Set();
+      for (let i = 0; i < meta.rules.length; i += 1) {
+        const slug = meta.rules[i];
+        if (typeof slug !== 'string') {
+          errs.push(`rules[${i}]: must be a string, got ${JSON.stringify(slug)}`);
+        } else if (seen.has(slug)) {
+          errs.push(`rules[${i}]: duplicate rule slug "${slug}"`);
+        } else {
+          seen.add(slug);
+          if (knownRules !== null && !knownRules.has(slug)) {
+            errs.push(`rules[${i}]: unknown rule slug "${slug}" (not in conformance/rules.json)`);
+          }
+        }
+      }
+    }
+  }
+
+  if (errs.length > 0) {
+    recordFail(label, errs.join('; '));
+  } else {
+    recordPass();
+  }
+}
+
+function validateConformance(v2) {
+  const conformanceDir = path.join(REPO_ROOT, 'conformance');
+  if (!checkFixedDirectory(conformanceDir, 'conformance/', ['README.md', 'rules.json'], ['v1', 'v2'])) {
+    if (!isRealDirectory(conformanceDir)) return;
+  }
+
+  const knownRules = validateConformanceRules(conformanceDir);
+
+  checkFixedDirectory(path.join(conformanceDir, 'v1'), 'conformance/v1/', [], ['valid', 'invalid']);
+  checkFixedDirectory(
+    path.join(conformanceDir, 'v2'),
+    'conformance/v2/',
+    [],
+    ['events', 'trajectories', 'consolidation']
+  );
+  checkFixedDirectory(
+    path.join(conformanceDir, 'v2', 'events'),
+    'conformance/v2/events/',
+    [],
+    ['valid', 'invalid']
+  );
+  checkFixedDirectory(
+    path.join(conformanceDir, 'v2', 'trajectories'),
+    'conformance/v2/trajectories/',
+    [],
+    ['valid', 'invalid']
+  );
+
+  for (const suite of CONFORMANCE_SUITES) {
+    const suiteDir = path.join(conformanceDir, suite.relDir);
+    const suiteLabel = `conformance/${suite.relDir}/`;
+    if (!isRealDirectory(suiteDir)) {
+      recordFail(suiteLabel, 'Missing or non-directory suite path');
+      continue;
+    }
+
+    const entries = fs
+      .readdirSync(suiteDir, { withFileTypes: true })
+      .sort((a, b) => compareAscii(a.name, b.name));
+
+    const caseNames = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        recordFail(suiteLabel, `Forbidden symlink "${entry.name}" in suite directory`);
+        continue;
+      }
+      if (!entry.isDirectory()) {
+        recordFail(suiteLabel, `Unexpected loose file or non-directory "${entry.name}" in suite directory`);
+        continue;
+      }
+      if (!CONFORMANCE_CASE_DIR_RE.test(entry.name)) {
+        recordFail(
+          suiteLabel,
+          `Invalid case directory name "${entry.name}" (must match ${CONFORMANCE_CASE_DIR_RE})`
+        );
+        continue;
+      }
+      caseNames.push(entry.name);
+    }
+
+    if (caseNames.length === 0) {
+      recordFail(suiteLabel, 'Suite directory must contain at least one valid case directory');
+      continue;
+    }
+
+    const requiredFiles = suite.expectedFile
+      ? [suite.inputFile, suite.expectedFile]
+      : [suite.inputFile];
+    const allowedFiles = new Set([...requiredFiles, ...CONFORMANCE_CASE_OPTIONAL_FILES]);
+
+    for (const caseName of caseNames) {
+      const caseId = `${suite.relDir}/${caseName}`;
+      const label = `conformance[${caseId}]`;
+      const caseDir = path.join(suiteDir, caseName);
+
+      const caseEntries = fs
+        .readdirSync(caseDir, { withFileTypes: true })
+        .sort((a, b) => compareAscii(a.name, b.name));
+
+      const seenFiles = new Set();
+      const hygieneErrs = [];
+      for (const entry of caseEntries) {
+        if (entry.isSymbolicLink()) {
+          hygieneErrs.push(`forbidden symlink "${entry.name}"`);
+        } else if (entry.isDirectory()) {
+          hygieneErrs.push(`unexpected subdirectory "${entry.name}"`);
+        } else if (!entry.isFile()) {
+          hygieneErrs.push(`unexpected non-regular entry "${entry.name}"`);
+        } else if (!allowedFiles.has(entry.name)) {
+          hygieneErrs.push(`unexpected file "${entry.name}"`);
+        } else {
+          seenFiles.add(entry.name);
+        }
+      }
+
+      let missingRequired = false;
+      for (const req of requiredFiles) {
+        if (!seenFiles.has(req)) {
+          hygieneErrs.push(`missing required file "${req}"`);
+          missingRequired = true;
+        }
+      }
+
+      if (hygieneErrs.length > 0) {
+        recordFail(label, hygieneErrs.join('; '));
+      }
+
+      if (seenFiles.has('case.json')) {
+        validateCaseMetadata(path.join(caseDir, 'case.json'), caseId, knownRules);
+      }
+
+      if (missingRequired) continue;
+
+      const inputPath = path.join(caseDir, suite.inputFile);
+      if (suite.kind === 'v1_trajectory') {
+        let errs = [];
+        try {
+          const doc = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+          errs = validateV1Document(doc);
+        } catch (err) {
+          errs = [`Invalid JSON: ${err.message}`];
+        }
+        const isValid = errs.length === 0;
+        if (isValid !== suite.expectValid) {
+          recordFail(
+            label,
+            suite.expectValid
+              ? `Expected valid v1 fixture but failed: ${errs.join(' | ')}`
+              : 'Expected invalid v1 fixture to fail, but it passed!'
+          );
+        } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_events' || suite.kind === 'v2_trajectories') {
+        const mode = suite.kind === 'v2_events' ? 'events' : 'trajectories';
+        const errs = validateV2Document(
+          fs.readFileSync(inputPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          mode
+        );
+        const isValid = errs.length === 0;
+        if (isValid !== suite.expectValid) {
+          recordFail(
+            label,
+            suite.expectValid
+              ? `Expected valid ${mode} fixture but failed: ${errs.join(' | ')}`
+              : `Expected invalid ${mode} fixture to fail, but it passed!`
+          );
+        } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_consolidation') {
+        const inputErrs = validateV2Document(
+          fs.readFileSync(inputPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'events'
+        );
+        if (inputErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid consolidation input (${caseId}/${suite.inputFile}): ${inputErrs.join(' | ')}`
+          );
+          continue;
+        }
+        const expectedPath = path.join(caseDir, suite.expectedFile);
+        const expErrs = validateV2Document(
+          fs.readFileSync(expectedPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'trajectories'
+        );
+        if (expErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid consolidation expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
+          );
+        } else {
+          recordPass();
+        }
+      }
     }
   }
 }

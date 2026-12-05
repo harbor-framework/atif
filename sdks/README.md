@@ -16,7 +16,7 @@ All official SDKs are validated against the language-agnostic conformance suite 
 
 ## Conformance Requirement
 
-Every SDK implementation added to this directory MUST run and pass the shared test vectors defined in [`conformance/manifest.json`](../conformance/manifest.json) in CI:
+Every SDK implementation added to this directory MUST run and pass the shared folder-per-case test vectors under [`conformance/`](../conformance/README.md) (with rule slugs registered in [`conformance/rules.json`](../conformance/rules.json)) in CI:
 
 - **v1.x archival compatibility** (`conformance/v1/`) — for SDKs supporting legacy v1.x trajectories
 - **v2.0 streaming events validation** (`conformance/v2/events/`)
