@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 trajectory whose embedded subagent omits required trajectory_id."
+  "description": "Invalid ATIF-v1.7 trajectory whose embedded subagent omits required trajectory_id.",
+  "rules": [
+    "v1-invalid-subagent-ref"
+  ]
 }

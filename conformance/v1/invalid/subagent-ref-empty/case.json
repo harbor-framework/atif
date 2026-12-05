@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 empty SubagentTrajectoryRef missing both trajectory_id and trajectory_path."
+  "description": "Invalid ATIF-v1.7 empty SubagentTrajectoryRef missing both trajectory_id and trajectory_path.",
+  "rules": [
+    "v1-invalid-subagent-ref"
+  ]
 }

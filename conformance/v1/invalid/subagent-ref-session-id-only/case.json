@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 SubagentTrajectoryRef specifying only informational session_id with neither trajectory_id nor trajectory_path."
+  "description": "Invalid ATIF-v1.7 SubagentTrajectoryRef specifying only informational session_id with neither trajectory_id nor trajectory_path.",
+  "rules": [
+    "v1-invalid-subagent-ref"
+  ]
 }

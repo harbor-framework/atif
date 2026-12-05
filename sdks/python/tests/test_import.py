@@ -52,7 +52,7 @@ def test_version_matches_package_metadata() -> None:
     assert atif.SCHEMA_VERSION == "ATIF-v2.0"
 
 
-_EXPECTED_PR2_LAZY_EXPORTS = {
+_EXPECTED_LAZY_EXPORTS = {
     "AtifDecodeError",
     "AtifError",
     "BlobStore",
@@ -62,9 +62,13 @@ _EXPECTED_PR2_LAZY_EXPORTS = {
     "LimitExceededError",
     "MigrationError",
     "ReadLimits",
+    "Rule",
     "Severity",
     "UnsupportedFormatError",
     "UnsupportedVersionError",
+    "ValidationContext",
+    "Validator",
+    "default_rules",
     "detect_format",
     "dump",
     "dump_record",
@@ -73,13 +77,16 @@ _EXPECTED_PR2_LAZY_EXPORTS = {
     "load",
     "loads",
     "parse_record",
+    "validate",
+    "validate_bytes",
+    "validate_document",
     "write_records",
 }
 
 
 def test_top_level_exports_and_dir_exclude_models() -> None:
     """Model classes live under ``atif.v1`` / ``atif.v2``, never eagerly on ``atif``."""
-    assert set(atif.__all__) == {"SCHEMA_VERSION", "__version__"} | _EXPECTED_PR2_LAZY_EXPORTS
+    assert set(atif.__all__) == {"SCHEMA_VERSION", "__version__"} | _EXPECTED_LAZY_EXPORTS
 
     visible = set(dir(atif))
     assert {
@@ -91,7 +98,7 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "__path__",
         "v1",
         "v2",
-        *_EXPECTED_PR2_LAZY_EXPORTS,
+        *_EXPECTED_LAZY_EXPORTS,
     } <= visible
     for internal in (
         "_AMBIGUOUS",
@@ -107,6 +114,7 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "codec",
         "errors",
         "findings",
+        "validation",
     ):
         assert internal not in visible
 
@@ -117,7 +125,7 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
 
 def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
     """``atif.v1``, ``atif.v2``, and every ``_LAZY`` symbol resolve lazily and cache cleanly."""
-    names = sorted(_EXPECTED_PR2_LAZY_EXPORTS)
+    names = sorted(_EXPECTED_LAZY_EXPORTS)
     proc = _run_python(
         "import atif\n"
         "assert atif.v1.__name__ == 'atif.v1'\n"
@@ -126,7 +134,8 @@ def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
         "    assert getattr(atif, n) is not None and n in atif.__dict__\n"
         "visible = set(dir(atif))\n"
         "assert {'v1', 'v2'} <= visible\n"
-        "assert {'blobs', 'codec', 'errors', 'findings'}.isdisjoint(visible), visible\n"
+        "assert {'blobs', 'codec', 'errors', 'findings', 'validation'}"
+        ".isdisjoint(visible), visible\n"
     )
     assert proc.returncode == 0, proc.stderr
 

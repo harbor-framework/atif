@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.6 trajectory with forbidden extra field on ImageSource."
+  "description": "Invalid ATIF-v1.6 trajectory with forbidden extra field on ImageSource.",
+  "rules": [
+    "v1-invalid-trajectory"
+  ]
 }

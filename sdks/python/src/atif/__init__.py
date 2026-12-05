@@ -21,9 +21,13 @@ _LAZY: dict[str, str] = {
     "LimitExceededError": ".errors",
     "MigrationError": ".errors",
     "ReadLimits": ".codec",
+    "Rule": ".validation",
     "Severity": ".findings",
     "UnsupportedFormatError": ".errors",
     "UnsupportedVersionError": ".errors",
+    "ValidationContext": ".validation",
+    "Validator": ".validation",
+    "default_rules": ".validation",
     "detect_format": ".codec",
     "dump": ".codec",
     "dump_record": ".codec",
@@ -32,6 +36,9 @@ _LAZY: dict[str, str] = {
     "load": ".codec",
     "loads": ".codec",
     "parse_record": ".codec",
+    "validate": ".validation",
+    "validate_bytes": ".validation",
+    "validate_document": ".validation",
     "write_records": ".codec",
 }
 
@@ -78,11 +85,15 @@ __all__ = [
     "LimitExceededError",
     "MigrationError",
     "ReadLimits",
+    "Rule",
     "SCHEMA_VERSION",
     "Severity",
     "UnsupportedFormatError",
     "UnsupportedVersionError",
+    "ValidationContext",
+    "Validator",
     "__version__",
+    "default_rules",
     "detect_format",
     "dump",
     "dump_record",
@@ -91,6 +102,9 @@ __all__ = [
     "load",
     "loads",
     "parse_record",
+    "validate",
+    "validate_bytes",
+    "validate_document",
     "write_records",
 ]
 
@@ -121,6 +135,15 @@ if _TYPE_CHECKING:
         UnsupportedVersionError,
     )
     from .findings import Finding, Severity
+    from .validation import (
+        Rule,
+        ValidationContext,
+        Validator,
+        default_rules,
+        validate,
+        validate_bytes,
+        validate_document,
+    )
 else:
 
     def __getattr__(name: str) -> _Any:

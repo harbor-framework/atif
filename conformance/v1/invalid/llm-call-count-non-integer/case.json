@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.7 trajectory with non-integer string Step.llm_call_count."
+  "description": "Invalid ATIF-v1.7 trajectory with non-integer string Step.llm_call_count.",
+  "rules": [
+    "v1-invalid-llm-call-count"
+  ]
 }

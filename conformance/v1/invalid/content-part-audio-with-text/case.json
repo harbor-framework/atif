@@ -1,3 +1,6 @@
 {
-  "description": "Invalid ATIF-v1.8 trajectory with type='audio' ContentPart carrying a forbidden 'text' field."
+  "description": "Invalid ATIF-v1.8 trajectory with type='audio' ContentPart carrying a forbidden 'text' field.",
+  "rules": [
+    "v1-invalid-content-part"
+  ]
 }
