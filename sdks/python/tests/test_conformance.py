@@ -1,4 +1,4 @@
-"""Unified folder-per-case conformance runner for ``atif.validate()`` and ``atif.hydrate()``."""
+"""Folder-per-case conformance runner for ``validate()``, ``hydrate()``, and ``consolidate()``."""
 
 from __future__ import annotations
 
@@ -11,13 +11,15 @@ from typing import Any, Literal
 import pytest
 
 import atif
-from atif.findings import Severity, has_errors
-from atif.v2.documents import AtifTrajectoriesDocument
+from atif.findings import Finding, Severity, has_errors
+from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
 from tests.v2._conformance import (
     OPAQUE_OBJECT_KEYS,
     assert_trajectories_semantically_equal,
+    optional_session_ids_for_events_input,
     optional_session_ids_for_trajectories_input,
     parse_ndjson,
+    pinned_trajectory_ids_for_events_input,
     semantic_value_equal,
 )
 
@@ -71,6 +73,10 @@ class _ConsolidationCase:
     case_id: str
     input_path: Path
     expected_path: Path
+    expected_rules: tuple[str, ...]
+    allow_invalid_input: bool
+    allow_invalid_output: bool
+    self_contained: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,11 +128,25 @@ def _load_consolidation_cases() -> list[_ConsolidationCase]:
     for entry in sorted(suite_dir.iterdir(), key=lambda p: p.name):
         if entry.is_symlink() or not entry.is_dir():
             continue
+        case_json = entry / "case.json"
+        meta: dict[str, Any] = (
+            json.loads(case_json.read_text(encoding="utf-8")) if case_json.is_file() else {}
+        )
+        for flag in ("allow_invalid_input", "allow_invalid_output", "self_contained"):
+            raw_flag = meta.get(flag, False)
+            if type(raw_flag) is not bool:
+                raise AssertionError(
+                    f"v2/consolidation/{entry.name}: {flag} must be bool, got {raw_flag!r}"
+                )
         cases.append(
             _ConsolidationCase(
                 case_id=f"v2/consolidation/{entry.name}",
                 input_path=entry / "input.atif-e.jsonl",
                 expected_path=entry / "expected.atif.jsonl",
+                expected_rules=tuple(meta.get("rules", ())),
+                allow_invalid_input=bool(meta.get("allow_invalid_input", False)),
+                allow_invalid_output=bool(meta.get("allow_invalid_output", False)),
+                self_contained=bool(meta.get("self_contained", False)),
             )
         )
     return cases
@@ -195,8 +215,26 @@ def test_conformance_covers_all_validation_kinds_and_rules() -> None:
 
     kinds_present = {case.kind for case in _VALIDATION_CASES}
     assert kinds_present == _VALIDATION_KINDS
-    assert len(_CONSOLIDATION_CASES) == 3
+    assert _CONSOLIDATION_CASES
     assert _HYDRATION_CASES
+
+    covered_consolidation_rules: set[str] = set()
+    for ccase in _CONSOLIDATION_CASES:
+        for slug in ccase.expected_rules:
+            assert slug in registry, f"{ccase.case_id} references unregistered rule slug {slug!r}"
+            assert registry[slug]["category"] == "consolidation", (
+                f"{ccase.case_id}: rule slug {slug!r} must have category 'consolidation'"
+            )
+        covered_consolidation_rules.update(ccase.expected_rules)
+
+    registered_consolidation_rules = {
+        slug for slug, info in registry.items() if info["category"] == "consolidation"
+    }
+    assert len(registered_consolidation_rules) == 6
+    assert registered_consolidation_rules == covered_consolidation_rules, (
+        "Consolidation rules missing conformance coverage: "
+        f"{sorted(registered_consolidation_rules - covered_consolidation_rules)}"
+    )
 
     covered_rule_ids: set[str] = set()
     for case in _VALIDATION_CASES:
@@ -258,12 +296,71 @@ def test_conformance_validation_vector(case: _ValidationCase) -> None:
 @pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
 @pytest.mark.parametrize("case", _CONSOLIDATION_CASES, ids=lambda c: c.case_id)
 def test_conformance_consolidation_pairs_are_schema_valid(case: _ConsolidationCase) -> None:
-    """Both input (events) and expected output (trajectories) of consolidation goldens validate."""
+    """Consolidation fixture pairs obey strict validation unless ``allow_invalid_*`` is set."""
     in_findings = atif.validate(case.input_path, format="v2_events")
-    assert in_findings == [], f"{case.case_id} input: {in_findings}"
+    if case.allow_invalid_input:
+        assert has_errors(in_findings), (
+            f"{case.case_id}: allow_invalid_input=True but input had no validation errors"
+        )
+    elif "consolidation-duplicate-event-id" in case.expected_rules:
+        assert not has_errors(in_findings), f"{case.case_id} input: {in_findings}"
+        assert {f.rule_id for f in in_findings} == {"duplicate-event-id"}
+    else:
+        assert in_findings == [], f"{case.case_id} input: {in_findings}"
 
     out_findings = atif.validate(case.expected_path, format="v2_trajectories")
-    assert out_findings == [], f"{case.case_id} expected: {out_findings}"
+    if case.allow_invalid_output:
+        assert has_errors(out_findings), (
+            f"{case.case_id}: allow_invalid_output=True but expected had no validation errors"
+        )
+    else:
+        assert out_findings == [], f"{case.case_id} expected: {out_findings}"
+
+
+@pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
+@pytest.mark.parametrize("case", _CONSOLIDATION_CASES, ids=lambda c: c.case_id)
+def test_conformance_consolidation_vector(case: _ConsolidationCase) -> None:
+    """Every v2/consolidation golden matches expected JSON and declared diagnostic rule slugs."""
+    rules_doc = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+    registry: dict[str, Any] = rules_doc["rules"]
+
+    ev_doc = atif.load(case.input_path, format="v2_events")
+    assert isinstance(ev_doc, AtifEventsDocument)
+
+    findings: list[Finding] = []
+    consolidated = atif.consolidate(
+        ev_doc,
+        self_contained=case.self_contained,
+        on_finding=findings.append,
+    )
+    if case.expected_rules:
+        assert {f.rule_id for f in findings} == set(case.expected_rules), (
+            f"{case.case_id}: expected rules {sorted(case.expected_rules)}, got {findings}"
+        )
+        for finding in findings:
+            assert finding.severity.value in registry[finding.rule_id]["severities"], (
+                f"{case.case_id}: unexpected severity {finding.severity} for {finding.rule_id}"
+            )
+    else:
+        assert findings == [], f"{case.case_id}: unexpected findings {findings}"
+
+    actual_bytes = atif.dumps(consolidated)
+    if not case.allow_invalid_output:
+        assert atif.validate_bytes(actual_bytes, format="v2_trajectories") == []
+
+    input_lines = parse_ndjson(case.input_path.read_text(encoding="utf-8"))
+    actual_lines = parse_ndjson(actual_bytes)
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
+    opt_sessions = optional_session_ids_for_events_input(input_lines, expected_lines)
+    pinned_tids = pinned_trajectory_ids_for_events_input(input_lines)
+    assert_trajectories_semantically_equal(
+        actual_lines,
+        expected_lines,
+        label=case.case_id,
+        ignore_create_time=True,
+        optional_session_ids=opt_sessions,
+        pinned_trajectory_ids=pinned_tids,
+    )
 
 
 def test_json_equal_comparator_contract() -> None:

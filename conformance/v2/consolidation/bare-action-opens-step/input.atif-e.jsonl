@@ -1,0 +1,5 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T10:00:00Z"}}
+{"type":"event","trajectory_id":"traj-bare","event":{"event_id":"ev-0","timestamp":"2026-10-30T10:00:00Z","trajectory":{"agent":{"name":"my-agent"}}}}
+{"type":"event","trajectory_id":"traj-bare","event":{"event_id":"ev-1","timestamp":"2026-10-30T10:00:01Z","action":{"action_id":"a1","type":"system","name":"init_workspace","canonical":{"shell_command":{"command":"mkdir -p /work"}}}}}
+{"type":"event","trajectory_id":"traj-bare","event":{"event_id":"ev-2","timestamp":"2026-10-30T10:00:02Z","action":{"action_id":"a1","output":[{"text":"created"}],"canonical":{"shell_command":{"exit_code":0}}}}}
+{"type":"event","trajectory_id":"traj-bare","event":{"event_id":"ev-3","timestamp":"2026-10-30T10:00:03Z","step":{"source":"agent","content":[{"text":"Workspace ready."}],"stop_reason":"completed","metrics":{"input_tokens":100,"output_tokens":10}}}}

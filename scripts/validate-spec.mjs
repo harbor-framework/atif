@@ -2213,6 +2213,13 @@ const CONFORMANCE_RULE_CATEGORIES = new Set([
 ]);
 const CONFORMANCE_RULE_SEVERITIES = new Set(['ERROR', 'WARNING', 'INFO']);
 const CONFORMANCE_CASE_META_KEYS = new Set(['description', 'rules']);
+const CONFORMANCE_CONSOLIDATION_CASE_META_KEYS = new Set([
+  'description',
+  'rules',
+  'allow_invalid_input',
+  'allow_invalid_output',
+  'self_contained',
+]);
 const CONFORMANCE_HYDRATION_CASE_META_KEYS = new Set(['description', 'recompute']);
 const CONFORMANCE_READER_CASE_META_KEYS = new Set([
   'description',
@@ -2474,9 +2481,32 @@ function validateConformanceRules(conformanceDir) {
   return knownRules;
 }
 
+function validateNdjsonObjectSyntax(text) {
+  const rawLines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (rawLines.length === 0) {
+    return ['Empty NDJSON document'];
+  }
+  const errors = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const lineNo = i + 1;
+    let obj;
+    try {
+      obj = JSON.parse(rawLines[i]);
+    } catch (err) {
+      errors.push(`line ${lineNo}: invalid JSON (${err.message})`);
+      continue;
+    }
+    if (!isPlainObject(obj)) {
+      errors.push(`line ${lineNo}: expected JSON object record`);
+    }
+  }
+  return errors;
+}
+
 function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
   const {
     allowUnknownMetaFieldsKey = false,
+    allowConsolidationFlags = false,
     allowRecomputeKey = false,
     allowRulesKey = true,
     allowedRuleCategories = null,
@@ -2499,9 +2529,11 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
 
   const allowedKeys = allowUnknownMetaFieldsKey
     ? CONFORMANCE_READER_CASE_META_KEYS
-    : allowRecomputeKey
-      ? CONFORMANCE_HYDRATION_CASE_META_KEYS
-      : CONFORMANCE_CASE_META_KEYS;
+    : allowConsolidationFlags
+      ? CONFORMANCE_CONSOLIDATION_CASE_META_KEYS
+      : allowRecomputeKey
+        ? CONFORMANCE_HYDRATION_CASE_META_KEYS
+        : CONFORMANCE_CASE_META_KEYS;
   const errs = [];
   for (const key of Object.keys(meta)) {
     if (!allowedKeys.has(key)) {
@@ -2516,6 +2548,13 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
   if (allowUnknownMetaFieldsKey && Object.hasOwn(meta, 'allow_unknown_meta_fields')) {
     if (typeof meta.allow_unknown_meta_fields !== 'boolean') {
       errs.push('allow_unknown_meta_fields must be a boolean');
+    }
+  }
+  if (allowConsolidationFlags) {
+    for (const flagKey of ['allow_invalid_input', 'allow_invalid_output', 'self_contained']) {
+      if (Object.hasOwn(meta, flagKey) && typeof meta[flagKey] !== 'boolean') {
+        errs.push(`${flagKey} must be a boolean`);
+      }
     }
   }
   if (allowRecomputeKey && Object.hasOwn(meta, 'recompute')) {
@@ -2661,6 +2700,7 @@ function validateConformance(v2) {
     }
 
     const isReaderSuite = suite.kind === 'v2_reader';
+    const isConsolidationSuite = suite.kind === 'v2_consolidation';
     const isHydrationSuite = suite.kind === 'v2_hydration';
     const requiredFiles = isReaderSuite
       ? []
@@ -2747,6 +2787,7 @@ function validateConformance(v2) {
       if (seenFiles.has('case.json')) {
         caseMeta = validateCaseMetadata(path.join(caseDir, 'case.json'), caseId, knownRules, {
           allowUnknownMetaFieldsKey: isReaderSuite,
+          allowConsolidationFlags: isConsolidationSuite,
           allowRecomputeKey: isHydrationSuite,
           allowRulesKey: !isHydrationSuite,
           allowedRuleCategories: suite.allowedRuleCategories,
@@ -2822,33 +2863,77 @@ function validateConformance(v2) {
           recordPass();
         }
       } else if (suite.kind === 'v2_consolidation') {
-        const inputErrs = validateV2Document(
-          fs.readFileSync(inputPath, 'utf8'),
-          v2.validateRecord,
-          v2.ajv,
-          'events'
-        );
-        if (inputErrs.length > 0) {
-          recordFail(
-            label,
-            `Invalid consolidation input (${caseId}/${suite.inputFile}): ${inputErrs.join(' | ')}`
-          );
-          continue;
-        }
-        const expectedPath = path.join(caseDir, suite.expectedFile);
-        const expErrs = validateV2Document(
-          fs.readFileSync(expectedPath, 'utf8'),
-          v2.validateRecord,
-          v2.ajv,
-          'trajectories'
-        );
-        if (expErrs.length > 0) {
-          recordFail(
-            label,
-            `Invalid consolidation expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
-          );
+        const allowInvalidInput = caseMeta?.allow_invalid_input === true;
+        const allowInvalidOutput = caseMeta?.allow_invalid_output === true;
+        const inputText = fs.readFileSync(inputPath, 'utf8');
+        if (allowInvalidInput) {
+          const syntaxErrs = validateNdjsonObjectSyntax(inputText);
+          if (syntaxErrs.length > 0) {
+            recordFail(
+              label,
+              `Malformed NDJSON in consolidation input (${caseId}/${suite.inputFile}): ${syntaxErrs.join(' | ')}`
+            );
+            continue;
+          }
+          const inputErrs = validateV2Document(inputText, v2.validateRecord, v2.ajv, 'events');
+          if (inputErrs.length === 0) {
+            recordFail(
+              label,
+              `allow_invalid_input is true for ${caseId}/${suite.inputFile}, but strict v2 events validation passed`
+            );
+            continue;
+          }
         } else {
-          recordPass();
+          const inputErrs = validateV2Document(inputText, v2.validateRecord, v2.ajv, 'events');
+          if (inputErrs.length > 0) {
+            recordFail(
+              label,
+              `Invalid consolidation input (${caseId}/${suite.inputFile}): ${inputErrs.join(' | ')}`
+            );
+            continue;
+          }
+        }
+
+        const expectedPath = path.join(caseDir, suite.expectedFile);
+        const expectedText = fs.readFileSync(expectedPath, 'utf8');
+        if (allowInvalidOutput) {
+          const syntaxErrs = validateNdjsonObjectSyntax(expectedText);
+          if (syntaxErrs.length > 0) {
+            recordFail(
+              label,
+              `Malformed NDJSON in consolidation expected (${caseId}/${suite.expectedFile}): ${syntaxErrs.join(' | ')}`
+            );
+            continue;
+          }
+          const expErrs = validateV2Document(
+            expectedText,
+            v2.validateRecord,
+            v2.ajv,
+            'trajectories'
+          );
+          if (expErrs.length === 0) {
+            recordFail(
+              label,
+              `allow_invalid_output is true for ${caseId}/${suite.expectedFile}, but strict v2 trajectories validation passed`
+            );
+          } else {
+            recordPass();
+          }
+        } else {
+          const expErrs = validateV2Document(
+            expectedText,
+            v2.validateRecord,
+            v2.ajv,
+            'trajectories'
+          );
+          if (expErrs.length > 0) {
+            recordFail(
+              label,
+              `Invalid consolidation expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
+            );
+          } else {
+            recordPass();
+          }
         }
       } else if (suite.kind === 'v2_hydration') {
         const inputErrs = validateV2Document(

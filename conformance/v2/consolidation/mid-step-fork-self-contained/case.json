@@ -1,0 +1,4 @@
+{
+  "description": "Self-Contained Mode (self_contained=true) counterpart of mid-step-fork: retains copied Step 1 and fork-consistent Step 2 stamped with original_trajectory_id='traj-1' / original_trajectory_reason='rewind', sets parent_steps_excluded=false and first_step_id=1, and excludes both copied steps from Session.final_metrics.",
+  "self_contained": true
+}

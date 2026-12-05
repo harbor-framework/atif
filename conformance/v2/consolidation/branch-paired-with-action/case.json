@@ -1,0 +1,7 @@
+{
+  "description": "event.branch paired with an action payload emits consolidation-branch-ignored WARNING, ignores the branch directive, and still folds the R2 action update.",
+  "rules": [
+    "consolidation-branch-ignored"
+  ],
+  "allow_invalid_input": true
+}

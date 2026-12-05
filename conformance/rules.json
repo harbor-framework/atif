@@ -8,6 +8,48 @@
       ],
       "summary": "Chronology violation (start_time > end_time on session/trajectory/step/action, or step start_time moving backward within a trajectory)."
     },
+    "consolidation-branch-ignored": {
+      "category": "consolidation",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "event.branch paired with action, session, or trajectory payload; branch directive ignored while keeping the payload."
+    },
+    "consolidation-duplicate-event-id": {
+      "category": "consolidation",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "Duplicate [trajectory_id, event_id] (or [session_id, event_id] for session events) deduplicated during Phase 1 consolidation (first-seen wins)."
+    },
+    "consolidation-invalid-event-payload": {
+      "category": "consolidation",
+      "severities": [
+        "ERROR"
+      ],
+      "summary": "Malformed or missing envelope/payload on an event record encountered during consolidation (e.g., missing trajectory_id on non-session event, missing session_id or unexpected trajectory_id on session event, multiple payloads, or zero known payload keys on ATIF-v2.0)."
+    },
+    "consolidation-missing-action-name": {
+      "category": "consolidation",
+      "severities": [
+        "ERROR"
+      ],
+      "summary": "Consolidated action never received a required action.name; emitted faithfully without fabricating a name."
+    },
+    "consolidation-missing-agent-name": {
+      "category": "consolidation",
+      "severities": [
+        "ERROR"
+      ],
+      "summary": "Consolidated trajectory never received a required agent.name; emitted faithfully without fabricating a name."
+    },
+    "consolidation-unknown-branch-target": {
+      "category": "consolidation",
+      "severities": [
+        "WARNING"
+      ],
+      "summary": "event.branch.after_event_id did not match an earlier event in the same trajectory_id; fell back to appending linearly at the active tip."
+    },
     "duplicate-action-id": {
       "category": "identity",
       "severities": [

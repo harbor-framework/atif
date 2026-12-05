@@ -1,0 +1,3 @@
+{
+  "description": "Interleaved delegated subagent trajectory linked via parent_action_id='call_sub_1', resolving parent_step_id=2 and rolling up native steps into the shared session."
+}

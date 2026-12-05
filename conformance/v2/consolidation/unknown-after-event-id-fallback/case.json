@@ -1,0 +1,7 @@
+{
+  "description": "Unrecognized event.branch.after_event_id emits consolidation-unknown-branch-target WARNING and falls back to linear chaining at the active tip.",
+  "rules": [
+    "consolidation-unknown-branch-target"
+  ],
+  "allow_invalid_input": true
+}
