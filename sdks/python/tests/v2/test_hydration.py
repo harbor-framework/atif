@@ -1628,3 +1628,186 @@ def test_partial_step_token_rollup_and_orphan_subset_validation() -> None:
     )
     orphan_findings = atif.validate_bytes(atif.dumps(_make_doc([orphan])))
     assert {f.rule_id for f in orphan_findings} >= {"non-inclusive-tokens"}
+
+
+def test_total_cost_usd_omitted_when_counted_llm_step_omits_metrics() -> None:
+    """All-or-nothing ``total_cost_usd`` omits cost when any counted LLM step omits ``metrics``."""
+    # Trajectory with 1 priced agent step + 1 uninstrumented agent step (no metrics):
+    # total_llm_calls == 2, so emitting 0.01 would misreport a partial cost as a total.
+    t_unmetered = TrajectoryWithSteps(
+        session_id="s-partial",
+        trajectory_id="t-unmetered",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="user",
+                content=[ContentPart(type="text", text="go")],
+            ),
+            Step(
+                step_id=2,
+                source="agent",
+                content=[ContentPart(type="text", text="turn 1")],
+                stop_reason="tools",
+                metrics=StepMetrics(
+                    input_tokens=100,
+                    output_tokens=20,
+                    cost_usd=0.01,
+                    cost_source="reported",
+                ),
+            ),
+            Step(
+                step_id=3,
+                source="agent",
+                content=[ContentPart(type="text", text="turn 2 without metrics")],
+                stop_reason="completed",
+            ),
+        ],
+    )
+
+    # Non-LLM steps (user, action-marker-only agent step without stop_reason, or explicit
+    # v1 llm_call_count == 0) do NOT block total_cost_usd.
+    t_complete = TrajectoryWithSteps(
+        session_id="s-complete",
+        trajectory_id="t-complete",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="user",
+                content=[ContentPart(type="text", text="go")],
+            ),
+            Step(
+                step_id=2,
+                source="agent",
+                content=[ContentPart(type="action", action_id="a1")],
+                actions=[Action(action_id="a1", name="noop")],
+            ),
+            Step(
+                step_id=3,
+                source="agent",
+                content=[ContentPart(type="text", text="zero-call v1 shim")],
+                extensions={"com.harborframework.v1": {"llm_call_count": 0}},
+            ),
+            Step(
+                step_id=4,
+                source="agent",
+                content=[ContentPart(type="text", text="done")],
+                stop_reason="completed",
+                metrics=StepMetrics(
+                    input_tokens=100,
+                    output_tokens=20,
+                    cost_usd=0.01,
+                    cost_source="reported",
+                ),
+            ),
+        ],
+    )
+
+    # Cross-trajectory session rollup: t_priced alone has full cost, but sibling t_no_metrics
+    # has an unmetered LLM call so Session.final_metrics MUST omit total_cost_usd.
+    t_priced = TrajectoryWithSteps(
+        session_id="s-cross",
+        trajectory_id="t-priced",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                content=[ContentPart(type="text", text="priced")],
+                stop_reason="completed",
+                metrics=StepMetrics(
+                    input_tokens=50,
+                    output_tokens=10,
+                    cost_usd=0.005,
+                    cost_source="reported",
+                ),
+            )
+        ],
+    )
+    t_no_metrics = TrajectoryWithSteps(
+        session_id="s-cross",
+        trajectory_id="t-no-metrics",
+        trajectory=Trajectory(agent=AgentMetadata(name="demo")),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                content=[ContentPart(type="text", text="uninstrumented")],
+                stop_reason="completed",
+            )
+        ],
+    )
+
+    # Explicit Trajectory.final_metrics is preserved under recompute=False.
+    t_explicit = TrajectoryWithSteps(
+        trajectory_id="t-explicit",
+        trajectory=Trajectory(
+            agent=AgentMetadata(name="demo"),
+            final_metrics=FinalMetrics(
+                total_cost_usd=0.05,
+                cost_source="reported",
+                total_steps=2,
+                total_llm_calls=2,
+            ),
+        ),
+        steps=[
+            Step(
+                step_id=1,
+                source="agent",
+                content=[ContentPart(type="text", text="turn 1")],
+                metrics=StepMetrics(input_tokens=10, output_tokens=5, cost_usd=0.01),
+            ),
+            Step(
+                step_id=2,
+                source="agent",
+                content=[ContentPart(type="text", text="turn 2")],
+                stop_reason="completed",
+            ),
+        ],
+    )
+
+    doc = _make_doc(
+        [t_unmetered, t_complete, t_priced, t_no_metrics, t_explicit],
+        sessions=[
+            SessionRecord(session_id="s-partial", session=Session()),
+            SessionRecord(session_id="s-complete", session=Session()),
+            SessionRecord(session_id="s-cross", session=Session()),
+        ],
+    )
+    hydrated = hydrate(doc)
+
+    out_unmetered = hydrated.get_trajectory("t-unmetered")
+    assert out_unmetered is not None and out_unmetered.trajectory.final_metrics is not None
+    assert out_unmetered.trajectory.final_metrics.total_llm_calls == 2
+    assert out_unmetered.trajectory.final_metrics.total_cost_usd is None
+    assert out_unmetered.trajectory.final_metrics.cost_source is None
+
+    out_complete = hydrated.get_trajectory("t-complete")
+    assert out_complete is not None and out_complete.trajectory.final_metrics is not None
+    assert out_complete.trajectory.final_metrics.total_llm_calls == 1
+    assert out_complete.trajectory.final_metrics.total_cost_usd == 0.01
+    assert out_complete.trajectory.final_metrics.cost_source == "reported"
+
+    out_priced = hydrated.get_trajectory("t-priced")
+    assert out_priced is not None and out_priced.trajectory.final_metrics is not None
+    assert out_priced.trajectory.final_metrics.total_cost_usd == 0.005
+    assert out_priced.trajectory.final_metrics.cost_source == "reported"
+
+    s_cross = next(s for s in hydrated.sessions if s.session_id == "s-cross")
+    assert s_cross.session.final_metrics is not None
+    assert s_cross.session.final_metrics.total_llm_calls == 2
+    assert s_cross.session.final_metrics.total_cost_usd is None
+    assert s_cross.session.final_metrics.cost_source is None
+
+    out_explicit = hydrated.get_trajectory("t-explicit")
+    assert out_explicit is not None and out_explicit.trajectory.final_metrics is not None
+    assert out_explicit.trajectory.final_metrics.total_cost_usd == 0.05
+    assert out_explicit.trajectory.final_metrics.cost_source == "reported"
+
+    # Under recompute=True, derived rollup omits partial cost.
+    recomputed = hydrate(doc, recompute=True)
+    rec_explicit = recomputed.get_trajectory("t-explicit")
+    assert rec_explicit is not None and rec_explicit.trajectory.final_metrics is not None
+    assert rec_explicit.trajectory.final_metrics.total_cost_usd is None
+    assert rec_explicit.trajectory.final_metrics.cost_source is None
