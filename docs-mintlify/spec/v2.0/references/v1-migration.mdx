@@ -72,7 +72,7 @@ Readers loading an arbitrary ATIF file without relying on file extensions MUST d
 
 In ATIF v2.0, context compaction lives inside the trajectory via `Step.compaction: CompactionInfo`:
 
-1. When upgrading a chain of v1.x files linked by `continued_trajectory_ref`, concatenate the continuation segments into a **single trajectory** (dropping duplicate `is_copied_context` steps from subsequent segments) and renumber `step_id` contiguously `1..N`.
+1. When upgrading a chain of v1.x files linked by `continued_trajectory_ref`, concatenate the continuation segments into a **single trajectory** (dropping duplicate `is_copied_context` steps from subsequent segments while recording per-segment boundaries and dropped copied-context rows in `Trajectory.extensions["com.harborframework.v1"]` for lossless downgrade) and renumber `step_id` contiguously `1..N`.
 2. Convert each handoff boundary step (`observation.results[].subagent_trajectory_ref`) into a `Step.compaction` step (`trigger: "subagent_handoff"`, `boundary: "replace"`, `step_id_start`, `step_id_end`, `compaction_trajectory_id`), preserving any multi-ref handoff metadata in `compaction.extensions["com.harborframework.v1"].subagent_trajectory_ref`.
 3. When upgrading a single v1 continuation file in isolation whose predecessor is unavailable, set `parent_trajectory_id` when known and `parent_reason: "continuation"`, and record `continued_trajectory_ref` in `extensions["com.harborframework.v1"].continued_trajectory_ref`.
 
