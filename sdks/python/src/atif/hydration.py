@@ -442,29 +442,29 @@ def _effective_start_time(entry: TrajectoryWithSteps, *, recompute: bool) -> str
     return derived
 
 
-def _step_llm_calls(step: Step) -> int:
-    """Compute LLM call count for a single consolidated ``Step`` plus its ``Action.metrics``."""
-    step_calls: int | None = None
+def _step_own_llm_calls(step: Step) -> int:
+    """Compute step-level LLM call count (excluding tool-internal ``Action.metrics``)."""
     if step.extensions is not None:
         v1_ext = step.extensions.get(V1_EXTENSION_NAMESPACE)
         if isinstance(v1_ext, dict):
             raw_count = v1_ext.get("llm_call_count")
             if type(raw_count) is int and raw_count >= 0:
-                step_calls = raw_count
+                return raw_count
 
-    if step_calls is None:
-        if step.metrics is not None:
-            step_calls = 1
-        elif step.source == "agent":
-            has_model_content = any(
-                part.type != "action" and part.action_id is None for part in step.content
-            )
-            step_calls = 1 if (has_model_content or step.stop_reason is not None) else 0
-        else:
-            step_calls = 0
+    if step.metrics is not None:
+        return 1
+    if step.source == "agent":
+        has_model_content = any(
+            part.type != "action" and part.action_id is None for part in step.content
+        )
+        return 1 if (has_model_content or step.stop_reason is not None) else 0
+    return 0
 
+
+def _step_llm_calls(step: Step) -> int:
+    """Compute LLM call count for a single consolidated ``Step`` plus its ``Action.metrics``."""
     action_calls = sum(1 for action in step.actions if action.metrics is not None)
-    return step_calls + action_calls
+    return _step_own_llm_calls(step) + action_calls
 
 
 def _rollup_token_totals(
@@ -525,24 +525,32 @@ def _compute_final_metrics(
     Returns ``None`` when no step or action in ``steps`` carries a ``metrics`` payload.
     """
     metrics_list: list[StepMetrics] = []
+    has_unmetered_llm_step = False
+    total_llm_calls = 0
     for step in steps:
+        own_calls = _step_own_llm_calls(step)
         if step.metrics is not None:
             metrics_list.append(step.metrics)
+        elif own_calls > 0:
+            has_unmetered_llm_step = True
+        action_calls = 0
         for action in step.actions:
             if action.metrics is not None:
                 metrics_list.append(action.metrics)
+                action_calls += 1
+        total_llm_calls += own_calls + action_calls
 
     if not metrics_list:
         return None
 
     kwargs: dict[str, Any] = {
         "total_steps": len(steps),
-        "total_llm_calls": sum(_step_llm_calls(step) for step in steps),
+        "total_llm_calls": total_llm_calls,
     }
     kwargs.update(_rollup_token_totals(metrics_list, use_total_prefix=True))
 
     costs = [m.cost_usd for m in metrics_list if m.cost_usd is not None]
-    if len(costs) == len(metrics_list):
+    if not has_unmetered_llm_step and len(costs) == len(metrics_list):
         kwargs["total_cost_usd"] = _left_fold_floats(costs)
         cost_sources = {m.cost_source for m in metrics_list}
         if len(cost_sources) == 1:
