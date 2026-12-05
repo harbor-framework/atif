@@ -1,54 +1,61 @@
-# Porting Inventory: Harbor ATIF Python Code → `atif`
+# Porting Inventory & Completed Wave 1 Architecture (`atif`)
 
-This document tracks the existing ATIF v1.x Python implementation in [`harbor-framework/harbor`](https://github.com/harbor-framework/harbor) (verified at `main` commit `fc76b3a07959b41e33f36655be02cf1bcc457ef8`) slated for extraction into this standalone package, along with the planned v2.0 capabilities to be added afterward.
+This document records the completed Wave 1 extraction of [`harbor-framework/harbor`](https://github.com/harbor-framework/harbor) ATIF v1.x Python code (pinned at commit `fc76b3a07959b41e33f36655be02cf1bcc457ef8`) alongside the full ATIF v2.0 Wave 1 SDK layout under `sdks/python/src/atif/`.
 
-The internal module layout of `src/atif/` is intentionally left undecided until extraction begins so v1.x compatibility and v2.0 ergonomics can be designed together cleanly.
+## 1. Completed Wave 1 Package Layout (`sdks/python/src/atif/`)
 
-## 1. Upstream Harbor Source Files (`src/harbor/models/trajectories/`)
-
-All 11 files in `harbor-framework/harbor/src/harbor/models/trajectories/`:
-
-| Upstream Path | Primary Exports / Responsibility |
+| Module / Subpackage | Responsibility |
 | :--- | :--- |
-| `src/harbor/models/trajectories/__init__.py` | Public re-exports (`Agent`, `AudioSource`, `ContentPart`, `FinalMetrics`, `ImageSource`, `Metrics`, `Observation`, `ObservationResult`, `Step`, `SubagentTrajectoryRef`, `ToolCall`, `Trajectory`) |
-| `src/harbor/models/trajectories/agent.py` | `Agent` model (`name`, `version`, `model_name`, `tool_definitions`, `extra`) |
-| `src/harbor/models/trajectories/content.py` | Multimodal content models (`ContentPart`, `ImageSource`, `AudioSource`) introduced in v1.6 / v1.8 |
-| `src/harbor/models/trajectories/final_metrics.py` | `FinalMetrics` trajectory-level aggregate token/cost/step/LLM-call metrics |
-| `src/harbor/models/trajectories/metrics.py` | `Metrics` per-step token counts, cached tokens, cost, token IDs, and logprobs |
-| `src/harbor/models/trajectories/observation.py` | `Observation` container holding `ObservationResult` lists |
-| `src/harbor/models/trajectories/observation_result.py` | `ObservationResult` mapping tool call IDs to text/multimodal content, subagent refs, and `extra` |
-| `src/harbor/models/trajectories/step.py` | `Step` model (`step_id`, `timestamp`, `source`, `model_name`, `message`, `reasoning_content`, `tool_calls`, `observation`, `metrics`, `is_copied_context`, `extra`) |
-| `src/harbor/models/trajectories/subagent_trajectory_ref.py` | `SubagentTrajectoryRef` (`session_id`, `trajectory_id`, `trajectory_path`, `extra`) |
-| `src/harbor/models/trajectories/tool_call.py` | `ToolCall` model (`tool_call_id`, `function_name`, `arguments`, `extra`) |
-| `src/harbor/models/trajectories/trajectory.py` | Root `Trajectory` model (`schema_version`, `session_id`, `agent`, `steps`, `final_metrics`, `notes`, `continued_trajectory_ref`, `subagent_trajectories`, `extra`) |
+| `__init__.py` | Lazy PEP 562 facade exporting version-neutral functions, types, and constants (`SCHEMA_VERSION = "ATIF-v2.0"`), plus one-cycle deprecation/disambiguation shims for all 17 PyPI `atif==1.8.0` top-level exports. Model classes stay exclusively inside `atif.v1` and `atif.v2`. |
+| `_version.py` | Single-sourced package `__version__` (checked against `pyproject.toml` metadata in `tests/test_import.py`). |
+| `errors.py` | `AtifError` exception hierarchy (`AtifDecodeError`, `UnsupportedFormatError`, `UnsupportedVersionError`, `LimitExceededError`, `MigrationError`). |
+| `findings.py` | Immutable `Finding` dataclass, `Severity` (`INFO` / `WARNING` / `ERROR`), `filter_findings()`, `has_errors()`. |
+| `blobs.py` | Streaming `BlobStore` protocol (Wave 2 truncation & archive seam). |
+| `codec.py` | 4-step format detection (`detect_format`, `DetectedFormat`), magic-byte compression sniffing (gzip supported, zstd/tar rejected cleanly), `ReadLimits`, sans-IO `parse_record` / `dump_record`, streaming `iter_records` / `write_records`, strict `EventWriter`, `load`, `load_trajectories`, `loads`, `dump` (atomic temp-file + `fsync` + `mtime=0` gzip), `dumps`. |
+| `validation.py` | Wire-level streaming `validate()`, `validate_bytes()`, and in-memory `validate_document()`, `Validator`, `Rule` protocol, `ValidationContext`, and 35 built-in rules registered in [`conformance/rules.json`](../../conformance/rules.json). |
+| `hydration.py` | Pure, standalone, idempotent Phase 3 `hydrate()`, `hydrate_trajectory()`, and cycle-safe `TreeIndex` with iterative deep cloning and depth-capped `CanonicalMultiAction` walking (`MAX_CANONICAL_DEPTH = 64`). |
+| `consolidation.py` | Pure-fold Phase 1 / Phase 2 `StreamConsolidator` and `consolidate()` (Delta Mode & Self-Contained Mode, repeatable `finalize()`, left-fold IEEE-754 float rollups, `model_extra` forward compatibility, 6 `consolidation-*` diagnostics). |
+| `migration.py` | Lossless bidirectional `upgrade_v1()` (forward `continued_trajectory_ref` chain resolution, embedded & external subagents, sandboxed `media_root` SHA-256 hashing, promote-by-copy `com.harborframework.v1` metadata) and multi-root `downgrade_to_v1()` (5 `migration-*` diagnostics). |
+| `normalization.py` | Action-scoped opt-in normalization protocol (`ActionNormalizer`, `ActionNormalizerChain`, `NoopActionNormalizer`), Unicode-safe `fold_tool_name()`, and pure `normalize_action()`, `normalize_trajectory_actions()`, `normalize_document_actions()`. |
+| `v1/` | Behavior-frozen Harbor `fc76b3a` ATIF v1.0–v1.8 port (`agent`, `content`, `final_metrics`, `metrics`, `observation`, `observation_result`, `step`, `subagent_trajectory_ref`, `tool_call`, `trajectory`, `validator` with `python -m atif.v1.validator`, and `utils` with `ModelUsage`). |
+| `v2/` | Paired ATIF v2.0 Pydantic v2 wire & document models: `primitives.py` (`Timestamp`, `ts_key`, `WireInt`, `WireIntList`, `WireModel`, `Role` redaction metadata), `canonical_actions.py` (all 28 variants + `CanonicalMcpProvenance`), `models.py`, `records.py` (`AtifRecord` union + `UnknownRecord`), `documents.py` (`TrajectoryWithSteps`, `AtifEventsDocument`, `AtifTrajectoriesDocument`), and `extensions.py` (lazy `HarborV1CompatExtension` helper). |
 
-## 2. Upstream Harbor Utilities (`src/harbor/utils/`)
+## 2. Ported Harbor v1.x Source Files (`src/atif/v1/`)
 
-| Upstream Path | Primary Exports / Responsibility | Porting Notes |
+All 11 model files, 2 utility modules, and 8 unit test modules from `harbor-framework/harbor@fc76b3a` are ported verbatim (with targeted ruff per-file ignores in `pyproject.toml` to keep upstream diffs minimal):
+
+| Upstream Harbor Path | Destination in `sdks/python/` | Status |
 | :--- | :--- | :--- |
-| `src/harbor/utils/trajectory_validator.py` | `TrajectoryValidator`, `validate_trajectory()`, `main()` CLI entrypoint | Validates ATIF v1.x JSON via Pydantic models plus structural checks (sequential `step_id`, subagent/media path references). Generalize to support v1.x and v2.0 validation. |
-| `src/harbor/utils/trajectory_utils.py` | `compute_model_usage()`, `load_model_usage_from_trajectory()`, `format_trajectory_json()` | Currently imports `ModelUsage` from `harbor.models.agent.context`; decouple from Harbor-internal types during extraction. |
+| `src/harbor/models/trajectories/__init__.py` | `src/atif/v1/__init__.py` | Ported |
+| `src/harbor/models/trajectories/agent.py` | `src/atif/v1/agent.py` | Ported |
+| `src/harbor/models/trajectories/content.py` | `src/atif/v1/content.py` | Ported |
+| `src/harbor/models/trajectories/final_metrics.py` | `src/atif/v1/final_metrics.py` | Ported |
+| `src/harbor/models/trajectories/metrics.py` | `src/atif/v1/metrics.py` | Ported |
+| `src/harbor/models/trajectories/observation.py` | `src/atif/v1/observation.py` | Ported |
+| `src/harbor/models/trajectories/observation_result.py` | `src/atif/v1/observation_result.py` | Ported |
+| `src/harbor/models/trajectories/step.py` | `src/atif/v1/step.py` | Ported |
+| `src/harbor/models/trajectories/subagent_trajectory_ref.py` | `src/atif/v1/subagent_trajectory_ref.py` | Ported |
+| `src/harbor/models/trajectories/tool_call.py` | `src/atif/v1/tool_call.py` | Ported |
+| `src/harbor/models/trajectories/trajectory.py` | `src/atif/v1/trajectory.py` | Ported |
+| `src/harbor/utils/trajectory_validator.py` | `src/atif/v1/validator.py` (`python -m atif.v1.validator`) | Ported |
+| `src/harbor/utils/trajectory_utils.py` | `src/atif/v1/utils.py` (`ModelUsage` class-identical for Harbor aliasing) | Ported |
+| 8 Harbor unit test modules (`tests/unit/...`) | `tests/v1/` | Ported |
 
-## 3. Upstream Harbor Unit Tests (`tests/unit/`)
+## 3. Conformance Suite Integration (`conformance/`)
 
-| Upstream Path | Coverage |
-| :--- | :--- |
-| `tests/unit/models/test_trajectory.py` | Root `Trajectory` model validation, schema versions, embedded `subagent_trajectories` |
-| `tests/unit/models/test_step.py` | `Step` validation, sources, reasoning, copied context |
-| `tests/unit/models/test_content.py` | Multimodal `ContentPart` and `ImageSource` validation (v1.6) |
-| `tests/unit/models/test_content_audio.py` | `AudioSource` validation (v1.8) |
-| `tests/unit/models/test_tool_call.py` | `ToolCall` validation and `extra` fields |
-| `tests/unit/models/test_observation_result.py` | `ObservationResult` validation and subagent references |
-| `tests/unit/test_trajectory_validator.py` | `TrajectoryValidator` error reporting and CLI behavior |
-| `tests/unit/utils/test_model_usage.py` | `compute_model_usage()` / `load_model_usage_from_trajectory()` aggregation tests |
+Conformance discovery uses a strict **folder-per-case** layout (`<suite>/<case>/`) with no central index file, backed by the canonical kebab-case rule registry in [`conformance/rules.json`](../../conformance/rules.json) (52 rules across validation, reader recovery, consolidation, and migration):
 
-## 4. Planned ATIF v2.0 Capabilities
+| Suite | Runner | Coverage |
+| :--- | :--- | :--- |
+| `conformance/v1/{valid,invalid}/` | `tests/test_conformance.py`, `tests/v1/test_conformance_v1_legacy.py` | Archival v1.0–v1.8 validity & version gates |
+| `conformance/v2/events/{valid,invalid}/` | `tests/test_conformance.py` | Streaming `.atif-e.jsonl` wire & semantic rules |
+| `conformance/v2/trajectories/{valid,invalid}/` | `tests/test_conformance.py` | Consolidated `.atif.jsonl` wire, ordering, lineage & semantic rules |
+| `conformance/v2/reader/` | `tests/v2/test_conformance_reader.py` | Universal lenient-reader recovery & canonical re-emission |
+| `conformance/v2/hydration/` | `tests/test_conformance.py` | Standalone Phase 3 hydration goldens & idempotence |
+| `conformance/v2/consolidation/` | `tests/test_conformance.py` | Three-phase stream consolidation goldens (Delta & Self-Contained) |
+| `conformance/v2/migration/` | `tests/test_conformance.py` | Bidirectional `v1.x ↔ v2.0` migration goldens, `refs/` chains, & round-trip equivalence |
 
-Beyond extracting and maintaining v1.x compatibility for Harbor, the `atif` v2.0 SDK will add:
+## 4. Remaining Downstream Integration
 
-- **v2.0 Record & Domain Models**: Complete Pydantic v2 models matching [`spec/v2.0/SPEC.md`](../../spec/v2.0/SPEC.md) and [`spec/v2.0/references/canonical-actions.md`](../../spec/v2.0/references/canonical-actions.md) (`AtifRecord` union: `meta`, `event`, `session`, `trajectory`, `step`, `extension`; `Action` + `ActionExecutor` + canonical actions; `EnvironmentDefinition`; `EventBranch`; `BlobReference` & `TruncationInfo`; `Citation`; `StepMetrics` & `FinalMetrics`).
-- **Format & Version Auto-Detection**: Inspect JSON vs NDJSON inputs to distinguish ATIF v1.0–v1.8 JSON files from ATIF v2.0 `.atif-e.jsonl` event streams and `.atif.jsonl` consolidated trajectory files.
-- **Event Consolidation**: Deterministic `.atif-e.jsonl` → `.atif.jsonl` consolidation handling branching/rewinds (`EventBranch`), parallel out-of-order tool results, compaction, and metric aggregation.
-- **v1.x ↔ v2.0 Migration**: Lossless up-conversion from ATIF v1.x trajectories into ATIF v2.0 `.atif.jsonl` per [`spec/v2.0/references/v1-migration.md`](../../spec/v2.0/references/v1-migration.md).
-- **Conformance Suite Integration**: Automated pytest runner executing every folder-per-case fixture under [`conformance/`](../../conformance/README.md) (valid/invalid v1, valid/invalid v2 events & trajectories, and v2 consolidation golden pairs).
-- **Harbor Re-Integration**: Update `harbor-framework/harbor` to depend on `atif` and re-export legacy symbols where needed for backwards compatibility.
+- **Harbor re-integration PR:** Replace `harbor.models.trajectories.*`, `harbor.utils.trajectory_validator`, and `harbor.utils.trajectory_utils` with thin 1-line re-exports pointing to `atif.v1.*`, and alias `harbor.models.agent.context.ModelUsage = atif.v1.ModelUsage` (preserving class identity for Pydantic model fields).
+- **Wave 2+ capabilities:** Tracked in [`ROADMAP.md`](./ROADMAP.md).

@@ -1,0 +1,22 @@
+{
+  "schema_version": "ATIF-v1.0",
+  "session_id": "sess-v10-min",
+  "agent": {
+    "name": "demo-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": "Hello!"
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:01.500Z",
+      "source": "agent",
+      "message": "Hi there!"
+    }
+  ]
+}

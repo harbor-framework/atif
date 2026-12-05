@@ -1,0 +1,4 @@
+{
+  "description": "ATIF-v1.6 trajectory with multimodal images, standard and non-standard tool_definitions, agent extra promotion (instructions/cwd/git), reasoning_content, numeric reasoning_effort, 1:N observations, and RL token IDs/logprobs.",
+  "roundtrip": true
+}

@@ -1,0 +1,71 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "sess-ts-metrics",
+  "agent": {
+    "name": "alias-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30",
+      "source": "user",
+      "message": "Date-only timestamp."
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00",
+      "source": "user",
+      "message": "Minute-precision naive timestamp."
+    },
+    {
+      "step_id": 3,
+      "timestamp": "2026-10-30T12:00:00",
+      "source": "agent",
+      "message": "Naive timestamp with valid cache_creation_input_tokens and bool ignored.",
+      "metrics": {
+        "prompt_tokens": 100,
+        "completion_tokens": 30,
+        "cached_tokens": 40,
+        "extra": {
+          "cache_write_tokens": true,
+          "cache_creation_input_tokens": 50,
+          "thoughts_tokens": 10,
+          "cost_source": "reported"
+        }
+      }
+    },
+    {
+      "step_id": 4,
+      "timestamp": "2026-10-30T14:05:00+02:00",
+      "source": "agent",
+      "message": "Offset timestamp with non-inclusive cache_write_tokens alias.",
+      "metrics": {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "cached_tokens": 70,
+        "extra": {
+          "cache_write_tokens": 50,
+          "reasoning_tokens": 25
+        }
+      }
+    },
+    {
+      "step_id": 5,
+      "timestamp": "2026-10-30T12:06:00+0000",
+      "source": "user",
+      "message": "Colon-less UTC offset."
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 200,
+    "total_completion_tokens": 50,
+    "total_cached_tokens": 110,
+    "total_steps": 5,
+    "extra": {
+      "total_cache_creation_input_tokens": 50,
+      "total_reasoning_tokens": 10,
+      "total_duration_ms": 360000.0
+    }
+  }
+}

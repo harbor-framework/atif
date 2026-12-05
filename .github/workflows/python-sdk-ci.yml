@@ -50,3 +50,21 @@ jobs:
           uv run ruff format --check .
           uv run ty check
           uv run pytest
+
+  lowest-direct:
+    name: Lowest-Direct Dependency Floor (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync lowest-direct dependencies and run tests
+        working-directory: sdks/python
+        run: |
+          uv sync --dev --resolution lowest-direct
+          uv run pytest

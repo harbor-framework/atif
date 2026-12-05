@@ -1,0 +1,4 @@
+{
+  "description": "ATIF-v1.7 trajectory omitting session_id, preserving explicit llm_call_count (0 and 2), flattening embedded subagent_trajectories with multi-ref canonical.multi and nested trajectory_id collision uniquification.",
+  "roundtrip": true
+}

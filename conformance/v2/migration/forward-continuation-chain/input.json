@@ -1,0 +1,61 @@
+{
+  "schema_version": "ATIF-v1.8",
+  "session_id": "sess-chain-0",
+  "agent": {
+    "name": "terminus-2",
+    "version": "2.0.0",
+    "extra": {
+      "parser": "json"
+    }
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "user",
+      "message": "Create hello.txt."
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:01Z",
+      "source": "agent",
+      "message": "Working on setup.",
+      "metrics": {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "cost_usd": 0.001
+      }
+    },
+    {
+      "step_id": 3,
+      "timestamp": "2026-10-30T12:00:02Z",
+      "source": "system",
+      "message": "Summarized context for continuation.",
+      "observation": {
+        "results": [
+          {
+            "subagent_trajectory_ref": [
+              {
+                "session_id": "sess-summary-1",
+                "trajectory_path": "summarization-1.json"
+              }
+            ]
+          }
+        ]
+      },
+      "extra": {
+        "context_management": {
+          "type": "compaction",
+          "boundary": "replace"
+        }
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 100,
+    "total_completion_tokens": 20,
+    "total_cached_tokens": 0,
+    "total_cost_usd": 0.001
+  },
+  "continued_trajectory_ref": "trajectory.cont-1.json"
+}

@@ -1,0 +1,29 @@
+# ATIF Python SDK — Wave 2+ Roadmap & Tooling Gaps
+
+This register tracks deferred Wave 2+ features, performance follow-ups, specification/conformance edge cases, and release items intentionally kept out of Wave 1 (`2.0.0`).
+
+## Planned Wave 2+ Capabilities
+
+- **Standalone `atif` CLI** (`tools/cli/` or optional Python console script): `validate`, `consolidate`, `hydrate`, `upgrade`, `downgrade`, `inspect` (head-of-file `meta.manifest`), `convert`, `sync`, `--json`, and contractual `0` / `1` / `2` exit codes mapped directly from `Finding.severity`.
+- **Zstandard & `.atif.tar.zst` Portable Archives**: `.zst` codec (`zstandard` optional extra or Python 3.14 stdlib `compression.zstd`, adding Python 3.14 to the CI matrix) and streaming archive reader/writer requiring `atif.jsonl` as the first member, bounding member count/size/total decompressed bytes via `ReadLimits`, and enforcing a custom member filter that rejects **all** symlinks and hard links (unlike `tarfile.data_filter`, which permits intra-tree links), absolute paths, `..`, and device nodes.
+- **Phase 3 Truncation & `BlobStore` Implementations**: Code-point-safe string cuts, valid-JSON previews for `arguments`/`data`, defined `head_tail` marker semantics, `MemoryBlobStore`, filesystem/archive `BlobStore` implementations, and `doc.open_blob(ref)` resolving relative URIs via `_origin` (reusing the `BlobStore` protocol and reserved `truncation=` parameter cut in Wave 1).
+- **Redaction Pass (`atif.redact`)**: Idempotent reflection walker reading Wave 1's `Role` field annotations (`Role.IDENTITY`, `Role.METADATA`, `Role.CONTENT`), sparing `Role.IDENTITY` while treating `model_extra` and free-form dicts (`arguments`, `data`, `extensions`) as content, running before blob offloading.
+- **Built-In Canonical Action Normalizer Table**: Cross-harness mappings built against recorded harness sessions (recording normalizer name and version in `canonical.extensions` so outputs can be deterministically regenerated).
+- **Optional Platform Extension Helpers**: Lazy typed Pydantic helpers for platform-specific reverse-DNS extension namespaces (such as Harbor evaluation or RL payloads) alongside the normative `com.harborframework.v1` migration namespace defined in [`spec/v2.0/references/v1-migration.md`](../../spec/v2.0/references/v1-migration.md#v1-round-trip-extension).
+- **Harness Adapters & Corpus Sync Pipeline**: `Importer` / `EventImporter` / `RepositoryImporter` interfaces designed alongside real harness adapters (Claude Code, Codex CLI, Cursor, Gemini CLI, OpenCode) with agent-version handling, anonymized recorded fixtures, two-pass `Discover`/`Extract`, ETag SQLite state ledger, tree settling filter, worker pool, and pluggable storage drivers (`local`, `gs://`, `s3://`).
+- **Live Incremental Consolidation Snapshots**: `StreamConsolidator.snapshot()` returning provisional `AtifTrajectoriesDocument` views by reusing repeatable, non-destructive `finalize()`.
+- **Multi-Language SDKs & Black-Box Conformance Runner**: Go SDK (`sdks/go/`, `atif.proto` + `buf generate`), TypeScript SDK (`sdks/typescript/`), and Rust SDK (`sdks/rust/`), paired with a language-agnostic **black-box stdin/stdout conformance adapter runner** so non-Python SDKs execute the exact same folder-per-case `conformance/` suite without duplicating test-harness logic.
+
+## Engineering, Performance & Conformance Follow-Ups
+
+- **`WireModel` Wrap-Serializer Dump Throughput (PR 2 follow-up)**: Under `exclude_none=True`, `WireModel._serialize_wire_model` omits unset empty `default_factory=list` fields via a Python wrap serializer (~0.57 s vs. ~0.25 s baseline on a 7.6 MB / 5,000-step benchmark). Investigate faster field-level omission or Pydantic core serializer options if dump throughput becomes a bottleneck on large corpora.
+- **Very Long Linear Trajectory Chain Hydration Profiling & `hydrate_trajectory(tree=...)` Note (PR 4 follow-up)**: Profile and optimize hydration on extreme linear lineage chains (e.g., 20,000-node `parent_trajectory_id` chains) where `ancestors_of()` tuple materialization is quadratic in total output size. Also document/consider behavior when callers pass an unhydrated `TreeIndex` directly to standalone `hydrate_trajectory(entry, tree=...)` (unlike `hydrate(doc)`, which builds and hydrates parents topologically first).
+- **Zero-Step Delta Splice Edge Case on Retroactively Folded Fork Targets (PR 5 `R2-1` follow-up)**: When `event.branch.after_event_id` was folded into an earlier step `J < K` via `R9` or out-of-order `R2` while a later step `K` had already opened, `parent_step_id` resolves to the earlier owning step `J`; if the displaced branch also serializes zero steps, Delta prefix splicing `1..parent_step_id` stops at `J` rather than `K` (logged in [`conformance/README.md`](../../conformance/README.md)). Revisit in a future spec erratum / `ATIF-v2.1` clarification if zero-step branches need a separate `prefix_step_id_end` field.
+- **Dedicated Conflicting-`meta` Consolidation Rule Slug**: Currently, a repeated `type="meta"` record declaring a conflicting `schema_version` during stream consolidation emits `consolidation-invalid-event-payload`. Consider registering a dedicated `consolidation-conflicting-meta` rule slug in `conformance/rules.json` in a future minor release if callers need to distinguish header conflicts from malformed `event` records.
+
+## Release & Integration Follow-Ups
+
+- Configure PyPI trusted publishing for `atif` (already solely owned by `alexgshaw`).
+- Decide `uv.lock` tracking policy for `sdks/python/`.
+- Complete Google internal OSS review tracking for `harbor-framework/atif`.
+- Land the `harbor-framework/harbor` re-integration PR (thin 1-line re-exports to `atif.v1.*` + `ModelUsage` class-identity alias, verified against Harbor's full test suite including `tests/golden/**`).

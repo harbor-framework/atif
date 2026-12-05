@@ -1,0 +1,4 @@
+{
+  "description": "Agent step with message: '' and tool_calls omits the empty text ContentPart in v2 while recording message_was_string: true and restoring '' on downgrade.",
+  "roundtrip": true
+}

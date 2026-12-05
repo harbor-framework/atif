@@ -1,9 +1,10 @@
-"""Folder-per-case conformance runner for ``validate()``, ``hydrate()``, and ``consolidate()``."""
+"""Folder-per-case conformance runner for validation, hydration, consolidation, and migration."""
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -12,6 +13,7 @@ import pytest
 
 import atif
 from atif.findings import Finding, Severity, has_errors
+from atif.migration import _AUDIO_MEDIA_TYPE_ALIASES, _normalize_timestamp_to_utc
 from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
 from tests.v2._conformance import (
     OPAQUE_OBJECT_KEYS,
@@ -85,6 +87,18 @@ class _HydrationCase:
     input_path: Path
     expected_path: Path
     recompute: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _MigrationCase:
+    case_id: str
+    input_path: Path
+    expected_path: Path
+    refs_dir: Path | None
+    expected_rules: tuple[str, ...]
+    roundtrip: bool
+    trajectory_id: str | None
+    parent_trajectory_id: str | None
 
 
 def _read_case_rules(case_dir: Path) -> tuple[str, ...]:
@@ -202,9 +216,131 @@ def _is_newer_v2_minor_fixture(fixture_path: Path) -> bool:
     return False
 
 
+def _load_migration_cases() -> list[_MigrationCase]:
+    if not RULES_PATH.is_file():
+        return []
+    suite_dir = CONFORMANCE_DIR / "v2" / "migration"
+    if not suite_dir.is_dir():
+        return []
+    cases: list[_MigrationCase] = []
+    for entry in sorted(suite_dir.iterdir(), key=lambda p: p.name):
+        if entry.name == "README.md" or entry.is_symlink() or not entry.is_dir():
+            continue
+        case_json = entry / "case.json"
+        meta: dict[str, Any] = (
+            json.loads(case_json.read_text(encoding="utf-8")) if case_json.is_file() else {}
+        )
+        raw_rt = meta.get("roundtrip", False)
+        if type(raw_rt) is not bool:
+            raise AssertionError(
+                f"v2/migration/{entry.name}: roundtrip must be bool, got {raw_rt!r}"
+            )
+        refs_candidate = entry / "refs"
+        refs_dir = (
+            refs_candidate
+            if (refs_candidate.is_dir() and not refs_candidate.is_symlink())
+            else None
+        )
+        cases.append(
+            _MigrationCase(
+                case_id=f"v2/migration/{entry.name}",
+                input_path=entry / "input.json",
+                expected_path=entry / "expected.atif.jsonl",
+                refs_dir=refs_dir,
+                expected_rules=tuple(meta.get("rules", ())),
+                roundtrip=raw_rt,
+                trajectory_id=meta.get("trajectory_id"),
+                parent_trajectory_id=meta.get("parent_trajectory_id"),
+            )
+        )
+    return cases
+
+
+_V1_OPAQUE_KEYS: frozenset[str] = frozenset({"extra", "arguments", "tool_definitions"})
+
+
+def normalize_v1_for_roundtrip(node: Any, *, _key: str | None = None, _opaque: bool = False) -> Any:
+    """Normalize an ATIF v1.x dict per ``conformance/v2/migration/README.md``."""
+    if _opaque or not isinstance(node, (dict, list)):
+        return node
+    if isinstance(node, list):
+        return [normalize_v1_for_roundtrip(item, _key=_key, _opaque=False) for item in node]
+    out: dict[str, Any] = {}
+    for key, val in node.items():
+        if val is None:
+            continue
+        if key == "is_copied_context" and val is False:
+            continue
+        if key in _V1_OPAQUE_KEYS:
+            out[key] = val
+        elif key == "timestamp" and isinstance(val, str):
+            norm_ts, _ = _normalize_timestamp_to_utc(val)
+            out[key] = norm_ts
+        elif key == "media_type" and isinstance(val, str):
+            lowered = val.strip().lower()
+            out[key] = _AUDIO_MEDIA_TYPE_ALIASES.get(lowered, lowered)
+        else:
+            out[key] = normalize_v1_for_roundtrip(val, _key=key, _opaque=False)
+    return out
+
+
+def _make_refs_resolver(refs_dir: Path | None) -> Callable[[str], Any] | None:
+    if refs_dir is None:
+        return None
+    root = refs_dir.resolve()
+
+    def _resolve(ref: str) -> Any:
+        if "/" in ref or "\\" in ref or ref in ("", ".", ".."):
+            return None
+        candidate = (root / ref).resolve()
+        if candidate.parent == root and candidate.is_file() and not candidate.is_symlink():
+            return atif.load(candidate, format="v1_trajectory")
+        return None
+
+    return _resolve
+
+
+def _collect_expected_v1_segments(
+    input_path: Path,
+    refs_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Collect the ordered raw v1.x segment dicts following non-cyclic forward refs."""
+    head = json.loads(input_path.read_text(encoding="utf-8"))
+    segments = [head]
+    if refs_dir is None:
+        return segments
+    root = refs_dir.resolve()
+    visited_refs: set[str] = set()
+    by_next_ref: dict[str, dict[str, Any]] = {}
+    if isinstance(head.get("continued_trajectory_ref"), str) and head["continued_trajectory_ref"]:
+        by_next_ref[head["continued_trajectory_ref"]] = head
+
+    current = head
+    while True:
+        ref = current.get("continued_trajectory_ref")
+        if not isinstance(ref, str) or not ref or ref in visited_refs:
+            break
+        if "/" in ref or "\\" in ref or ref in (".", ".."):
+            break
+        cand = (root / ref).resolve()
+        if cand.parent != root or not cand.is_file() or cand.is_symlink():
+            break
+        nxt = json.loads(cand.read_text(encoding="utf-8"))
+        nxt_next = nxt.get("continued_trajectory_ref")
+        if isinstance(nxt_next, str) and nxt_next in by_next_ref and nxt == by_next_ref[nxt_next]:
+            break
+        visited_refs.add(ref)
+        if isinstance(nxt_next, str) and nxt_next:
+            by_next_ref[nxt_next] = nxt
+        segments.append(nxt)
+        current = nxt
+    return segments
+
+
 _VALIDATION_CASES = _load_validation_cases()
 _CONSOLIDATION_CASES = _load_consolidation_cases()
 _HYDRATION_CASES = _load_hydration_cases()
+_MIGRATION_CASES = _load_migration_cases()
 
 
 @pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
@@ -217,6 +353,27 @@ def test_conformance_covers_all_validation_kinds_and_rules() -> None:
     assert kinds_present == _VALIDATION_KINDS
     assert _CONSOLIDATION_CASES
     assert _HYDRATION_CASES
+    assert _MIGRATION_CASES
+
+    covered_migration_rules: set[str] = set()
+    for mcase in _MIGRATION_CASES:
+        for slug in mcase.expected_rules:
+            assert slug in registry, f"{mcase.case_id} references unregistered rule slug {slug!r}"
+            assert registry[slug]["category"] == "migration", (
+                f"{mcase.case_id}: rule slug {slug!r} must have category 'migration'"
+            )
+        covered_migration_rules.update(mcase.expected_rules)
+    # `migration-lossy-downgrade` is exercised by `test_conformance_migration_lossy_downgrade`.
+    covered_migration_rules.add("migration-lossy-downgrade")
+
+    registered_migration_rules = {
+        slug for slug, info in registry.items() if info["category"] == "migration"
+    }
+    assert len(registered_migration_rules) == 5
+    assert registered_migration_rules == covered_migration_rules, (
+        "Migration rules missing conformance coverage: "
+        f"{sorted(registered_migration_rules - covered_migration_rules)}"
+    )
 
     covered_consolidation_rules: set[str] = set()
     for ccase in _CONSOLIDATION_CASES:
@@ -417,6 +574,95 @@ def test_conformance_hydration_vector(case: _HydrationCase) -> None:
 
     rehydrated = atif.hydrate(hydrated, recompute=case.recompute)
     assert atif.dumps(rehydrated) == actual_bytes, f"{case.case_id} not idempotent"
+
+
+@pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
+@pytest.mark.parametrize("case", _MIGRATION_CASES, ids=lambda c: c.case_id)
+def test_conformance_migration_vector(case: _MigrationCase) -> None:
+    """Every v2/migration golden upgrades cleanly, matches JSON, and round-trips when enabled."""
+    rules_doc = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+    registry: dict[str, Any] = rules_doc["rules"]
+
+    assert not has_errors(atif.validate(case.input_path, format="v1_trajectory")), case.case_id
+    assert not has_errors(atif.validate(case.expected_path, format="v2_trajectories")), case.case_id
+
+    v1_traj = atif.load(case.input_path, format="v1_trajectory")
+    assert isinstance(v1_traj, atif.v1.Trajectory)
+
+    findings: list[Finding] = []
+    upgraded = atif.upgrade_v1(
+        v1_traj,
+        trajectory_id=case.trajectory_id,
+        parent_trajectory_id=case.parent_trajectory_id,
+        resolver=_make_refs_resolver(case.refs_dir),
+        on_finding=findings.append,
+    )
+
+    if case.expected_rules:
+        assert {f.rule_id for f in findings} == set(case.expected_rules), (
+            f"{case.case_id}: expected rules {sorted(case.expected_rules)}, got {findings}"
+        )
+        for finding in findings:
+            assert finding.severity.value in registry[finding.rule_id]["severities"], (
+                f"{case.case_id}: unexpected severity {finding.severity} for {finding.rule_id}"
+            )
+    else:
+        assert findings == [], f"{case.case_id}: unexpected findings {findings}"
+
+    assert not has_errors(atif.validate_document(upgraded)), case.case_id
+    actual_bytes = atif.dumps(upgraded)
+    assert not has_errors(atif.validate_bytes(actual_bytes, format="v2_trajectories")), case.case_id
+
+    actual_lines = parse_ndjson(actual_bytes)
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
+    opt_sessions = {
+        rec["session_id"]
+        for rec in expected_lines
+        if rec.get("type") == "session" and isinstance(rec.get("session_id"), str)
+    }
+    assert_trajectories_semantically_equal(
+        actual_lines,
+        expected_lines,
+        label=case.case_id,
+        ignore_create_time=True,
+        optional_session_ids=opt_sessions,
+        allow_extensible_v1_compat=True,
+    )
+
+    if case.roundtrip:
+        down_findings: list[Finding] = []
+        downgraded = atif.downgrade_to_v1(upgraded, on_finding=down_findings.append)
+        assert down_findings == [], f"{case.case_id} unexpected downgrade findings: {down_findings}"
+        expected_segments = _collect_expected_v1_segments(case.input_path, case.refs_dir)
+        assert len(downgraded) == len(expected_segments), case.case_id
+        for seg_idx, (actual_v1, expected_raw) in enumerate(
+            zip(downgraded, expected_segments, strict=True)
+        ):
+            atif.v1.Trajectory.model_validate(actual_v1.model_dump(mode="python"))
+            assert json_equal(
+                normalize_v1_for_roundtrip(actual_v1.to_json_dict()),
+                normalize_v1_for_roundtrip(expected_raw),
+            ), f"{case.case_id} segment {seg_idx} round-trip mismatch"
+
+
+@pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
+def test_conformance_migration_lossy_downgrade() -> None:
+    """Downgrading a native v2 reference fixture emits ``migration-lossy-downgrade`` safely."""
+    ref_path = (
+        CONFORMANCE_DIR / "v2" / "trajectories" / "valid" / "reference-session" / "input.atif.jsonl"
+    )
+    doc = atif.load(ref_path, format="v2_trajectories")
+    assert isinstance(doc, AtifTrajectoriesDocument)
+
+    findings: list[Finding] = []
+    downgraded = atif.downgrade_to_v1(doc, on_finding=findings.append)
+    assert len(downgraded) == 1
+    assert any(
+        f.rule_id == "migration-lossy-downgrade" and f.severity == Severity.WARNING
+        for f in findings
+    ), findings
+    for traj in downgraded:
+        atif.v1.Trajectory.model_validate(traj.model_dump(mode="python"))
 
 
 @pytest.mark.skipif(not EXAMPLES_DIR.is_dir(), reason="spec/v2.0/examples absent outside checkout")

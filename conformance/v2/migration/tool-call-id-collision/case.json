@@ -1,0 +1,4 @@
+{
+  "description": "Within-step duplicate and cross-step reused tool_call_id values uniquified deterministically, rewriting ActionPart markers and child parent_action_id references while preserving original_tool_call_id for lossless downgrade.",
+  "roundtrip": true
+}

@@ -1,0 +1,93 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "trajectory_id": "traj-tc-collision",
+  "agent": {
+    "name": "dup-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-10-30T12:00:00Z",
+      "source": "agent",
+      "message": "Step 1 duplicate IDs.",
+      "tool_calls": [
+        {
+          "tool_call_id": "dup",
+          "function_name": "noop",
+          "arguments": {
+            "n": 1
+          }
+        },
+        {
+          "tool_call_id": "dup",
+          "function_name": "noop",
+          "arguments": {
+            "n": 2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "dup",
+            "content": "first-step result"
+          }
+        ]
+      }
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-10-30T12:00:02Z",
+      "source": "agent",
+      "message": "Step 2 reused ID with subagent.",
+      "tool_calls": [
+        {
+          "tool_call_id": "dup",
+          "function_name": "delegate",
+          "arguments": {}
+        },
+        {
+          "tool_call_id": "2:dup",
+          "function_name": "literal_prefixed",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "dup",
+            "content": "delegated",
+            "subagent_trajectory_ref": [
+              {
+                "trajectory_id": "child-sub"
+              }
+            ]
+          },
+          {
+            "source_call_id": "2:dup",
+            "content": "literal"
+          }
+        ]
+      }
+    }
+  ],
+  "subagent_trajectories": [
+    {
+      "schema_version": "ATIF-v1.7",
+      "trajectory_id": "child-sub",
+      "agent": {
+        "name": "helper",
+        "version": "1.0.0"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "timestamp": "2026-10-30T12:00:02.500Z",
+          "source": "agent",
+          "message": "Helper response."
+        }
+      ]
+    }
+  ]
+}
