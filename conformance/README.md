@@ -4,15 +4,25 @@ This directory contains the language-agnostic conformance test suite for the **A
 
 ## Structure
 
-- **`rules.json`**: Canonical machine-readable registry of kebab-case validation, reader, consolidation, and migration rule slugs (`schema_version: "1.0"`, mapping each slug to `{ "category", "severities", "summary" }`).
+- **`rules.json`**: Canonical machine-readable registry of kebab-case rule slugs. Top-level JSON object with exact keys:
+  - `schema_version`: Strictly `"1.0"`.
+  - `rules`: JSON object mapping each rule slug matching `^[a-z][a-z0-9]*(-[a-z0-9]+)*$` to an object with exact keys:
+    - `category`: One of `"framing"`, `"identity"`, `"ordering"`, `"semantics"`, `"v1"`, `"reader"`, `"consolidation"`, or `"migration"`.
+    - `severities`: Non-empty array of unique strings from `"ERROR"`, `"WARNING"`, and `"INFO"`.
+    - `summary`: Non-empty string describing the rule condition.
 - **Folder-per-case layout (`<suite>/<case>/`)**:
   - Case directory names match `^[a-z0-9][a-z0-9._-]*$` and are sorted deterministically in ASCII order.
-  - Canonical case IDs are the directory path relative to `conformance/` (for example, `v1/valid/minimal-v1.0` or `v2/consolidation/basic-session`).
+  - Canonical case IDs are the directory path relative to `conformance/` (for example, `v1/valid/minimal-v1.0`, `v2/consolidation/basic-session`, or `v2/reader/truncated-final-line`).
   - Required fixture files per case directory:
     - `input.<ext>` — `input.json` for `v1/{valid,invalid}/`, `input.atif-e.jsonl` for `v2/events/{valid,invalid}/` and `v2/consolidation/`, and `input.atif.jsonl` for `v2/trajectories/{valid,invalid}/`.
     - `expected.atif.jsonl` — golden consolidated output for `v2/consolidation/<case>/`.
+    - Matching `input.atif-e.jsonl` + `expected.atif-e.jsonl` **or** `input.atif.jsonl` + `expected.atif.jsonl` — golden lenient-reader input and re-emitted output pair for `v2/reader/<case>/`.
   - Optional metadata files per case directory:
-    - `case.json` — optional JSON object with allowed keys `description` (non-empty string summarizing the invariant exercised) and `rules` (array of unique rule slugs registered in `rules.json`). Omitting `case.json` uses defaults (no expected rules or flags).
+    - `case.json` — optional JSON object with allowed keys:
+      - `description`: Optional non-empty string summarizing the invariant exercised.
+      - `rules`: Optional array of unique rule slugs registered in `rules.json` (for `v2/reader/<case>/`, every slug must have `category: "reader"`).
+      - `allow_unknown_meta_fields`: Optional boolean allowed **only** on `v2/reader/<case>/` (rejected on all other suites), indicating that `expected.*` retains an unknown forward-compatible field on line-1 `meta`.
+      - Omitting `case.json` uses defaults (no expected rules, and `allow_unknown_meta_fields: false` on `v2/reader/` cases).
     - `NOTES.md` — optional human-readable background notes for complex cases.
   - Unexpected loose files, subdirectories, or symlinks anywhere under `conformance/` are rejected by `scripts/validate-spec.mjs`.
 
@@ -25,6 +35,23 @@ This directory contains the language-agnostic conformance test suite for the **A
   1. `basic-session`: Reference end-to-end session with a cancelled retry (`traj-1#retry-1`)
   2. `branching-rewind`: Explicit standalone `EventBranch` rollback (`reason: "rewind"`) producing Delta child lineage (`traj-rw#rewind-1`)
   3. `parallel-tools-out-of-order`: Parallel tool calls completing out of order with zero phantom branches
+- **`v2/reader/<case>/`** (`input.atif-e.jsonl` → `expected.atif-e.jsonl` or `input.atif.jsonl` → `expected.atif.jsonl`): Golden lenient-reader pairs (5 cases) exercising Universal Reader Requirements and crash-tolerant `events` ingestion:
+  1. `headerless-events`: Headerless `events` stream whose line 1 has `type: "event"`, synthesizing a canonical `meta` header on re-emission (`reader-headerless-stream`)
+  2. `protojson-ints`: `protojson` decimal-string integer fields (and token ID arrays) coerced and re-emitted as canonical JSON numbers (no findings)
+  3. `repeated-meta`: Repeated compatible `type: "meta"` records from concatenated shards (`reader-repeated-meta`)
+  4. `truncated-final-line`: Unterminated, unparseable final line ignored in crash-tolerant `events` ingestion (`reader-truncated-tail`)
+  5. `unknown-record-and-meta-field`: Unrecognized record `type: "future_checkpoint"` skipped (`reader-skipped-unknown-record`) while preserving unknown `DocumentMeta` fields (`allow_unknown_meta_fields: true`)
+
+## Reader Recovery Rule Slugs (`category: "reader"`)
+
+| Rule Slug | Severity | Condition |
+| :--- | :--- | :--- |
+| `reader-headerless-stream` | `INFO` | Accepted a headerless `events` stream whose first record has `type="event"`. |
+| `reader-repeated-meta` | `INFO` | Ignored a repeated compatible `type="meta"` record in an `events` stream (concatenated shards). |
+| `reader-replaced-surrogate` | `WARNING` | Replaced lone UTF-16 surrogate escape(s) (`U+D800`–`U+DFFF`) with `U+FFFD`. |
+| `reader-skipped-unknown-record` | `INFO` | Skipped a record with an unrecognized `type` under `unknown="skip"`. |
+| `reader-stripped-bom` | `INFO` | Stripped a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) on line 1. |
+| `reader-truncated-tail` | `WARNING` | Ignored an unterminated or JSON-unparseable final line (or a truncated gzip `EOFError` tail) in an `events` stream. |
 
 ## Running the Reference Validator
 
@@ -34,4 +61,4 @@ From the repository root:
 (cd scripts && npm ci && node validate-spec.mjs)
 ```
 
-Implementations of the Three-Phase Stream Consolidation Algorithm should additionally iterate over every case directory under `conformance/v2/consolidation/<case>/`, consolidate `input.atif-e.jsonl`, and assert deep equality against `expected.atif.jsonl` (ignoring `meta.create_time`).
+Implementations of the Three-Phase Stream Consolidation Algorithm should additionally iterate over every case directory under `conformance/v2/consolidation/<case>/`, consolidate `input.atif-e.jsonl`, and assert deep equality against `expected.atif.jsonl` (ignoring `meta.create_time`). Lenient-reader implementations should iterate over `conformance/v2/reader/<case>/`, load `input.*`, assert emitted finding rule slugs match `case.json` `rules` (`[]` when omitted), and assert canonical re-emission matches `expected.*`.

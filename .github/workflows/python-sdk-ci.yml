@@ -6,11 +6,15 @@ on:
     paths:
       - "sdks/python/**"
       - "conformance/**"
+      - "spec/v2.0/schema/**"
+      - "spec/v2.0/examples/**"
       - ".github/workflows/python-sdk-ci.yml"
   pull_request:
     paths:
       - "sdks/python/**"
       - "conformance/**"
+      - "spec/v2.0/schema/**"
+      - "spec/v2.0/examples/**"
       - ".github/workflows/python-sdk-ci.yml"
   workflow_dispatch:
 

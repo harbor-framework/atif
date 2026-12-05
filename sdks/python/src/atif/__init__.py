@@ -1,24 +1,52 @@
 """Python SDK for the Agent Trajectory Interchange Format (ATIF)."""
 
-import warnings
-from importlib import import_module
-from typing import TYPE_CHECKING, Any
+import warnings as _warnings
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+from typing import Any as _Any
 
 from ._version import __version__
 
 SCHEMA_VERSION = "ATIF-v2.0"
 
-# Populated lazily as version-neutral helpers land in PRs 2-6.
-_LAZY: dict[str, str] = {}
+# Version-neutral helpers resolved lazily on first attribute access so `import atif`
+# and `import atif.v1` stay isolated from `atif.v2` and `atif.codec`.
+_LAZY: dict[str, str] = {
+    "AtifDecodeError": ".errors",
+    "AtifError": ".errors",
+    "BlobStore": ".blobs",
+    "DetectedFormat": ".codec",
+    "EventWriter": ".codec",
+    "Finding": ".findings",
+    "LimitExceededError": ".errors",
+    "MigrationError": ".errors",
+    "ReadLimits": ".codec",
+    "Severity": ".findings",
+    "UnsupportedFormatError": ".errors",
+    "UnsupportedVersionError": ".errors",
+    "detect_format": ".codec",
+    "dump": ".codec",
+    "dump_record": ".codec",
+    "dumps": ".codec",
+    "iter_records": ".codec",
+    "load": ".codec",
+    "loads": ".codec",
+    "parse_record": ".codec",
+    "write_records": ".codec",
+}
+
+_LAZY_SUBPACKAGES: frozenset[str] = frozenset({"v1", "v2"})
+_INTERNAL_SUBMODULES: frozenset[str] = frozenset(mod.lstrip(".") for mod in _LAZY.values())
 
 # Complete classification of all 17 top-level exports from PyPI `atif==1.8.0`:
-# - 6 ambiguous names whose semantics differ between ATIF v1.x and v2.0
-# - 11 v1-only names deprecated in favor of `atif.v1.<name>`
+# - 7 ambiguous names whose semantics or shapes differ between ATIF v1.x and v2.0
+# - 10 v1-only names deprecated in favor of `atif.v1.<name>`
 _AMBIGUOUS: frozenset[str] = frozenset(
     {
         "ContentPart",
         "ContentPartType",
         "FinalMetrics",
+        "ReasoningEffort",
         "Step",
         "StepSource",
         "Trajectory",
@@ -35,36 +63,86 @@ _V1_ONLY: frozenset[str] = frozenset(
         "Metrics",
         "Observation",
         "ObservationResult",
-        "ReasoningEffort",
         "SubagentTrajectoryRef",
         "ToolCall",
     }
 )
 
-__all__ = ["SCHEMA_VERSION", "__version__"]
+__all__ = [
+    "AtifDecodeError",
+    "AtifError",
+    "BlobStore",
+    "DetectedFormat",
+    "EventWriter",
+    "Finding",
+    "LimitExceededError",
+    "MigrationError",
+    "ReadLimits",
+    "SCHEMA_VERSION",
+    "Severity",
+    "UnsupportedFormatError",
+    "UnsupportedVersionError",
+    "__version__",
+    "detect_format",
+    "dump",
+    "dump_record",
+    "dumps",
+    "iter_records",
+    "load",
+    "loads",
+    "parse_record",
+    "write_records",
+]
 
-if TYPE_CHECKING:
-    # Explicit imports for `_LAZY` version-neutral symbols will be added here
-    # in PRs 2-6 so static type checkers reject typos and ambiguous v1/v2 names.
-    pass
+if _TYPE_CHECKING:
+    from . import v1 as v1
+    from . import v2 as v2
+    from .blobs import BlobStore
+    from .codec import (
+        DetectedFormat,
+        EventWriter,
+        ReadLimits,
+        detect_format,
+        dump,
+        dump_record,
+        dumps,
+        iter_records,
+        load,
+        loads,
+        parse_record,
+        write_records,
+    )
+    from .errors import (
+        AtifDecodeError,
+        AtifError,
+        LimitExceededError,
+        MigrationError,
+        UnsupportedFormatError,
+        UnsupportedVersionError,
+    )
+    from .findings import Finding, Severity
 else:
 
-    def __getattr__(name: str) -> Any:
+    def __getattr__(name: str) -> _Any:
         if name in _AMBIGUOUS:
             raise ImportError(
                 f"atif.{name} was exported for ATIF v1 in atif<2 and differs between "
                 f"ATIF v1 and v2. Import atif.v1.{name} or atif.v2.{name} explicitly."
             )
         if name in _V1_ONLY:
-            warnings.warn(
+            _warnings.warn(
                 f"atif.{name} is deprecated and will be removed in a future release; "
                 f"import atif.v1.{name} instead.",
                 DeprecationWarning,
                 stacklevel=2,
             )
-            return getattr(import_module(".v1", __name__), name)
+            return getattr(_import_module(".v1", __name__), name)
+        if name in _LAZY_SUBPACKAGES:
+            module = _import_module(f".{name}", __name__)
+            globals()[name] = module
+            return module
         if name in _LAZY:
-            value = getattr(import_module(_LAZY[name], __name__), name)
+            value = getattr(_import_module(_LAZY[name], __name__), name)
             globals()[name] = value
             return value
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -72,7 +150,11 @@ else:
 
 def __dir__() -> list[str]:
     return sorted(
-        {k for k in globals() if not (k.startswith("_") and not k.startswith("__"))}
+        {
+            k
+            for k in globals()
+            if not (k.startswith("_") and not k.startswith("__")) and k not in _INTERNAL_SUBMODULES
+        }
         | set(_LAZY)
-        | {"v1"}
+        | set(_LAZY_SUBPACKAGES)
     )

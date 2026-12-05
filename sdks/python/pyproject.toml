@@ -38,7 +38,9 @@ Issues = "https://github.com/harbor-framework/atif/issues"
 
 [dependency-groups]
 dev = [
+    "jsonschema>=4.23",
     "pytest>=8.0",
+    "referencing>=0.35",
     "ruff>=0.9",
     # Pin pre-1.0 `ty` to prevent unrelated CI breaks on new releases.
     "ty==0.0.106",
