@@ -1570,7 +1570,13 @@ def test_upgrade_deduplicates_repeated_external_child_trajectory_refs() -> None:
     assert fm is not None
     assert fm.total_input_tokens == 23
     assert fm.total_output_tokens == 5
-    assert fm.total_cost_usd == pytest.approx(0.40)
+    assert fm.total_llm_calls == 3
+    # root-1's two agent steps omit metrics, so Session.final_metrics omits partial cost
+    # while worker-1 retains its complete cost and is only counted once in the session.
+    assert fm.total_cost_usd is None
+    worker_fm = doc.trajectories[1].trajectory.final_metrics
+    assert worker_fm is not None
+    assert worker_fm.total_cost_usd == pytest.approx(0.40)
 
     down_findings: list[Finding] = []
     restored = atif.downgrade_to_v1(doc, on_finding=down_findings.append)
