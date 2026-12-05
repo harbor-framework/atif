@@ -1,0 +1,102 @@
+---
+title: "Ecosystem & Integrations"
+sidebarTitle: "Ecosystem"
+description: "Agent harnesses, OpenTelemetry observability bridges, analytical data warehouses, and evaluation / RL training pipelines using ATIF."
+---
+
+Without a shared trajectory standard, every trace viewer, benchmark evaluator, observability platform, and post-training pipeline has to maintain dozens of brittle, harness-specific parsers. ATIF provides a single interchange layer connecting **agent harnesses**, **observability tooling**, **data warehouses**, and **evaluation / RL pipelines**.
+
+## Agent Harnesses
+
+ATIF originated inside **Harbor** (supporting 30+ agent harnesses across benchmarks like Terminal-Bench) and v2.0 was engineered directly from the native event streams of modern coding and general-purpose agents:
+
+| Harness | Native Capture Pattern | Key ATIF v2.0 Mappings |
+| :--- | :--- | :--- |
+| **Claude Code** | Append-only JSONL with `parentUuid` chains, multi-slice `message.id`, `compact_boundary` | Maps `Bash`, `Read`/`Edit`/`Write`/`Grep`/`Glob`, `Task`, `SendMessage`, `AskUserQuestion`, and `mcp__*` to `Action.canonical`; maps `parentUuid` rewinds to `EventBranch` and `compact_boundary` to `Step.compaction`. |
+| **OpenAI Codex CLI** | Event JSONL with `response_id`, `thread_rolled_back`, `forked_from_id` | Maps `exec_command` / `shell` / `local_shell_call`, `apply_patch` (`canonical.multi` of `file_write`/`file_move`/`file_delete`), `spawn_agent`, and `web_search_call`; maps `forked_from_id` to `parent_reason: "fork"`. |
+| **Cursor** | Streaming tool calls and workspace edits | Maps `run_terminal_cmd`, `readToolCall`, `editToolCall`, and `delete_file` to typed `shell_command` and filesystem canonical actions with unified diffs. |
+| **Gemini CLI** | Multimodal tool turns with `promptTokenCount`, `candidatesTokenCount`, and `thoughtsTokenCount` | Normalizes Gemini token counts into inclusive `input_tokens` / `output_tokens` + `reasoning_tokens`; preserves citations (`Step.citations`) and multimodal `ContentPart`s. |
+| **OpenHands** | Action/observation event stream with cumulative session token watermarks | Converts cumulative `accumulated_token_usage` into per-step deltas; maps `execute_bash`, `execute_ipython_cell`, and `str_replace_editor` to `shell_command`, `script_exec`, and `file_write`. |
+| **Harbor (Terminus 2, Mini-SWE-Agent, OpenCode, Pi, & 30+ Agents)** | Live trial logs and post-hoc trajectory exports | Dual-mode `.atif-e.jsonl` / `.atif.jsonl` capture with `com.harborframework.evaluation` verifier verdicts and lossless v1.x compatibility. |
+
+See **[Translating Native Harness Formats](/spec/v2.0/references/harness-examples)** for concrete event-by-event translation walkthroughs and **[Canonical Actions Catalog](/spec/v2.0/references/canonical-actions)** for the full cross-harness mapping matrix.
+
+---
+
+## Observability & OpenTelemetry
+
+ATIF complements runtime telemetry standards like **OpenTelemetry (OTel)** rather than competing with them:
+
+- **OpenTelemetry Bridge (`harbor-atif2otel`)**: Converts consolidated ATIF trajectories into structured OTel traces and spans (trajectory → root trace, steps → LLM spans, actions → tool execution spans) so agent runs appear natively inside existing APM and tracing backends.
+- **Native Trace Correlation**: Attach persistent OpenTelemetry `trace_id`/`span_id` correlation in `Trajectory.extensions`, `Step.extensions`, or `Action.extensions` (which survive consolidation), while transport-only metadata (such as raw log offsets or broker sequence numbers) lives in `TrajectoryEvent.extensions`.
+- **Observability Platforms**: External tracing and evaluation tools — including **Arize Phoenix**, **NVIDIA NeMo Relay**, **Langfuse**, and **Letta (`@letta-ai/trajectory`)** — integrate ATIF trajectories for debugging, prompt inspection, and cross-agent comparison.
+
+---
+
+## Analytical Data Warehouses (BigQuery, DuckDB, & Parquet)
+
+ATIF v2.0 is architected so consolidated `.atif.jsonl` documents load cleanly into columnar warehouses without fragile nested JSON parsing.
+
+The informative reference DDL in [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) defines **four core spine tables** (detailed in [Wire & Warehouse Projections](/spec/v2.0/references/projections); partitioning, clustering, retention, out-of-band extension tables, and external blob storage are left to individual deployments):
+
+| Table | Logical Key | Purpose |
+| :--- | :--- | :--- |
+| **`sessions`** | `session_id` | Cross-trajectory session summaries, optional `principal`, and native-step token/cost rollups. |
+| **`trajectories`** | `trajectory_id` | Agent/model configuration, optional `principal`, `environments[]`, transitive lineage (`ancestor_trajectory_ids`), status, structured `error`, and `final_metrics`. |
+| **`steps`** | `(trajectory_id, step_id)` | Interleaved `content[]`, `compaction`, `citations`, structured `error`, `stop_reason`, and `StepMetrics` (including `time_to_first_token_ms`, `duration_ms`). |
+| **`actions`** | `(trajectory_id, action_id)` | Colocated tool inputs, outputs, `action_index`, `errored`, structured `error`, `approval`, `executor`, `environment_name`, and typed `canonical` structs. |
+
+### Querying `.atif.jsonl` Locally with DuckDB
+
+Because `.atif.jsonl` is plain NDJSON with derived `canonical.type` discriminators, you can run cross-harness analytics directly on local files or Parquet exports in DuckDB without ETL:
+
+```sql
+-- Compare shell command failure rates across agent harnesses directly from .atif.jsonl files
+WITH records AS (
+  SELECT * FROM read_json_auto('runs/**/*.atif.jsonl', union_by_name = true)
+),
+trajs AS (
+  SELECT trajectory_id, trajectory.agent.name AS agent_name
+  FROM records
+  WHERE type = 'trajectory'
+),
+shell_actions AS (
+  SELECT
+    r.trajectory_id,
+    a.errored,
+    a.canonical.shell_command.exit_code AS exit_code
+  FROM records r, UNNEST(r.step.actions) AS t(a)
+  WHERE r.type = 'step'
+    AND a.canonical.type = 'shell_command'
+)
+SELECT
+  t.agent_name,
+  COUNT(*) AS total_shell_cmds,
+  COUNT(*) FILTER (WHERE s.errored OR s.exit_code != 0) AS failed_cmds,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE s.errored OR s.exit_code != 0) / COUNT(*), 1) AS fail_pct
+FROM shell_actions s
+JOIN trajs t USING (trajectory_id)
+GROUP BY t.agent_name
+ORDER BY total_shell_cmds DESC;
+```
+
+---
+
+## Evaluation, SFT, & Reinforcement Learning Pipelines
+
+ATIF v2.0 promotes first-class fields and namespaced `extensions` specifically for benchmark grading, Supervised Fine-Tuning (SFT), and online/offline Reinforcement Learning (RL):
+
+- **Benchmark Evaluation (namespaced `extensions`)**: Attach verifier grading metadata (such as `reward`, `correct`, `verdict`, `benchmark`, `task_id`, and rubric breakdowns under a platform namespace like `com.harborframework.evaluation`) on `Trajectory` or `Session` records — or append them after grading as standalone `"extension"` records without rewriting the trajectory file.
+- **RL Training Rollouts (`StepMetrics` + `extensions`)**: Preserve exact `prompt_token_ids`, `completion_token_ids`, and `logprobs` directly on `StepMetrics` (compatible with pipelines like **SkyRL** and GRPO/PPO/RLOO trainers), paired with framework-specific training masks and policy metadata in `extensions`.
+- **Clean SFT & Deduplicated Training Data**: Every trajectory presents a strictly linear `1..N` path while discarded rewinds and retries live on separate sibling trajectories. Filter `Step.original_trajectory_id IS NULL` to guarantee forked or candidate-merged prefix steps are never double-counted in token rollups or training batches.
+- **Canonical Resource Identifiers (`ArdUrn`)**: Catalog entities (`AgentMetadata`, `ModelMetadata`, `ToolDefinition`, `SkillDefinition`, `McpServerDefinition`, `EnvironmentDefinition`) accept optional `urn:air:<publisher>:<namespace>:<name>` identifiers aligned with [AI Catalog / Agentic Resource Discovery](https://ai-catalog.io/spec/) so datasets join cleanly across vendors.
+
+---
+
+## Agent-Accessible Specification Discovery
+
+AI coding agents building ATIF adapters or queries can discover this specification automatically via:
+
+- **Agent Skill & Docs MCP**: See [AI Agents & Skill](/ai-agents) for `npx skills add https://atif.harborframework.com`, hosted Docs MCP setup, and [`skill.md`](https://atif.harborframework.com/skill.md) (`/.well-known/skills/index.json` and `/.well-known/agent-skills/index.json`)
+- **Per-Page Markdown Mirrors**: Append `.md` to any specification or guide URL, or send `Accept: text/markdown`
+- **LLM Directory & Full Bundle**: [`/llms.txt`](https://atif.harborframework.com/llms.txt) and [`/llms-full.txt`](https://atif.harborframework.com/llms-full.txt)

@@ -1,0 +1,193 @@
+---
+title: "ATIF - Agent Trajectory Interchange Format"
+sidebarTitle: "Overview"
+description: "ATIF is an open file format that captures agent trajectories in a predictable shape so you can debug it, analyze it, score it, and train on it without writing another parser."
+---
+
+<CardGroup cols={2}>
+  <Card
+    title="Read the v2.0 specification"
+    icon="book-open"
+    href="/spec/v2.0"
+  >
+    The complete v2.0 standard: records, steps, actions, lineage, and the rules for consolidating events.
+  </Card>
+  <Card
+    title="Follow the quickstart"
+    icon="zap"
+    href="/guides/quickstart"
+  >
+    Emit your first trajectory, stream live events, and read them back.
+  </Card>
+  <Card
+    title="Give it to your agent"
+    icon="bot"
+    href="/ai-agents"
+  >
+    Discoverable agent skill, hosted Docs MCP, and raw Markdown endpoints for coding agents.
+  </Card>
+  <Card
+    title="Migrate from v1.x"
+    icon="arrow-right-left"
+    href="/guides/migrating-from-v1"
+  >
+    Upgrade path and field mappings from ATIF v1.0–v1.8 JSON to v2.0 NDJSON.
+  </Card>
+</CardGroup>
+
+Coming from v1.x? Read the [migration guide](/guides/migrating-from-v1) or browse the [v1.8 specification](/spec/v1.8).
+
+## Why a shared format?
+
+ATIF's rich semantics provide a common foundation for an ecosystem of tools across observability, analysis, evaluation, training, and more. A shared format allows tools to focus on value-added capabilities instead of re-implementing per harness parsers again and again.
+
+- **If you build agents**: ATIF's append-only streaming format makes compatibility a straightforward translation of the native events already flowing through your custom agent harness.
+- **If you run evals or RL**: Compare runs across frameworks and models on equal footing: the same steps, the same action names, the same token and cost fields.
+- **If you debug trajectories**: See what actually happened including the retries, rewinds, and subagents that most logs quietly throw away.
+
+## From live stream to rich record
+
+ATIF has a stream-friendly event format optimized for live activity that consolidates into an analysis-friendly format easy for humans or agents to understand.
+
+<CardGroup cols={3}>
+  <Card title="Stream agent activity">
+    `.atif-e.jsonl`
+
+    Your harness appends one small JSON line per event: a prompt arrives, the model replies, a tool returns. ATIF's durable append-only format survives crashes and restarts.
+  </Card>
+  <Card title="Consolidate into trajectories">
+    `events → trajectories`
+
+    A deterministic pass folds the event stream into numbered steps, collating tool calls with their results and linking together trees of subagents.
+  </Card>
+  <Card title="Query and analyze">
+    `.atif.jsonl`
+
+    The result reads easily from programmatic tools and maps one-to-one onto Protobuf and analytical SQL tables. ATIF's rich semantics enable aggregate analysis across harnesses.
+  </Card>
+</CardGroup>
+
+## Key capabilities
+
+<CardGroup cols={2}>
+  <Card
+    title="One name for the same action"
+    icon="layers"
+    href="/spec/v2.0/references/canonical-actions"
+    cta="Canonical actions catalog"
+  >
+    Claude Code calls it `Bash`. Codex calls it `exec_command`. Cursor calls it `run_terminal_cmd`. ATIF keeps the original call and adds a typed `shell_command` overlay (one of 28 canonical action kinds) so a single query covers every harness.
+  </Card>
+  <Card
+    title="Steps that keep everything in order"
+    icon="list-ordered"
+    href="/spec/v2.0#step"
+    cta="Steps and multimodal content"
+  >
+    A step holds reasoning, text, images, audio, and tool calls in the order they happened, with each action's arguments, output, timing, and approval right beside it. Oversized outputs keep a readable preview and a pointer to the full blob.
+  </Card>
+  <Card
+    title="Nothing gets thrown away"
+    icon="git-branch"
+    href="/spec/v2.0#branching-modes"
+    cta="Lineage and branching"
+  >
+    Retries, rewinds, forks, best-of-N candidates, and subagents are stored as sibling trajectories that point back to where they branched, preserving both the path the agent kept and the ones it abandoned.
+  </Card>
+  <Card
+    title="Ask questions in SQL"
+    icon="database"
+    href="/spec/v2.0/references/projections"
+    cta="Wire and warehouse projections"
+  >
+    Schemas ship as JSON Schema, Protobuf, and warehouse DDL that stay in lockstep. Load runs into BigQuery or DuckDB and query across harnesses without touching raw JSON.
+  </Card>
+</CardGroup>
+
+## One moment, three views
+
+A user asks an agent to run the auth tests. Here is that single moment as it is streamed, as it is stored, and as it is queried.
+
+<Tabs>
+  <Tab title="As it happens">
+    While the agent works, the harness appends one line per event. The first two share a `response_id`, which is how ATIF knows they belong to the same model turn.
+
+    ```jsonc session.atif-e.jsonl
+    // 18:00:02 — the model starts thinking
+    { "event_id": "ev-2", "response_id": "msg_01",
+      "step": { "source": "agent", "content": [{ "reasoning": { "text": "I'll run pytest on test_auth.py." } }] } }
+
+    // 18:00:03 — and asks to run a command
+    { "event_id": "ev-3", "response_id": "msg_01",
+      "step": { "source": "agent", "actions": [{ "action_id": "toolu_01", "name": "Bash", "arguments": { "command": "pytest test_auth.py" } }] } }
+
+    // 18:00:04 — the command finishes
+    { "event_id": "ev-4",
+      "action": { "action_id": "toolu_01", "output": [{ "text": "1 passed in 0.12s" }] } }
+    ```
+  </Tab>
+  <Tab title="Once it's stored">
+    Consolidation folds those three events into one step. The tool result now sits inside the call that produced it, next to a canonical description any harness would recognize.
+
+    ```jsonc session.atif.jsonl
+    {
+      "type": "step",
+      "trajectory_id": "traj-1",
+      "step": {
+        "step_id": 2,
+        "source": "agent",
+        "event_ids": ["ev-2", "ev-3"],                // where this step came from
+        "content": [
+          { "type": "reasoning", "reasoning": { "text": "I'll run pytest on test_auth.py." } },
+          { "type": "text", "text": "Running pytest now." },
+          { "type": "action", "action_id": "toolu_01" }
+        ],
+        "actions": [
+          {
+            "action_id": "toolu_01",
+            "name": "Bash",                            // what the harness called it
+            "arguments": { "command": "pytest test_auth.py" },
+            "output": [{ "type": "text", "text": "1 passed in 0.12s" }],
+            "canonical": {                             // what it means everywhere
+              "type": "shell_command",
+              "shell_command": { "cwd": "/workspace", "command": "pytest test_auth.py", "exit_code": 0 }
+            }
+          }
+        ],
+        "metrics": { "input_tokens": 1200, "output_tokens": 45, "cache_read_tokens": 1000 }
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="When you query it">
+    Load the same file into a warehouse and the canonical overlay becomes a column. This query works whether the run came from Claude Code, Codex, Cursor, or your own loop.
+
+    ```sql shell-failures.sql
+    -- Which agents fail the most shell commands?
+    SELECT
+      t.agent.name                                        AS agent,
+      COUNT(*)                                            AS shell_commands,
+      COUNTIF(a.canonical.shell_command.exit_code != 0)   AS failed
+    FROM actions AS a
+    JOIN trajectories AS t USING (trajectory_id)
+    WHERE a.canonical.type = 'shell_command'
+    GROUP BY agent
+    ORDER BY failed DESC;
+    ```
+  </Tab>
+</Tabs>
+
+Excerpts are trimmed for reading. See the full fixtures ([`session.atif-e.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif-e.jsonl) and [`session.atif.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif.jsonl)) or read the [ATIF v2.0 Specification](/spec/v2.0).
+
+## Machine-readable endpoints
+
+Every page on this site has a raw Markdown twin (append `.md` or send `Accept: text/markdown`), and every schema is published at a stable URL.
+
+| Resource | Endpoint | Description |
+| :--- | :--- | :--- |
+| **AI Agents & Skill** | [`/ai-agents`](/ai-agents) | Skill install command, hosted Docs MCP setup, and [`skill.md`](https://atif.harborframework.com/skill.md) indexed at `/.well-known/skills/index.json`. |
+| **LLM Index & Full Bundle** | [`/llms.txt`](https://atif.harborframework.com/llms.txt) · [`/llms-full.txt`](https://atif.harborframework.com/llms-full.txt) | Plain-text site directory and single-fetch concatenated Markdown bundle. |
+| **JSON Schema 2020-12** | [`/schema/v2.0/atif-record.schema.json`](/schema/v2.0/atif-record.schema.json) | Line-level `AtifRecord` envelope (with [`canonical-actions.schema.json`](/schema/v2.0/canonical-actions.schema.json) and [`common-defs.schema.json`](/schema/v2.0/common-defs.schema.json)). |
+| **Protocol Buffers** | [`atif.proto`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif.proto) | Canonical `proto3` wire definition (`buf lint` and `buf build` verified). |
+| **Warehouse SQL DDL** | [`warehouse.sql`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/warehouse.sql) | Informative four-table BigQuery / DuckDB structural schema (`sessions`, `trajectories`, `steps`, `actions`). |
+| **Reference Fixtures** | [`session.atif-e.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif-e.jsonl) · [`session.atif.jsonl`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/examples/session.atif.jsonl) | Streaming events fixture paired with consolidated trajectory fixture. |

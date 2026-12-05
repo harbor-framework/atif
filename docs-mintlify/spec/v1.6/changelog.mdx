@@ -1,0 +1,31 @@
+---
+title: "ATIF v1.6 Changelog"
+sidebarTitle: "v1.6 Changelog"
+description: "Release notes for ATIF v1.6: multimodal image support via ContentPartSchema and ImageSourceSchema."
+---
+
+{/* AUTO-GENERATED from spec/v1.6/CHANGELOG.md — do not edit directly. Run: node scripts/sync-mintlify.mjs */}
+
+<Info>
+  **Archived** — ATIF v1.6 is preserved verbatim for historical reference. New work should target [ATIF v1.8](/spec/v1.8).
+</Info>
+
+- **Schema Version:** `ATIF-v1.6`
+- **Release Date:** 2026-02-03
+- **Supersedes:** ATIF v1.5
+- **Provenance:** [harbor-framework/harbor#549](https://github.com/harbor-framework/harbor/pull/549) · Commit [`3e68bc8b`](https://github.com/harbor-framework/harbor/commit/3e68bc8b7390dc66e95847554088121e3fef3f99) (`docs/rfcs/0001-trajectory-format.md`)
+
+## Summary
+
+Introduces multimodal image content support in step messages and observation results using file/URL references rather than inline base64 payloads.
+
+## Changes
+
+- Added `ContentPartSchema` (`type`: `"text"` or `"image"`, conditional `text` and `source` fields) for structured multimodal content.
+- Added `ImageSourceSchema` (`media_type` in `image/jpeg`, `image/png`, `image/gif`, `image/webp`, and `path` accepting relative paths, absolute paths, or URLs; local `images/` subdirectory convention).
+- Extended `StepObject.message` and `ObservationResultSchema.content` to accept either a plain `String` or an `Array` of `ContentPart` objects.
+- Documented Harbor's `content.py` models (`ContentPart`, `ImageSource`) and `Trajectory.has_multimodal_content()` helper.
+
+## Specification
+
+Read the archival [ATIF v1.6 Specification](/spec/v1.6).

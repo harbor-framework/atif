@@ -1,0 +1,263 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "ATIF",
+  "theme": "luma",
+  "colors": {
+    "primary": "#111111",
+    "light": "#3F3F46",
+    "dark": "#F4F4F5"
+  },
+  "favicon": "/logo/favicon.svg",
+  "logo": {
+    "light": "/logo/logo-light.svg",
+    "dark": "/logo/logo-dark.svg"
+  },
+  "appearance": {
+    "default": "system"
+  },
+  "fonts": {
+    "family": "Geist"
+  },
+  "icons": {
+    "library": "lucide"
+  },
+  "background": {
+    "color": {
+      "light": "#FAFAFA",
+      "dark": "#09090B"
+    }
+  },
+  "styling": {
+    "eyebrows": "breadcrumbs",
+    "codeblocks": "system"
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "Harbor Docs",
+        "href": "https://docs.harborframework.com"
+      },
+      {
+        "type": "github",
+        "href": "https://github.com/harbor-framework/atif"
+      }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/harbor-framework/atif",
+      "discord": "https://discord.gg/QVvyhRw5UQ"
+    },
+    "links": [
+      {
+        "header": "Specification",
+        "items": [
+          {
+            "label": "ATIF v1.8",
+            "href": "/spec/v1.8"
+          },
+          {
+            "label": "Canonical Actions",
+            "href": "/spec/v2.0/references/canonical-actions"
+          },
+          {
+            "label": "Changelog",
+            "href": "/spec/changelog"
+          },
+          {
+            "label": "Conformance Suite",
+            "href": "https://github.com/harbor-framework/atif/tree/main/conformance"
+          }
+        ]
+      },
+      {
+        "header": "Machine-Readable",
+        "items": [
+          {
+            "label": "AI Agents & Skill",
+            "href": "/ai-agents"
+          },
+          {
+            "label": "llms.txt",
+            "href": "https://atif.harborframework.com/llms.txt"
+          },
+          {
+            "label": "llms-full.txt",
+            "href": "https://atif.harborframework.com/llms-full.txt"
+          },
+          {
+            "label": "JSON Schema",
+            "href": "/schema/v2.0/atif-record.schema.json"
+          }
+        ]
+      },
+      {
+        "header": "Community",
+        "items": [
+          {
+            "label": "GitHub",
+            "href": "https://github.com/harbor-framework/atif"
+          },
+          {
+            "label": "Harbor",
+            "href": "https://docs.harborframework.com"
+          },
+          {
+            "label": "Discord",
+            "href": "https://discord.gg/QVvyhRw5UQ"
+          }
+        ]
+      }
+    ]
+  },
+  "contextual": {
+    "options": [
+      "copy",
+      "view",
+      "claude",
+      "chatgpt"
+    ],
+    "display": "header"
+  },
+  "seo": {
+    "metatags": {
+      "canonical": "https://atif.harborframework.com"
+    }
+  },
+  "redirects": [
+    {
+      "source": "/spec",
+      "destination": "/spec/v1.8",
+      "permanent": false
+    },
+    {
+      "source": "/spec/v2.0/references/migration-and-extensions",
+      "destination": "/spec/v2.0/references/v1-migration",
+      "permanent": true
+    },
+    {
+      "source": "/validator",
+      "destination": "/guides/quickstart#validate-with-json-schema-2020-12",
+      "permanent": false
+    }
+  ],
+  "navigation": {
+    "global": {
+      "anchors": [
+        {
+          "anchor": "GitHub",
+          "icon": "github",
+          "href": "https://github.com/harbor-framework/atif"
+        },
+        {
+          "anchor": "Harbor Docs",
+          "icon": "book-open",
+          "href": "https://docs.harborframework.com"
+        },
+        {
+          "anchor": "Agent Skill",
+          "icon": "bot",
+          "href": "/ai-agents"
+        }
+      ]
+    },
+    "versions": [
+      {
+        "version": "v1.8",
+        "default": true,
+        "tag": "Latest",
+        "tabs": [
+          {
+            "tab": "Docs",
+            "groups": [
+              {
+                "group": "Getting started",
+                "pages": [
+                  "index",
+                  "guides/quickstart",
+                  "guides/migrating-from-v1",
+                  "guides/sdks-and-tooling",
+                  "guides/ecosystem",
+                  "guides/governance",
+                  "ai-agents"
+                ]
+              },
+              {
+                "group": "Specification (v1.8)",
+                "pages": [
+                  "spec/v1.8/index",
+                  "spec/v1.8/changelog"
+                ]
+              },
+              {
+                "group": "Archived specifications",
+                "pages": [
+                  "spec/v1.7/index",
+                  "spec/v1.6/index",
+                  "spec/v1.5/index",
+                  "spec/v1.4/index",
+                  "spec/v1.3/index",
+                  "spec/v1.2/index",
+                  "spec/v1.1/index",
+                  "spec/v1.0/index"
+                ]
+              }
+            ]
+          },
+          {
+            "tab": "Changelog",
+            "groups": [
+              {
+                "group": "Releases",
+                "pages": [
+                  "spec/changelog",
+                  "spec/v1.8/changelog"
+                ]
+              },
+              {
+                "group": "Archived changelogs",
+                "pages": [
+                  "spec/v1.7/changelog",
+                  "spec/v1.6/changelog",
+                  "spec/v1.5/changelog",
+                  "spec/v1.4/changelog",
+                  "spec/v1.3/changelog",
+                  "spec/v1.2/changelog",
+                  "spec/v1.1/changelog",
+                  "spec/v1.0/changelog"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "version": "v2.0",
+        "tag": "Draft",
+        "tabs": [
+          {
+            "tab": "Docs",
+            "groups": [
+              {
+                "group": "Working Draft (v2.0)",
+                "pages": [
+                  "spec/v2.0/index",
+                  "spec/v2.0/changelog"
+                ]
+              },
+              {
+                "group": "v2.0 References",
+                "pages": [
+                  "spec/v2.0/references/canonical-actions",
+                  "spec/v2.0/references/projections",
+                  "spec/v2.0/references/harness-examples",
+                  "spec/v2.0/references/v1-migration"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

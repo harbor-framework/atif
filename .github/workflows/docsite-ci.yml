@@ -1,0 +1,51 @@
+name: Docs Site CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs-mintlify/**"
+      - "spec/**"
+      - "scripts/sync-mintlify.mjs"
+      - ".github/workflows/docsite-ci.yml"
+  pull_request:
+    paths:
+      - "docs-mintlify/**"
+      - "spec/**"
+      - "scripts/sync-mintlify.mjs"
+      - ".github/workflows/docsite-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docsite-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Verify Mintlify Docs Site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: scripts/package-lock.json
+
+      - name: Verify docs-mintlify is in sync with spec/
+        working-directory: scripts
+        run: |
+          npm ci
+          node sync-mintlify.mjs --check
+
+      - name: Validate Mintlify config, MDX, and links
+        working-directory: docs-mintlify
+        run: |
+          npx --yes mint@4.3.107 validate
+          npx --yes mint@4.3.107 broken-links

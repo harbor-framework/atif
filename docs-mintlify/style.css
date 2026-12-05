@@ -1,0 +1,125 @@
+@import url("https://fonts.googleapis.com/css2?family=Google+Sans+Code:ital,wght@0,300..800;1,300..800&display=swap");
+
+code,
+kbd,
+pre,
+samp,
+code-block {
+  font-family: "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
+}
+
+/* Widen Luma's main content column on larger monitors while preserving centered
+   alignment and clearance from the 14rem left sidebar and 18rem right TOC. */
+@media (min-width: 90rem) {
+  :root {
+    --content-width: 50rem; /* 800px inner (vs 40.5rem / 648px default) */
+  }
+}
+
+@media (min-width: 100rem) {
+  :root {
+    --content-width: 58rem; /* 928px inner */
+  }
+}
+
+@media (min-width: 120rem) {
+  :root {
+    --content-width: 64rem; /* 1024px inner */
+  }
+}
+
+/* Soft-wrap JSONL code blocks so single-line NDJSON records stay readable
+   without horizontal scrolling, with subtle dividers separating each record. */
+[data-component-part="scroll-area-content"]:has(code[language="jsonl"]) {
+  min-width: 0 !important;
+  width: 100% !important;
+}
+
+div:has(> pre > code[language="jsonl"]),
+pre:has(> code[language="jsonl"]) {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+pre > code[language="jsonl"] {
+  display: flex !important;
+  flex-direction: column;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+}
+
+pre > code[language="jsonl"] > .line {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding-block: 0.35rem;
+  border-bottom: 1px solid rgb(0 0 0 / 7%);
+}
+
+pre > code[language="jsonl"] > .line:first-child {
+  padding-top: 0;
+}
+
+pre > code[language="jsonl"] > .line:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.dark pre > code[language="jsonl"] > .line {
+  border-bottom-color: rgb(255 255 255 / 8%);
+}
+
+/* Override Mintlify Luma's default `[&_td]:min-w-[150px]`, which forces narrow
+   metadata columns (Status, Date, Breaking?) to hoard 150px each and pushes the
+   final Highlights/Description column off the right edge of the hidden-scrollbar
+   scroll area. */
+[data-component-part="scroll-area-viewport"]:has(table) {
+  overflow-x: auto !important;
+}
+
+[data-component-part="scroll-area-content"]:has(table) {
+  min-width: 100% !important;
+  max-width: 100% !important;
+}
+
+[data-component-part="scroll-area-content"] > div:has(> table) {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: auto;
+}
+
+table {
+  width: 100% !important;
+  min-width: 0 !important;
+  table-layout: auto;
+}
+
+table th,
+table td {
+  min-width: 0 !important;
+  vertical-align: top;
+}
+
+/* On compact tables (up to 4 columns), give narrow cells enough room so short
+   values like ISO dates (2026-11-25) and version links stay on one line. */
+table:not(:has(th:nth-child(5))) td:not(:last-child) {
+  min-width: 6.75rem !important;
+}
+
+table th:not(:last-child),
+table td:not(:last-child) {
+  padding-right: 1rem;
+}
+
+table td code,
+table td a {
+  overflow-wrap: break-word;
+}
