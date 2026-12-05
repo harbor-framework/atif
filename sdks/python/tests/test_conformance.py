@@ -1,4 +1,4 @@
-"""Unified folder-per-case conformance runner for ``atif.validate()``."""
+"""Unified folder-per-case conformance runner for ``atif.validate()`` and ``atif.hydrate()``."""
 
 from __future__ import annotations
 
@@ -12,6 +12,14 @@ import pytest
 
 import atif
 from atif.findings import Severity, has_errors
+from atif.v2.documents import AtifTrajectoriesDocument
+from tests.v2._conformance import (
+    OPAQUE_OBJECT_KEYS,
+    assert_trajectories_semantically_equal,
+    optional_session_ids_for_trajectories_input,
+    parse_ndjson,
+    semantic_value_equal,
+)
 
 ValidationKind = Literal["v1_trajectory", "v2_events", "v2_trajectories"]
 
@@ -32,6 +40,21 @@ _VALIDATION_KINDS: frozenset[ValidationKind] = frozenset(
     {"v1_trajectory", "v2_events", "v2_trajectories"}
 )
 _NEWER_V2_MINOR_RE = re.compile(r"^ATIF-v2\.([1-9][0-9]*)\Z", re.ASCII)
+_OPAQUE_OBJECT_KEYS = OPAQUE_OBJECT_KEYS
+
+
+def json_equal(
+    left: Any,
+    right: Any,
+    *,
+    absent_equals_empty_list: bool = False,
+) -> bool:
+    """Compare parsed JSON values using the shared semantic conformance comparator."""
+    return semantic_value_equal(
+        left,
+        right,
+        absent_equals_empty_list=absent_equals_empty_list,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +71,14 @@ class _ConsolidationCase:
     case_id: str
     input_path: Path
     expected_path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class _HydrationCase:
+    case_id: str
+    input_path: Path
+    expected_path: Path
+    recompute: bool
 
 
 def _read_case_rules(case_dir: Path) -> tuple[str, ...]:
@@ -101,6 +132,37 @@ def _load_consolidation_cases() -> list[_ConsolidationCase]:
     return cases
 
 
+def _load_hydration_cases() -> list[_HydrationCase]:
+    if not RULES_PATH.is_file():
+        return []
+    suite_dir = CONFORMANCE_DIR / "v2" / "hydration"
+    if not suite_dir.is_dir():
+        return []
+    cases: list[_HydrationCase] = []
+    for entry in sorted(suite_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        case_json = entry / "case.json"
+        recompute = False
+        if case_json.is_file():
+            meta: dict[str, Any] = json.loads(case_json.read_text(encoding="utf-8"))
+            raw_recompute = meta.get("recompute", False)
+            if type(raw_recompute) is not bool:
+                raise AssertionError(
+                    f"v2/hydration/{entry.name}: recompute must be bool, got {raw_recompute!r}"
+                )
+            recompute = raw_recompute
+        cases.append(
+            _HydrationCase(
+                case_id=f"v2/hydration/{entry.name}",
+                input_path=entry / "input.atif.jsonl",
+                expected_path=entry / "expected.atif.jsonl",
+                recompute=recompute,
+            )
+        )
+    return cases
+
+
 def _is_newer_v2_minor_fixture(fixture_path: Path) -> bool:
     for line in fixture_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -122,6 +184,7 @@ def _is_newer_v2_minor_fixture(fixture_path: Path) -> bool:
 
 _VALIDATION_CASES = _load_validation_cases()
 _CONSOLIDATION_CASES = _load_consolidation_cases()
+_HYDRATION_CASES = _load_hydration_cases()
 
 
 @pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
@@ -133,6 +196,7 @@ def test_conformance_covers_all_validation_kinds_and_rules() -> None:
     kinds_present = {case.kind for case in _VALIDATION_CASES}
     assert kinds_present == _VALIDATION_KINDS
     assert len(_CONSOLIDATION_CASES) == 3
+    assert _HYDRATION_CASES
 
     covered_rule_ids: set[str] = set()
     for case in _VALIDATION_CASES:
@@ -178,7 +242,13 @@ def test_conformance_validation_vector(case: _ValidationCase) -> None:
                     f"{case.case_id} (format={fmt_override!r}): expected INFO-only findings on "
                     f"ATIF-v2.x (x > 0), got {findings}"
                 )
-            elif not expected_rule_ids:
+            if expected_rule_ids:
+                unexpected_ids = {f.rule_id for f in findings} - expected_rule_ids
+                assert not unexpected_ids, (
+                    f"{case.case_id} (format={fmt_override!r}): unexpected findings outside "
+                    f"{sorted(expected_rule_ids)}: {sorted(unexpected_ids)}; findings={findings}"
+                )
+            elif not is_newer_minor:
                 assert findings == [], (
                     f"{case.case_id} (format={fmt_override!r}): unexpected findings on valid "
                     f"fixture: {findings}"
@@ -194,6 +264,62 @@ def test_conformance_consolidation_pairs_are_schema_valid(case: _ConsolidationCa
 
     out_findings = atif.validate(case.expected_path, format="v2_trajectories")
     assert out_findings == [], f"{case.case_id} expected: {out_findings}"
+
+
+def test_json_equal_comparator_contract() -> None:
+    """Verify key-order insensitivity, ``bool != int``, numeric equality, and empty-array rules."""
+    assert json_equal({"a": 1, "b": 2}, {"b": 2.0, "a": 1})
+    assert not json_equal({"errored": True, "exit_code": 0}, {"errored": 1, "exit_code": False})
+    assert not json_equal([1, 2], [2, 1])
+    assert json_equal(
+        {"ancestor_trajectory_ids": []},
+        {},
+        absent_equals_empty_list=True,
+    )
+    assert not json_equal(
+        {"ancestor_trajectory_ids": []},
+        {},
+        absent_equals_empty_list=False,
+    )
+    # Opaque JSON objects never collapse absent keys with empty lists.
+    for opaque_key in sorted(_OPAQUE_OBJECT_KEYS):
+        assert not json_equal(
+            {opaque_key: {"items": []}},
+            {opaque_key: {}},
+            absent_equals_empty_list=True,
+        ), opaque_key
+
+
+@pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
+@pytest.mark.parametrize("case", _HYDRATION_CASES, ids=lambda c: c.case_id)
+def test_conformance_hydration_vector(case: _HydrationCase) -> None:
+    """Every v2/hydration golden validates cleanly, matches expected JSON, and is idempotent."""
+    in_findings = atif.validate(case.input_path, format="v2_trajectories")
+    assert in_findings == [], f"{case.case_id} input: {in_findings}"
+
+    out_findings = atif.validate(case.expected_path, format="v2_trajectories")
+    assert out_findings == [], f"{case.case_id} expected: {out_findings}"
+
+    doc = atif.load(case.input_path, format="v2_trajectories")
+    assert isinstance(doc, AtifTrajectoriesDocument)
+
+    hydrated = atif.hydrate(doc, recompute=case.recompute)
+    actual_bytes = atif.dumps(hydrated)
+    assert atif.validate_bytes(actual_bytes, format="v2_trajectories") == []
+
+    input_lines = parse_ndjson(case.input_path.read_text(encoding="utf-8"))
+    actual_lines = parse_ndjson(actual_bytes)
+    expected_lines = parse_ndjson(case.expected_path.read_text(encoding="utf-8"))
+    opt_sessions = optional_session_ids_for_trajectories_input(input_lines, expected_lines)
+    assert_trajectories_semantically_equal(
+        actual_lines,
+        expected_lines,
+        label=case.case_id,
+        optional_session_ids=opt_sessions,
+    )
+
+    rehydrated = atif.hydrate(hydrated, recompute=case.recompute)
+    assert atif.dumps(rehydrated) == actual_bytes, f"{case.case_id} not idempotent"
 
 
 @pytest.mark.skipif(not EXAMPLES_DIR.is_dir(), reason="spec/v2.0/examples absent outside checkout")

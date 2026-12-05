@@ -12,22 +12,23 @@ This directory contains the language-agnostic conformance test suite for the **A
     - `summary`: Non-empty string describing the rule condition.
 - **Folder-per-case layout (`<suite>/<case>/`)**:
   - Case directory names match `^[a-z0-9][a-z0-9._-]*$` and are sorted deterministically in ASCII order.
-  - Canonical case IDs are the directory path relative to `conformance/` (for example, `v1/valid/minimal-v1.0`, `v2/consolidation/basic-session`, or `v2/reader/truncated-final-line`).
+  - Canonical case IDs are the directory path relative to `conformance/` (for example, `v1/valid/minimal-v1.0`, `v2/consolidation/basic-session`, `v2/hydration/basic-structural-and-metrics`, or `v2/reader/truncated-final-line`).
   - Required fixture files per case directory:
-    - `input.<ext>` — `input.json` for `v1/{valid,invalid}/`, `input.atif-e.jsonl` for `v2/events/{valid,invalid}/` and `v2/consolidation/`, and `input.atif.jsonl` for `v2/trajectories/{valid,invalid}/`.
-    - `expected.atif.jsonl` — golden consolidated output for `v2/consolidation/<case>/`.
+    - `input.<ext>` — `input.json` for `v1/{valid,invalid}/`, `input.atif-e.jsonl` for `v2/events/{valid,invalid}/` and `v2/consolidation/`, and `input.atif.jsonl` for `v2/trajectories/{valid,invalid}/` and `v2/hydration/`.
+    - `expected.atif.jsonl` — golden consolidated output for `v2/consolidation/<case>/` and golden hydrated output for `v2/hydration/<case>/`.
     - Matching `input.atif-e.jsonl` + `expected.atif-e.jsonl` **or** `input.atif.jsonl` + `expected.atif.jsonl` — golden lenient-reader input and re-emitted output pair for `v2/reader/<case>/`.
   - Optional metadata files per case directory (note: `case.json` with non-empty `rules` is required on invalid validation cases):
     - `case.json` — JSON object with allowed keys:
       - `description`: Optional non-empty string summarizing the invariant exercised.
-      - `rules`: Optional array of unique rule slugs registered in `rules.json` (required and non-empty on invalid validation cases). Allowed categories per suite:
+      - `rules`: Optional array of unique rule slugs registered in `rules.json` (required and non-empty on invalid validation cases; disallowed on `v2/hydration/<case>/` since hydration emits no rule diagnostics). Allowed categories per suite:
         - `v1/*`: `category: "v1"` or slug in `{"invalid-document-framing", "invalid-json"}`.
         - `v2/events/*` and `v2/trajectories/*`: `category` in `{"framing", "identity", "ordering", "semantics"}`.
         - `v2/reader/*`: `category: "reader"`.
         - `v2/consolidation/*`: `category: "consolidation"`.
         - Validation runners check **subset** semantics (`set(rules) <= {f.rule_id for f in findings}`) rather than exact ordered equality so cascading or secondary findings do not create brittle cross-SDK mismatches.
+      - `recompute`: Optional boolean allowed **only** on `v2/hydration/<case>/` (rejected on all other suites; defaults to `false`). Controls both `Trajectory.{status, start_time, end_time, final_metrics}` and `Session.{start_time, end_time, final_metrics}`. When `false`, existing values are preserved while structural fields are recomputed; when `true`, those summary/rollup fields are overwritten from serialized steps/actions (native steps only for `Session`), still preserving existing explicit `start_time`, `end_time`, and `final_metrics` when no timestamps or metric-bearing steps/actions exist to derive replacements from.
       - `allow_unknown_meta_fields`: Optional boolean allowed **only** on `v2/reader/<case>/` (rejected on all other suites), indicating that `expected.*` retains an unknown forward-compatible field on line-1 `meta`.
-      - Omitting `case.json` (on valid/golden cases) uses defaults (no expected rules, and `allow_unknown_meta_fields: false` on `v2/reader/` cases).
+      - Omitting `case.json` (on valid/golden cases) uses defaults (no expected rules, `recompute: false` on `v2/hydration/` cases, and `allow_unknown_meta_fields: false` on `v2/reader/` cases).
     - `NOTES.md` — optional human-readable background notes for complex cases.
   - Unexpected loose files, subdirectories, or symlinks anywhere under `conformance/` are rejected by `scripts/validate-spec.mjs`.
 - **Duplicate JSON object keys**: Conformance fixtures and validators follow RFC 8259 / ECMA-262 **last-key-wins** semantics when duplicate keys appear in a JSON object (matching `ajv` / `JSON.parse` and Python's `json.loads`).
@@ -42,12 +43,36 @@ This directory contains the language-agnostic conformance test suite for the **A
   1. `basic-session`: Reference end-to-end session with a cancelled retry (`traj-1#retry-1`)
   2. `branching-rewind`: Explicit standalone `EventBranch` rollback (`reason: "rewind"`) producing Delta child lineage (`traj-rw#rewind-1`)
   3. `parallel-tools-out-of-order`: Parallel tool calls completing out of order with zero phantom branches
+- **`v2/hydration/<case>/`** (`input.atif.jsonl` → `expected.atif.jsonl`): Standalone Phase 3 hydration golden pairs (9 cases, decoupled from stream consolidation) verifying idempotent structural derivation, `recompute: false` vs. `recompute: true` semantics on both `Trajectory` and `Session` (including preserving explicit timestamps and `final_metrics` when nothing can be derived), non-renumbering of non-1-based `step_id`s, multi-level Delta chains & chronological `child_trajectory_ids` tie-breaking, multi-level lineage trees & native-only `Session.final_metrics`, external-parent preservation, nested `CanonicalMultiAction` + orthogonal `mcp` + compaction step-range resolution, and all-or-nothing `total_cost_usd` / uniform `cost_source` / `Action.metrics` / `GranularTokenUsage` rollups:
+  1. `basic-structural-and-metrics`
+  2. `cost-and-action-metrics`
+  3. `delta-chain-and-child-order`
+  4. `missing-external-parent`
+  5. `nested-multi-and-compaction`
+  6. `preserve-existing` (`recompute: false`, default)
+  7. `recompute-overwrite` (`recompute: true`)
+  8. `session-recompute-overwrite` (`recompute: true`)
+  9. `tree-and-native-session-metrics`
 - **`v2/reader/<case>/`** (`input.atif-e.jsonl` → `expected.atif-e.jsonl` or `input.atif.jsonl` → `expected.atif.jsonl`): Golden lenient-reader pairs (5 cases) exercising Universal Reader Requirements and crash-tolerant `events` ingestion:
   1. `headerless-events`: Headerless `events` stream whose line 1 has `type: "event"`, synthesizing a canonical `meta` header on re-emission (`reader-headerless-stream`)
   2. `protojson-ints`: `protojson` decimal-string integer fields (and token ID arrays) coerced and re-emitted as canonical JSON numbers (no findings)
   3. `repeated-meta`: Repeated compatible `type: "meta"` records from concatenated shards (`reader-repeated-meta`)
   4. `truncated-final-line`: Unterminated, unparseable final line ignored in crash-tolerant `events` ingestion (`reader-truncated-tail`)
   5. `unknown-record-and-meta-field`: Unrecognized record `type: "future_checkpoint"` skipped (`reader-skipped-unknown-record`) while preserving unknown `DocumentMeta` fields (`allow_unknown_meta_fields: true`)
+
+## Semantic Conformance Comparator Contract
+
+Golden `trajectories` pair runners (`v2/consolidation/`, `v2/hydration/`) compare parsed NDJSON documents semantically rather than by brittle raw bytes or global line order:
+
+1. **Wire-ordering invariants**: Verify line 1 is `type: "meta"`, `session` precedes all `trajectory` records for the same `session_id`, every `trajectory` precedes its `step` records, every Delta child (`parent_steps_excluded: true`) follows its `parent_trajectory_id` in the same file, and `step_id` values per trajectory are strictly contiguous and ascending.
+2. **Identity-keyed record matching**: Match `session` records by `session_id`, `trajectory` records by `trajectory_id`, `step` records by `(trajectory_id, step_id)`, and `extension` records in input order per `extension.namespace` (allowing valid wire-order variations such as interleaved steps or reordered independent trajectories). Object key order is ignored.
+3. **Invariant-based `meta.manifest` comparison**: When `meta.manifest` is present, verify every manifest entry references an existing body `session` or `trajectory`, every field present on a manifest entry agrees with the authoritative body record under the same semantic comparator, and large catalogs (`system_instructions`, `tools`, `skills`, `mcp_servers`, `subagents`) are omitted — do not pin a single fixed subset of preview fields.
+4. **Optional `SessionRecord` handling**: When the input document contains no explicit `session` record (or, in consolidation, no `{ session }` patch event) for a `session_id`, omitting a synthesized `SessionRecord` is valid; if emitted, its fields must match `expected`.
+5. **Numbers & float tolerance**: `bool` is strictly distinct from numbers (`true != 1`, `false != 0`); integers compare with exact equality; floating-point numbers (and mixed `int`/`float`) compare within `rel_tol=1e-9, abs_tol=1e-12` (so cross-language summation order or ULP differences do not cause false failures).
+6. **Parsed UTC-instant timestamps**: RFC 3339 `Timestamp` fields (`start_time`, `end_time`, `timestamp`, `decision_time`, `expire_time`, and `create_time` unless ignored on dynamic consolidation) compare by parsed UTC instant (supporting fractional-second normalization, offsets, `Z`, and UTC leap seconds).
+7. **Optional empty arrays**: Absent optional array fields compare equal to `[]` so `protojson`-based SDKs match canonical emitters that serialize `ancestor_trajectory_ids: []` on root trajectories. This relaxation MUST NOT apply inside opaque `JsonObject` / `Extensions` subtrees keyed by: `annotations`, `arguments`, `data`, `extensions`, `headers`, `input_schema`, `output_schema`, `parameters`, `requested_schema`.
+
+Lenient-reader pairs (`v2/reader/`) compare parsed JSON records line-by-line preserving exact line sequence, key presence, and exact timestamp strings (`bool != int`).
 
 ## Canonical Validation & Diagnostic Rule Slugs
 
@@ -137,4 +162,4 @@ From the repository root:
 (cd scripts && npm ci && node validate-spec.mjs)
 ```
 
-Implementations of the Three-Phase Stream Consolidation Algorithm should additionally iterate over every case directory under `conformance/v2/consolidation/<case>/`, consolidate `input.atif-e.jsonl`, and assert deep equality against `expected.atif.jsonl` (ignoring `meta.create_time`). Lenient-reader implementations should iterate over `conformance/v2/reader/<case>/`, load `input.*`, assert emitted finding rule slugs match `case.json` `rules` (`[]` when omitted), and assert canonical re-emission matches `expected.*`.
+Implementations of the Three-Phase Stream Consolidation Algorithm should additionally iterate over every case directory under `conformance/v2/consolidation/<case>/`, consolidate `input.atif-e.jsonl`, and assert semantic equivalence against `expected.atif.jsonl` (ignoring `meta.create_time`). Hydration implementations should iterate over every case directory under `conformance/v2/hydration/<case>/`, hydrate `input.atif.jsonl` using `recompute` from `case.json` (`false` when omitted), assert semantic equivalence against `expected.atif.jsonl`, and verify idempotence. Lenient-reader implementations should iterate over `conformance/v2/reader/<case>/`, load `input.*`, assert emitted finding rule slugs match `case.json` `rules` (`[]` when omitted), and assert canonical re-emission matches `expected.*`.

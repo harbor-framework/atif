@@ -1,0 +1,4 @@
+{
+  "description": "With recompute=true, overwrites stale status, start_time, end_time, and final_metrics from steps while preserving non-1-based step_ids (3..4).",
+  "recompute": true
+}

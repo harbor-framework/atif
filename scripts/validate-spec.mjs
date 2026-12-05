@@ -12,7 +12,8 @@
  * 5. Conformance suite under conformance/: rules.json registry, strict tree hygiene,
  *    optional case.json metadata, and every discovered folder-per-case fixture
  *    (v1/valid, v1/invalid, v2/events/{valid,invalid}, v2/trajectories/{valid,invalid},
- *    v2/consolidation input + expected pairs, and v2/reader expected fixtures).
+ *    v2/consolidation input + expected pairs, v2/hydration input + expected pairs, and
+ *    v2/reader expected fixtures).
  */
 
 import fs from 'node:fs';
@@ -2212,6 +2213,7 @@ const CONFORMANCE_RULE_CATEGORIES = new Set([
 ]);
 const CONFORMANCE_RULE_SEVERITIES = new Set(['ERROR', 'WARNING', 'INFO']);
 const CONFORMANCE_CASE_META_KEYS = new Set(['description', 'rules']);
+const CONFORMANCE_HYDRATION_CASE_META_KEYS = new Set(['description', 'recompute']);
 const CONFORMANCE_READER_CASE_META_KEYS = new Set([
   'description',
   'rules',
@@ -2288,6 +2290,14 @@ const CONFORMANCE_SUITES = [
     inputFile: 'input.atif-e.jsonl',
     expectedFile: 'expected.atif.jsonl',
     allowedRuleCategories: CONFORMANCE_CONSOLIDATION_RULE_CATEGORIES,
+  },
+  {
+    relDir: 'v2/hydration',
+    kind: 'v2_hydration',
+    expectValid: true,
+    inputFile: 'input.atif.jsonl',
+    expectedFile: 'expected.atif.jsonl',
+    allowedRuleCategories: null,
   },
   {
     relDir: 'v2/reader',
@@ -2467,6 +2477,8 @@ function validateConformanceRules(conformanceDir) {
 function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
   const {
     allowUnknownMetaFieldsKey = false,
+    allowRecomputeKey = false,
+    allowRulesKey = true,
     allowedRuleCategories = null,
     allowedRuleSlugs = null,
     requireNonEmptyRules = false,
@@ -2487,7 +2499,9 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
 
   const allowedKeys = allowUnknownMetaFieldsKey
     ? CONFORMANCE_READER_CASE_META_KEYS
-    : CONFORMANCE_CASE_META_KEYS;
+    : allowRecomputeKey
+      ? CONFORMANCE_HYDRATION_CASE_META_KEYS
+      : CONFORMANCE_CASE_META_KEYS;
   const errs = [];
   for (const key of Object.keys(meta)) {
     if (!allowedKeys.has(key)) {
@@ -2504,7 +2518,12 @@ function validateCaseMetadata(caseJsonPath, caseId, knownRules, options = {}) {
       errs.push('allow_unknown_meta_fields must be a boolean');
     }
   }
-  if (Object.hasOwn(meta, 'rules')) {
+  if (allowRecomputeKey && Object.hasOwn(meta, 'recompute')) {
+    if (typeof meta.recompute !== 'boolean') {
+      errs.push('recompute must be a boolean');
+    }
+  }
+  if (allowRulesKey && Object.hasOwn(meta, 'rules')) {
     if (!Array.isArray(meta.rules)) {
       errs.push('rules must be an array of rule slugs');
     } else {
@@ -2574,7 +2593,7 @@ function validateConformance(v2) {
         path.join(conformanceDir, 'v2'),
         'conformance/v2/',
         [],
-        ['events', 'trajectories', 'consolidation', 'reader']
+        ['events', 'trajectories', 'consolidation', 'hydration', 'reader']
       )
     : null;
   const v2EventsDirs = v2Dirs?.has('events')
@@ -2602,6 +2621,7 @@ function validateConformance(v2) {
   if (v2TrajDirs?.has('valid')) verifiedSuiteRelDirs.add('v2/trajectories/valid');
   if (v2TrajDirs?.has('invalid')) verifiedSuiteRelDirs.add('v2/trajectories/invalid');
   if (v2Dirs?.has('consolidation')) verifiedSuiteRelDirs.add('v2/consolidation');
+  if (v2Dirs?.has('hydration')) verifiedSuiteRelDirs.add('v2/hydration');
   if (v2Dirs?.has('reader')) verifiedSuiteRelDirs.add('v2/reader');
 
   for (const suite of CONFORMANCE_SUITES) {
@@ -2641,6 +2661,7 @@ function validateConformance(v2) {
     }
 
     const isReaderSuite = suite.kind === 'v2_reader';
+    const isHydrationSuite = suite.kind === 'v2_hydration';
     const requiredFiles = isReaderSuite
       ? []
       : suite.expectedFile
@@ -2726,6 +2747,8 @@ function validateConformance(v2) {
       if (seenFiles.has('case.json')) {
         caseMeta = validateCaseMetadata(path.join(caseDir, 'case.json'), caseId, knownRules, {
           allowUnknownMetaFieldsKey: isReaderSuite,
+          allowRecomputeKey: isHydrationSuite,
+          allowRulesKey: !isHydrationSuite,
           allowedRuleCategories: suite.allowedRuleCategories,
           allowedRuleSlugs: suite.allowedRuleSlugs ?? null,
           requireNonEmptyRules: !suite.expectValid,
@@ -2823,6 +2846,35 @@ function validateConformance(v2) {
           recordFail(
             label,
             `Invalid consolidation expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
+          );
+        } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_hydration') {
+        const inputErrs = validateV2Document(
+          fs.readFileSync(inputPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'trajectories'
+        );
+        if (inputErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid hydration input (${caseId}/${suite.inputFile}): ${inputErrs.join(' | ')}`
+          );
+          continue;
+        }
+        const expectedPath = path.join(caseDir, suite.expectedFile);
+        const expErrs = validateV2Document(
+          fs.readFileSync(expectedPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'trajectories'
+        );
+        if (expErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid hydration expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
           );
         } else {
           recordPass();

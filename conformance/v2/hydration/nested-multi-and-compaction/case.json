@@ -1,0 +1,3 @@
+{
+  "description": "Preserves schema-valid multimodal ContentPart variants and nested CanonicalMultiAction trees (with orthogonal mcp and standalone mcp_tool) while deriving CompactionInfo step_id_start/step_id_end from step and action event_ids and preserving unresolvable bounds."
+}

@@ -23,6 +23,7 @@ _LAZY: dict[str, str] = {
     "ReadLimits": ".codec",
     "Rule": ".validation",
     "Severity": ".findings",
+    "TreeIndex": ".hydration",
     "UnsupportedFormatError": ".errors",
     "UnsupportedVersionError": ".errors",
     "ValidationContext": ".validation",
@@ -32,6 +33,8 @@ _LAZY: dict[str, str] = {
     "dump": ".codec",
     "dump_record": ".codec",
     "dumps": ".codec",
+    "hydrate": ".hydration",
+    "hydrate_trajectory": ".hydration",
     "iter_records": ".codec",
     "load": ".codec",
     "loads": ".codec",
@@ -88,6 +91,7 @@ __all__ = [
     "Rule",
     "SCHEMA_VERSION",
     "Severity",
+    "TreeIndex",
     "UnsupportedFormatError",
     "UnsupportedVersionError",
     "ValidationContext",
@@ -98,6 +102,8 @@ __all__ = [
     "dump",
     "dump_record",
     "dumps",
+    "hydrate",
+    "hydrate_trajectory",
     "iter_records",
     "load",
     "loads",
@@ -135,6 +141,7 @@ if _TYPE_CHECKING:
         UnsupportedVersionError,
     )
     from .findings import Finding, Severity
+    from .hydration import TreeIndex, hydrate, hydrate_trajectory
     from .validation import (
         Rule,
         ValidationContext,
