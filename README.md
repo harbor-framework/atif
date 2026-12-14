@@ -1,5 +1,7 @@
 # Agent Trajectory Interchange Format (ATIF)
 
+[![PyPI stable](https://img.shields.io/pypi/v/atif?label=PyPI%20stable)](https://pypi.org/project/atif/) · [Try 2.0.0rc1 on PyPI](https://pypi.org/project/atif/2.0.0rc1/)
+
 **ATIF** is an open, vendor-neutral standard for recording, streaming, exchanging, evaluating, and analyzing AI agent trajectories.
 
 Born out of the [Harbor](https://github.com/harbor-framework/harbor) benchmarking ecosystem and developed with the broader agent tooling community, ATIF v2.0 defines a single unified, dual-mode NDJSON format that serves both **real-time harness event streaming** (`.atif-e.jsonl`) and **consolidated analytical trajectories** (`.atif.jsonl`), backed by canonical Protobuf, BigQuery/DuckDB SQL, and JSON Schema 2020-12 definitions.
