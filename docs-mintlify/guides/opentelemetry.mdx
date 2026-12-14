@@ -6,7 +6,7 @@ description: "How ATIF and OpenTelemetry complement each other: live instrumenta
 
 Teams already instrumenting agents with [OpenTelemetry (OTel)](https://opentelemetry.io) often ask why another format exists. The short answer: **ATIF and OpenTelemetry do different jobs, complement each other, and can be used together.**
 
-OpenTelemetry is the **live instrumentation and telemetry wire standard** (OTLP spans, logs, and metrics) built for runtime observability, alerting, latency, and cost monitoring. ATIF is the **durable storage and interchange format** with a semantic data model built for offline analysis, evaluation, debugging, replay, SQL warehousing, and model training.
+OpenTelemetry is the **live instrumentation and telemetry wire standard** (OTLP spans, logs, and metrics) built for runtime observability — distributed tracing, structured events/logs, latency/cost metrics, and alerting. ATIF is the **durable storage and interchange format** with a semantic data model built for offline analysis, evaluation, debugging, replay, SQL warehousing, and model training.
 
 ATIF v2.0 ([working draft](/spec/v2.0)) also includes an append-only `.atif-e.jsonl` event log. That stream is a crash-tolerant capture log designed for deterministic consolidation into `.atif.jsonl`, not a replacement for OTLP as a runtime monitoring transport.
 
@@ -16,7 +16,7 @@ ATIF v2.0 ([working draft](/spec/v2.0)) also includes an append-only `.atif-e.js
 | :--- | :--- | :--- |
 | **Primary role** | Live instrumentation and telemetry wire protocol (OTLP) | Portable trajectory storage and interchange format |
 | **Core unit** | Individual operational signals (spans, logs/events, metrics) | Complete agent runs (`Session`, `Trajectory`, `Step`, `Action`) |
-| **Optimized for** | Real-time production monitoring, latency, error rates, and alerts | Offline evaluation, trajectory replay, cross-harness SQL analytics, and supervised fine-tuning or RL training |
+| **Optimized for** | Distributed tracing, structured event/log telemetry, latency and error metrics, and real-time alerts | Offline evaluation, trajectory replay, cross-harness SQL analytics, and supervised fine-tuning or RL training |
 | **Agent-specific semantics** | General-purpose runtime telemetry with GenAI semantic conventions | Ordered steps with colocated tool calls and outputs, non-linear lineage (subagents, forks, retries, rewinds), context compaction, and normalized canonical actions |
 
 Separating the telemetry wire layer from the trajectory record lets teams keep different sampling, retention, and storage policies for operational monitoring versus long-lived evaluation and training archives.
@@ -44,10 +44,10 @@ There is no normative OTel-to-ATIF mapping specification yet, and [OpenTelemetry
 | OpenTelemetry GenAI | ATIF v2.0 (working draft) | Notes |
 | :--- | :--- | :--- |
 | `gen_ai.conversation.id` | `session_id` | Multi-turn conversation grouping; one conversation maps to one session containing one or more trajectories. |
-| `invoke_agent` span(s) | `Trajectory` | One execution path within a session; subagents, forks, and retries map to linked sibling trajectories in ATIF. |
-| Inference / `chat` span | `Step` (`source: "agent"`) | `user` and non-LLM `system` steps have no inference span; compaction steps whose summary came from an LLM call can still correspond to an inference span. |
-| `execute_tool` span | `Action` | ATIF colocates tool invocation, output, timing, errors, and optional `Action.canonical` on one `Action` object. |
-| `gen_ai.usage.*` | `StepMetrics` | May require normalization when instrumentations report provider-native (exclusive) counts; ATIF enforces inclusive accounting (`input_tokens` includes cache tokens; `output_tokens` includes reasoning tokens). |
+| `invoke_agent` (or `invoke_workflow`) span(s) | `Trajectory` | One execution path within a session. An `invoke_agent` span typically covers one invocation/turn, so a multi-turn `Trajectory` often spans multiple `invoke_agent` spans across traces sharing `gen_ai.conversation.id`; nested `invoke_agent` (or agent-as-a-tool `execute_tool`) spans map to `parent_reason: "subagent"` child trajectories, while forks and retries map to linked sibling trajectories. |
+| `gen_ai.client.inference` span (`chat`, `generate_content`, etc.) | `Step` (`source: "agent"`) | `user` and non-LLM `system` steps have no inference span; LLM-summarized compaction steps and tool-internal LLM calls (`Action.metrics`, nested under `execute_tool`) can still correspond to inference spans. |
+| `execute_tool` span | `Action` | ATIF colocates each `Action` (invocation, output, timing, errors, `approval`, `executor`, and optional `Action.canonical`) directly inside its triggering `Step`, preserving causal linkage and interleaved order via `Step.content[]` without span stitching and capturing payloads by default rather than opt-in. |
+| `gen_ai.usage.*` (on inference spans) | `StepMetrics` | OTel GenAI semconv also recommends (`SHOULD`) inclusive totals matching ATIF's mandatory invariant (`input_tokens` includes cache tokens; `output_tokens` includes reasoning tokens), so normalization is mainly needed for older or non-conforming instrumentations that emit raw provider-native exclusive counts. Scoped to inference spans (aggregate `gen_ai.usage.*` on `invoke_agent` spans aligns closer to `FinalMetrics`). |
 
 ---
 
@@ -61,7 +61,7 @@ Discussion areas:
 - **Shared vocabulary and crosswalk**: Documenting exact mappings across `session`, `trajectory`, `conversation`, `step`, `compaction`, token usage, and multimodal content parts, along with a shared extension namespace for OTel trace correlation.
 - **Streaming trajectory events over OTLP**: Exploring structured OTLP log events for crash-tolerant harness emission that can consolidate directly into ATIF records.
 
-ATIF scopes domain-specific trajectory concerns (such as the 28-variant [Canonical Actions catalog](/spec/v2.0/references/canonical-actions), RL training fields `prompt_token_ids`, `completion_token_ids`, and `logprobs`, and self-contained `.atif.tar.zst` blob archives) to ATIF rather than proposing them for general-purpose OpenTelemetry conventions.
+ATIF scopes domain-specific trajectory concerns (such as the full 28-variant [Canonical Actions catalog](/spec/v2.0/references/canonical-actions), RL training fields `prompt_token_ids`, `completion_token_ids`, and `logprobs`, and self-contained `.atif.tar.zst` blob archives) to ATIF rather than proposing them for general-purpose OpenTelemetry conventions.
 
 ---
 
