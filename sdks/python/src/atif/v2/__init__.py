@@ -1,6 +1,10 @@
 """ATIF v2.0 wire models, canonical actions, records, in-memory documents, and extensions."""
 
-from atif.v2.canonical_actions import (
+from atif._optional import require_pydantic
+
+require_pydantic("atif.v2")
+
+from atif.v2.canonical_actions import (  # noqa: E402
     CanonicalAction,
     CanonicalActionType,
     CanonicalElicitation,
@@ -33,18 +37,18 @@ from atif.v2.canonical_actions import (
     CanonicalWebFetch,
     MessageParticipant,
 )
-from atif.v2.documents import (
+from atif.v2.documents import (  # noqa: E402
     AtifEventsDocument,
     AtifTrajectoriesDocument,
     TrajectoryWithSteps,
 )
-from atif.v2.extensions import (
+from atif.v2.extensions import (  # noqa: E402
     V1_EXTENSION_NAMESPACE,
     HarborV1CompatExtension,
     get_v1_compat,
     set_v1_compat,
 )
-from atif.v2.models import (
+from atif.v2.models import (  # noqa: E402
     Action,
     ActionEvent,
     AgentMetadata,
@@ -89,7 +93,7 @@ from atif.v2.models import (
     VcsInfo,
     VcsMetadata,
 )
-from atif.v2.primitives import (
+from atif.v2.primitives import (  # noqa: E402
     SHA256_URN_RE,
     V2_SCHEMA_VERSION_RE,
     ActionExecutor,
@@ -130,7 +134,7 @@ from atif.v2.primitives import (
     is_sha256_urn,
     ts_key,
 )
-from atif.v2.records import (
+from atif.v2.records import (  # noqa: E402
     AtifRecord,
     EventRecord,
     ExtensionRecord,

@@ -17,16 +17,20 @@ import unicodedata
 from collections.abc import Iterable
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from atif.hydration import (
+from atif._optional import require_pydantic
+
+require_pydantic("atif.normalization")
+
+from atif.hydration import (  # noqa: E402
     _clone_trajectory_with_steps,
     _deep_copy_model,
     _deep_copy_value,
     _hydrate_canonical_action,
 )
-from atif.v2.canonical_actions import CanonicalAction
-from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
-from atif.v2.models import Action, Step
-from atif.v2.records import ExtensionRecord, SessionRecord, UnknownRecord
+from atif.v2.canonical_actions import CanonicalAction  # noqa: E402
+from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps  # noqa: E402
+from atif.v2.models import Action, Step  # noqa: E402
+from atif.v2.records import ExtensionRecord, SessionRecord, UnknownRecord  # noqa: E402
 
 _SEPARATOR_RUN_RE = re.compile(r"[\s\-_./:\\]+")
 

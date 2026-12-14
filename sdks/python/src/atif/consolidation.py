@@ -38,10 +38,14 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel
-
+from atif._optional import require_pydantic
 from atif.findings import Finding, Severity
-from atif.hydration import (
+
+require_pydantic("atif.consolidation")
+
+from pydantic import BaseModel  # noqa: E402
+
+from atif.hydration import (  # noqa: E402
     _CANONICAL_SEMANTIC_KEYS,
     _CONTENT_PART_PAYLOAD_KEYS,
     _KNOWN_CANONICAL_ACTION_TYPES,
@@ -53,13 +57,17 @@ from atif.hydration import (
     _safe_ts_key,
     hydrate,
 )
-from atif.v2.canonical_actions import (
+from atif.v2.canonical_actions import (  # noqa: E402
     CanonicalAction,
     CanonicalMcpProvenance,
     CanonicalMultiAction,
 )
-from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument, TrajectoryWithSteps
-from atif.v2.models import (
+from atif.v2.documents import (  # noqa: E402
+    AtifEventsDocument,
+    AtifTrajectoriesDocument,
+    TrajectoryWithSteps,
+)
+from atif.v2.models import (  # noqa: E402
     Action,
     ActionEvent,
     AgentMetadata,
@@ -89,8 +97,8 @@ from atif.v2.models import (
     TrajectoryPatch,
     VcsInfo,
 )
-from atif.v2.primitives import WireModel
-from atif.v2.records import (
+from atif.v2.primitives import WireModel  # noqa: E402
+from atif.v2.records import (  # noqa: E402
     AtifRecord,
     EventRecord,
     ExtensionRecord,

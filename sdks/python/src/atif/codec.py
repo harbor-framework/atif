@@ -7,16 +7,25 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import zlib
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, NoReturn, TextIO, cast
 
-from pydantic import ValidationError
-
+from atif._json_utils import (
+    KNOWN_RECORD_TYPES,
+    SURROGATE_RE,
+    V2_SCHEMA_VERSION_RE,
+    assert_json_serializable,
+    coerce_wire_int,
+    prepare_raw_json,
+    ts_key,
+)
+from atif._optional import require_pydantic
 from atif.errors import (
     AtifDecodeError,
     LimitExceededError,
@@ -24,30 +33,19 @@ from atif.errors import (
     UnsupportedVersionError,
 )
 from atif.findings import Finding, Severity
-from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument, TrajectoryWithSteps
-from atif.v2.models import DocumentMeta
-from atif.v2.primitives import (
-    SURROGATE_RE,
-    V2_SCHEMA_VERSION_RE,
-    Extensions,
-    assert_finite_freeform,
-    assert_json_serializable,
-    assert_model_json_serializable,
-)
-from atif.v2.records import (
-    _RECORD_ADAPTER,
-    AtifRecord,
-    EventRecord,
-    ExtensionRecord,
-    MetaRecord,
-    SessionRecord,
-    StepRecord,
-    TrajectoryRecord,
-    UnknownRecord,
-)
 
 if TYPE_CHECKING:
     from atif.v1.trajectory import Trajectory as V1Trajectory
+    from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument, TrajectoryWithSteps
+    from atif.v2.models import DocumentMeta
+    from atif.v2.records import (
+        AtifRecord,
+        EventRecord,
+        ExtensionRecord,
+        MetaRecord,
+        SessionRecord,
+        UnknownRecord,
+    )
 
 DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB normative reader floor (SPEC.md)
 DEFAULT_MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
@@ -809,12 +807,78 @@ def _maybe_raise_unsupported_version(parsed: Any) -> None:
                 )
 
 
+def _parse_raw_record_internal(
+    raw_bytes: bytes,
+    *,
+    line: int | None = None,
+    on_finding: FindingCallback | None = None,
+) -> dict[str, Any]:
+    """Decode one UTF-8 NDJSON line into a plain ``dict`` without Pydantic validation."""
+    prefix = f"line {line}: " if line is not None else ""
+    try:
+        text = raw_bytes.decode("utf-8")
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise AtifDecodeError(
+            f"{prefix}Nesting depth limit exceeded while parsing ATIF record: {exc}",
+            line=line,
+        ) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _JsonSyntaxDecodeError(f"{prefix}Invalid ATIF JSON: {exc}", line=line) from exc
+    except ValueError as exc:
+        raise AtifDecodeError(f"{prefix}{exc}", line=line) from exc
+
+    if not isinstance(parsed, dict):
+        raise AtifDecodeError(
+            f"{prefix}Invalid ATIF record: expected JSON object, got {type(parsed).__name__}.",
+            line=line,
+        )
+
+    _maybe_raise_unsupported_version(parsed)
+
+    if b"\\u" in raw_bytes:
+        sanitized, replaced = _sanitize_surrogates(parsed)
+        if replaced:
+            _emit(
+                on_finding,
+                Finding(
+                    rule_id="reader-replaced-surrogate",
+                    severity=Severity.WARNING,
+                    message="Replaced lone UTF-16 surrogate escape(s) with U+FFFD.",
+                    line=line,
+                ),
+            )
+            parsed = sanitized
+
+    rec_type = parsed.get("type")
+    if not isinstance(rec_type, str) or not rec_type:
+        raise AtifDecodeError(
+            f"{prefix}Invalid ATIF record: 'type' must be a non-empty string.",
+            line=line,
+        )
+    if rec_type == "meta":
+        meta = parsed.get("meta")
+        if not isinstance(meta, dict):
+            raise AtifDecodeError(
+                f"{prefix}Invalid ATIF record: 'meta' record requires a 'meta' object.",
+                line=line,
+            )
+        _check_v2_schema_version(meta.get("schema_version"), line=line)
+
+    return parsed
+
+
 def _parse_record_internal(
     line_data: bytes | str,
     *,
     line: int | None = None,
     on_finding: FindingCallback | None = None,
 ) -> AtifRecord:
+    from pydantic import ValidationError
+
+    from atif.v2.primitives import assert_finite_freeform
+    from atif.v2.records import _RECORD_ADAPTER
+
     prefix = f"line {line}: " if line is not None else ""
     raw_bytes: bytes
     if isinstance(line_data, str):
@@ -919,13 +983,30 @@ def parse_record(
     non-standard RFC 8259 ``NaN``/``Infinity`` tokens, and replaces lone UTF-16 surrogate
     escapes with ``U+FFFD`` (emitting ``reader-replaced-surrogate``).
     """
+    require_pydantic("atif.codec.parse_record")
     return _parse_record_internal(line, line=None, on_finding=on_finding)
 
 
 def dump_record(record: AtifRecord) -> bytes:
     """Serialize one :data:`~atif.v2.records.AtifRecord` to compact UTF-8 JSON (no trailing LF)."""
+    require_pydantic("atif.codec.dump_record")
+    from atif.v2.primitives import assert_model_json_serializable
+
     assert_model_json_serializable(record)
     return record.model_dump_json(exclude_none=True).encode("utf-8")
+
+
+def _dump_raw_record(record: Mapping[str, Any]) -> bytes:
+    """Validate and serialize a raw ATIF record mapping to compact UTF-8 JSON (no trailing LF)."""
+    if not isinstance(record, Mapping):
+        raise TypeError(f"ATIF raw record must be a Mapping, got {type(record).__name__}")
+    rec_type = record.get("type")
+    if type(rec_type) is not str or not rec_type:
+        raise ValueError(f"ATIF raw record 'type' must be a non-empty string, got {rec_type!r}")
+    plain = prepare_raw_json(record)
+    return json.dumps(plain, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
 
 def _iter_physical_lines(
@@ -1071,15 +1152,18 @@ def _validate_unknown_policy(unknown: str) -> None:
         )
 
 
-def _iter_v2_records_from_reader(
+def _iter_v2_stream[TRecord](
     reader: _ByteReader,
     *,
     kind: Literal["v2_events", "v2_trajectories"],
     unknown: UnknownPolicy,
     on_finding: FindingCallback | None,
     limits: ReadLimits,
-    on_late_meta: Callable[[MetaRecord], None] | None = None,
-) -> Iterator[AtifRecord]:
+    parse_line: Callable[[bytes, int], TRecord],
+    record_type_of: Callable[[TRecord], str],
+    meta_fields_of: Callable[[TRecord], tuple[Any, str]],
+    on_late_meta: Callable[[TRecord], None] | None = None,
+) -> Iterator[TRecord]:
     is_events = kind == "v2_events"
     truncated_gzip_emitted = False
 
@@ -1106,7 +1190,7 @@ def _iter_v2_records_from_reader(
     # (`reader-truncated-tail`) from mid-stream corruption.
     for line_no, raw_line, terminated in line_iter:
         try:
-            record = _parse_record_internal(raw_line, line=line_no, on_finding=on_finding)
+            record = parse_line(raw_line, line_no)
         except AtifDecodeError as exc:
             is_unparseable_or_unterminated = (not terminated) or isinstance(
                 exc, _JsonSyntaxDecodeError
@@ -1127,32 +1211,31 @@ def _iter_v2_records_from_reader(
                     return
             raise
 
-        if isinstance(record, MetaRecord):
+        rec_type = record_type_of(record)
+        if rec_type == "meta":
+            doc_type, schema_version = meta_fields_of(record)
             expected_doc_type = "events" if is_events else "trajectories"
-            if record.meta.document_type != expected_doc_type:
+            if doc_type != expected_doc_type:
                 raise AtifDecodeError(
                     f"line {line_no}: expected meta.document_type {expected_doc_type!r}, "
-                    f"got {record.meta.document_type!r}",
+                    f"got {doc_type!r}",
                     line=line_no,
                 )
             if is_events:
                 if not seen_meta and not emitted_any:
                     seen_meta = True
-                    first_schema_version = record.meta.schema_version
+                    first_schema_version = schema_version
                     emitted_any = True
                     yield record
                 else:
-                    if (
-                        first_schema_version is not None
-                        and record.meta.schema_version != first_schema_version
-                    ):
+                    if first_schema_version is not None and schema_version != first_schema_version:
                         raise AtifDecodeError(
                             f"line {line_no}: conflicting meta.schema_version "
-                            f"{record.meta.schema_version!r} (expected {first_schema_version!r})",
+                            f"{schema_version!r} (expected {first_schema_version!r})",
                             line=line_no,
                         )
                     if not seen_meta:
-                        first_schema_version = record.meta.schema_version
+                        first_schema_version = schema_version
                         if on_late_meta is not None:
                             on_late_meta(record)
                     seen_meta = True
@@ -1173,30 +1256,30 @@ def _iter_v2_records_from_reader(
                         line=line_no,
                     )
                 seen_meta = True
-                first_schema_version = record.meta.schema_version
+                first_schema_version = schema_version
                 emitted_any = True
                 yield record
-        elif isinstance(record, UnknownRecord):
+        elif rec_type not in KNOWN_RECORD_TYPES:
             if unknown == "skip":
                 _emit(
                     on_finding,
                     Finding(
                         rule_id="reader-skipped-unknown-record",
                         severity=Severity.INFO,
-                        message=f"Skipped unknown ATIF record type {record.type!r}.",
+                        message=f"Skipped unknown ATIF record type {rec_type!r}.",
                         line=line_no,
                     ),
                 )
             elif unknown == "error":
                 raise AtifDecodeError(
-                    f"line {line_no}: unknown ATIF record type {record.type!r}",
+                    f"line {line_no}: unknown ATIF record type {rec_type!r}",
                     line=line_no,
                 )
             else:
                 emitted_any = True
                 yield record
         else:
-            if is_events and not seen_meta and not emitted_any and isinstance(record, EventRecord):
+            if is_events and not seen_meta and not emitted_any and rec_type == "event":
                 _emit(
                     on_finding,
                     Finding(
@@ -1212,6 +1295,125 @@ def _iter_v2_records_from_reader(
             yield record
 
 
+def _iter_v2_records_from_reader(
+    reader: _ByteReader,
+    *,
+    kind: Literal["v2_events", "v2_trajectories"],
+    unknown: UnknownPolicy,
+    on_finding: FindingCallback | None,
+    limits: ReadLimits,
+    on_late_meta: Callable[[MetaRecord], None] | None = None,
+) -> Iterator[AtifRecord]:
+    def _parse(raw_line: bytes, line_no: int) -> AtifRecord:
+        return _parse_record_internal(raw_line, line=line_no, on_finding=on_finding)
+
+    def _meta_fields(record: AtifRecord) -> tuple[Any, str]:
+        meta_rec = cast("MetaRecord", record)
+        return meta_rec.meta.document_type, meta_rec.meta.schema_version
+
+    def _handle_late_meta(record: AtifRecord) -> None:
+        if on_late_meta is not None:
+            on_late_meta(cast("MetaRecord", record))
+
+    return _iter_v2_stream(
+        reader,
+        kind=kind,
+        unknown=unknown,
+        on_finding=on_finding,
+        limits=limits,
+        parse_line=_parse,
+        record_type_of=lambda rec: rec.type,
+        meta_fields_of=_meta_fields,
+        on_late_meta=_handle_late_meta if on_late_meta is not None else None,
+    )
+
+
+@contextmanager
+def _open_v2_stream(
+    source: Source,
+    *,
+    format: FormatKind | None,
+    unknown: UnknownPolicy,
+    limits: ReadLimits,
+    func_name: str,
+) -> Generator[tuple[_ByteReader, Literal["v2_events", "v2_trajectories"]]]:
+    _validate_unknown_policy(unknown)
+    v1_msg = (
+        f"{func_name}() only supports ATIF v2 NDJSON streams ('v2_events' or "
+        "'v2_trajectories'); use load() for ATIF v1.x JSON documents."
+    )
+    if format == "v1_trajectory":
+        raise UnsupportedFormatError(v1_msg)
+
+    with _open_source(source, restore_seekable=False) as (raw_reader, _):
+        unwrapped, compression = _unwrap_compression(raw_reader, limits)
+        if format is None:
+            detected, stream = _detect_from_reader(unwrapped, compression, limits)
+            if detected.kind == "v1_trajectory":
+                raise UnsupportedFormatError(v1_msg)
+            kind: Literal["v2_events", "v2_trajectories"] = detected.kind
+        else:
+            kind = format
+            stream = unwrapped
+        yield stream, kind
+
+
+def iter_raw_records(
+    source: Source,
+    *,
+    format: FormatKind | None = None,
+    unknown: UnknownPolicy = "skip",
+    on_finding: FindingCallback | None = None,
+    limits: ReadLimits = DEFAULT_LIMITS,
+) -> Iterator[dict[str, Any]]:
+    """Stream plain JSON ``dict`` records from an ATIF v2 NDJSON source without Pydantic.
+
+    Applies the same gzip unwrapping, format detection, non-blocking pipe reads,
+    :class:`ReadLimits`, RFC 8259 constant rejection, surrogate sanitization, headerless-events
+    handling, repeated-``meta`` checks, crash-tolerant tail recovery, and ``unknown`` policy
+    (``"skip"``, ``"preserve"``, or ``"error"``) as :func:`iter_records`, without Pydantic
+    schema validation or field coercion.
+    """
+    with _open_v2_stream(
+        source, format=format, unknown=unknown, limits=limits, func_name="iter_raw_records"
+    ) as (stream, kind):
+        yield from _iter_v2_stream(
+            stream,
+            kind=kind,
+            unknown=unknown,
+            on_finding=on_finding,
+            limits=limits,
+            parse_line=lambda raw_line, line_no: _parse_raw_record_internal(
+                raw_line, line=line_no, on_finding=on_finding
+            ),
+            record_type_of=lambda rec: rec["type"],
+            meta_fields_of=lambda rec: (
+                rec["meta"].get("document_type"),
+                rec["meta"]["schema_version"],
+            ),
+        )
+
+
+def _iter_records_gen(
+    source: Source,
+    *,
+    format: FormatKind | None,
+    unknown: UnknownPolicy,
+    on_finding: FindingCallback | None,
+    limits: ReadLimits,
+) -> Iterator[AtifRecord]:
+    with _open_v2_stream(
+        source, format=format, unknown=unknown, limits=limits, func_name="iter_records"
+    ) as (stream, kind):
+        yield from _iter_v2_records_from_reader(
+            stream,
+            kind=kind,
+            unknown=unknown,
+            on_finding=on_finding,
+            limits=limits,
+        )
+
+
 def iter_records(
     source: Source,
     *,
@@ -1221,34 +1423,10 @@ def iter_records(
     limits: ReadLimits = DEFAULT_LIMITS,
 ) -> Iterator[AtifRecord]:
     """Stream :data:`~atif.v2.records.AtifRecord` objects from an ATIF v2 NDJSON source."""
-    _validate_unknown_policy(unknown)
-    if format == "v1_trajectory":
-        raise UnsupportedFormatError(
-            "iter_records() only supports ATIF v2 NDJSON streams ('v2_events' or "
-            "'v2_trajectories'); use load() for ATIF v1.x JSON documents."
-        )
-
-    with _open_source(source, restore_seekable=False) as (raw_reader, _):
-        unwrapped, compression = _unwrap_compression(raw_reader, limits)
-        if format is None:
-            detected, stream = _detect_from_reader(unwrapped, compression, limits)
-            if detected.kind == "v1_trajectory":
-                raise UnsupportedFormatError(
-                    "iter_records() only supports ATIF v2 NDJSON streams ('v2_events' or "
-                    "'v2_trajectories'); use load() for ATIF v1.x JSON documents."
-                )
-            kind: Literal["v2_events", "v2_trajectories"] = detected.kind
-        else:
-            kind = format
-            stream = unwrapped
-
-        yield from _iter_v2_records_from_reader(
-            stream,
-            kind=kind,
-            unknown=unknown,
-            on_finding=on_finding,
-            limits=limits,
-        )
+    require_pydantic("atif.codec.iter_records")
+    return _iter_records_gen(
+        source, format=format, unknown=unknown, on_finding=on_finding, limits=limits
+    )
 
 
 def _resolve_compress(dest: Dest, compress: CompressOption) -> Literal["none", "gzip"]:
@@ -1344,6 +1522,26 @@ def _write_text(dest: TextIO, data: bytes) -> None:
     dest.write(data.decode("utf-8"))
 
 
+def write_raw_records(
+    records: Iterable[Mapping[str, Any]],
+    dest: Dest,
+    *,
+    atomic: bool = True,
+    compress: CompressOption = "auto",
+) -> None:
+    """Write raw ATIF record mappings as canonical single-line UTF-8 NDJSON without Pydantic.
+
+    Each item must be a :class:`~collections.abc.Mapping` with a non-empty string ``"type"``
+    field and strictly JSON-serializable contents (``str`` keys, finite floats, no lone UTF-16
+    surrogates). Uses the same atomic write, permission preservation, ``fsync``, and
+    deterministic gzip behavior (``filename=""``, ``mtime=0``) as :func:`write_records`.
+    """
+    with _open_dest_writer(dest, atomic=atomic, compress=compress) as (write_fn, flush_fn):
+        for record in records:
+            write_fn(_dump_raw_record(record) + b"\n")
+        flush_fn()
+
+
 def write_records(
     records: Iterable[AtifRecord],
     dest: Dest,
@@ -1358,6 +1556,7 @@ def write_records(
     ``0o666 & ~umask``, and atomically moved into place with ``os.replace``. Gzip output
     sets ``filename=""`` and ``mtime=0`` for byte-for-byte determinism.
     """
+    require_pydantic("atif.codec.write_records")
     with _open_dest_writer(dest, atomic=atomic, compress=compress) as (write_fn, flush_fn):
         for record in records:
             write_fn(dump_record(record) + b"\n")
@@ -1401,22 +1600,26 @@ def _validate_existing_meta_line(
         raise LimitExceededError(
             f"line 1: existing header exceeds max_line_bytes ({limits.max_line_bytes})"
         )
-    parsed = _parse_record_internal(line1, line=1, on_finding=None)
-    if not isinstance(parsed, MetaRecord):
+    parsed = _parse_raw_record_internal(line1, line=1, on_finding=None)
+    rec_type = parsed["type"]
+    if rec_type != "meta":
         raise AtifDecodeError(
-            f"line 1: cannot append to {label}: expected line-1 'meta' record, got {parsed.type!r}",
+            f"line 1: cannot append to {label}: expected line-1 'meta' record, got {rec_type!r}",
             line=1,
         )
-    if parsed.meta.document_type != "events":
+    meta = parsed["meta"]
+    doc_type = meta.get("document_type")
+    if doc_type != "events":
         raise AtifDecodeError(
             f"line 1: cannot append to {label}: expected meta.document_type 'events', "
-            f"got {parsed.meta.document_type!r}",
+            f"got {doc_type!r}",
             line=1,
         )
-    if parsed.meta.schema_version != schema_version:
+    found_sv = meta["schema_version"]
+    if found_sv != schema_version:
         raise AtifDecodeError(
             f"line 1: cannot append to {label}: conflicting meta.schema_version "
-            f"{parsed.meta.schema_version!r} (expected {schema_version!r})",
+            f"{found_sv!r} (expected {schema_version!r})",
             line=1,
         )
 
@@ -1464,18 +1667,36 @@ def _inspect_existing_events_reader(
             )
         if not cleaned.strip():
             return
-        rec = _parse_record_internal(cleaned, line=current_line, on_finding=None)
-        if isinstance(rec, EventRecord) and rec.event.seq is not None:
-            max_seq = rec.event.seq if max_seq is None else max(max_seq, rec.event.seq)
-        elif isinstance(rec, MetaRecord) and (
-            rec.meta.document_type != "events" or rec.meta.schema_version != schema_version
-        ):
-            raise AtifDecodeError(
-                f"line {current_line}: cannot append to {label}: conflicting repeated 'meta' "
-                f"(document_type={rec.meta.document_type!r}, "
-                f"schema_version={rec.meta.schema_version!r})",
-                line=current_line,
-            )
+        rec = _parse_raw_record_internal(cleaned, line=current_line, on_finding=None)
+        rec_type = rec["type"]
+        if rec_type == "event":
+            event = rec.get("event")
+            if not isinstance(event, dict):
+                raise AtifDecodeError(
+                    f"line {current_line}: cannot append to {label}: 'event' record requires "
+                    "an 'event' object.",
+                    line=current_line,
+                )
+            raw_seq = event.get("seq")
+            if raw_seq is not None:
+                parsed_seq = coerce_wire_int(raw_seq, allow_protojson_str=True)
+                if type(parsed_seq) is not int:
+                    raise AtifDecodeError(
+                        f"line {current_line}: cannot append to {label}: invalid event.seq "
+                        f"{raw_seq!r}",
+                        line=current_line,
+                    )
+                max_seq = parsed_seq if max_seq is None else max(max_seq, parsed_seq)
+        elif rec_type == "meta":
+            meta = rec["meta"]
+            doc_type = meta.get("document_type")
+            found_sv = meta["schema_version"]
+            if doc_type != "events" or found_sv != schema_version:
+                raise AtifDecodeError(
+                    f"line {current_line}: cannot append to {label}: conflicting repeated 'meta' "
+                    f"(document_type={doc_type!r}, schema_version={found_sv!r})",
+                    line=current_line,
+                )
 
     def _drain_complete_lines() -> None:
         nonlocal line_no
@@ -1619,6 +1840,10 @@ def _verify_existing_events_file(
 class EventWriter:
     """Streaming ATIF v2.0 Event Producer writing line-1 ``meta`` and flushed NDJSON events.
 
+    Runs with zero third-party dependencies (never importing ``pydantic`` when given plain
+    ``Mapping`` records) and also accepts typed :class:`~atif.v2.records.EventRecord` and
+    :class:`~atif.v2.records.ExtensionRecord` instances when ``atif[pydantic]`` is installed.
+
     Write modes (``mode``):
         * ``"a"`` (default — safe resume/append): Creates the file and writes line-1 ``meta``
           if the target path does not exist or is empty. On an existing non-empty path (both
@@ -1658,7 +1883,7 @@ class EventWriter:
         schema_version: str = "ATIF-v2.0",
         auto_seq: bool = False,
         start_seq: int | None = None,
-        extensions: Extensions | None = None,
+        extensions: Mapping[str, Mapping[str, Any]] | None = None,
         compress: CompressOption = "auto",
         mode: EventWriterMode = "a",
     ) -> None:
@@ -1668,6 +1893,32 @@ class EventWriter:
             isinstance(start_seq, bool) or not isinstance(start_seq, int) or start_seq < 1
         ):
             raise ValueError(f"start_seq must be an integer >= 1, got {start_seq!r}.")
+        if type(schema_version) is not str or not V2_SCHEMA_VERSION_RE.match(schema_version):
+            raise ValueError(
+                f"Unsupported ATIF schema_version {schema_version!r}; expected 'ATIF-v2.<minor>'."
+            )
+        meta: dict[str, Any] = {
+            "schema_version": schema_version,
+            "document_type": "events",
+        }
+        if create_time is not None:
+            ts_key(create_time)
+            meta["create_time"] = create_time
+        if extensions is not None:
+            if not isinstance(extensions, Mapping):
+                raise ValueError(
+                    "extensions must be a mapping of namespace to object, "
+                    f"got {type(extensions).__name__}."
+                )
+            for ns, ext_payload in extensions.items():
+                if type(ns) is not str:
+                    raise ValueError(f"extensions key must be a str, got {type(ns).__name__}.")
+                if not isinstance(ext_payload, Mapping):
+                    raise ValueError(
+                        f"extensions[{ns!r}] must be a mapping, got {type(ext_payload).__name__}."
+                    )
+            meta["extensions"] = extensions
+
         self._auto_seq = auto_seq
         self._seq = 0
         self._closed = False
@@ -1678,15 +1929,7 @@ class EventWriter:
         self._gzip_dest: gzip.GzipFile | None = None
 
         compress_kind = _resolve_compress(dest, compress)
-        header = MetaRecord(
-            meta=DocumentMeta(
-                schema_version=schema_version,
-                document_type="events",
-                create_time=create_time,
-                extensions=extensions,
-            )
-        )
-        header_bytes = dump_record(header) + b"\n"
+        header_bytes = _dump_raw_record({"type": "meta", "meta": meta}) + b"\n"
         write_header = True
         recovered_max_seq: int | None = None
 
@@ -1825,43 +2068,107 @@ class EventWriter:
         elif self._bin_dest is not None:
             self._bin_dest.write(payload)
 
-    def write(self, record: EventRecord | ExtensionRecord) -> None:
-        """Write and flush one :class:`EventRecord` or :class:`ExtensionRecord` line."""
+    def write(self, record: EventRecord | ExtensionRecord | Mapping[str, Any]) -> None:
+        """Write and flush one ``event`` or ``extension`` record (typed model or ``Mapping``)."""
         if self._closed:
             raise ValueError("I/O operation on closed EventWriter.")
-        if not isinstance(record, (EventRecord, ExtensionRecord)):
+        if isinstance(record, Mapping):
+            rec_type = record.get("type")
+            next_seq = self._seq
+            out_mapping: Mapping[str, Any] = record
+            if rec_type == "event":
+                event = record.get("event")
+                if not isinstance(event, Mapping):
+                    raise ValueError("EventWriter 'event' record requires an 'event' mapping.")
+                session_id = record.get("session_id")
+                trajectory_id = record.get("trajectory_id")
+                if event.get("session") is not None:
+                    if type(session_id) is not str or not session_id:
+                        raise ValueError(
+                            "Session-scoped event record (with event.session set) requires a "
+                            "non-empty 'session_id'."
+                        )
+                    if trajectory_id is not None:
+                        raise ValueError(
+                            "Session-scoped event record (with event.session set) must omit "
+                            "'trajectory_id'."
+                        )
+                else:
+                    if type(trajectory_id) is not str or not trajectory_id:
+                        raise ValueError(
+                            "Trajectory-scoped event record requires a non-empty 'trajectory_id'."
+                        )
+                    if session_id is not None and type(session_id) is not str:
+                        raise ValueError("Event record 'session_id' must be a string when set.")
+                seq = event.get("seq")
+                if seq is not None and type(seq) is not int:
+                    raise ValueError(f"Event 'seq' must be an integer, got {type(seq).__name__}.")
+                if self._auto_seq:
+                    if seq is None:
+                        next_seq = self._seq + 1
+                        out_event = dict(event)
+                        out_event["seq"] = next_seq
+                        out_dict = dict(record)
+                        out_dict["event"] = out_event
+                        out_mapping = out_dict
+                    else:
+                        next_seq = max(self._seq, seq)
+            elif rec_type == "extension":
+                if not isinstance(record.get("extension"), Mapping):
+                    raise ValueError(
+                        "EventWriter 'extension' record requires an 'extension' mapping."
+                    )
+            else:
+                raise ValueError(
+                    "EventWriter mapping record 'type' must be 'event' or 'extension', "
+                    f"got {rec_type!r}."
+                )
+            payload = _dump_raw_record(out_mapping) + b"\n"
+            self._write_raw(payload)
+            self.flush()
+            self._seq = next_seq
+            return
+
+        records_mod = sys.modules.get("atif.v2.records")
+        event_cls = getattr(records_mod, "EventRecord", None)
+        ext_cls = getattr(records_mod, "ExtensionRecord", None)
+        if event_cls is None or ext_cls is None or not isinstance(record, (event_cls, ext_cls)):
             raise TypeError(
-                f"EventWriter only accepts EventRecord or ExtensionRecord, "
+                "EventWriter only accepts EventRecord, ExtensionRecord, or Mapping, "
                 f"got {type(record).__name__}"
             )
-        if isinstance(record, EventRecord):
-            if record.event.session is not None:
-                if not record.session_id:
+        next_seq = self._seq
+        out_record: EventRecord | ExtensionRecord = cast("EventRecord | ExtensionRecord", record)
+        if isinstance(record, event_cls):
+            ev_record = cast("EventRecord", record)
+            if ev_record.event.session is not None:
+                if not ev_record.session_id:
                     raise ValueError(
                         "Session-scoped EventRecord (with event.session set) requires a "
                         "non-empty 'session_id'."
                     )
-                if record.trajectory_id is not None:
+                if ev_record.trajectory_id is not None:
                     raise ValueError(
                         "Session-scoped EventRecord (with event.session set) must omit "
                         "'trajectory_id'."
                     )
-            elif not record.trajectory_id:
+            elif not ev_record.trajectory_id:
                 raise ValueError(
                     "Trajectory-scoped EventRecord requires a non-empty 'trajectory_id'."
                 )
-        out_record: EventRecord | ExtensionRecord = record
-        if self._auto_seq and isinstance(record, EventRecord):
-            if record.event.seq is None:
-                self._seq += 1
-                out_record = record.model_copy(
-                    update={"event": record.event.model_copy(update={"seq": self._seq})}
-                )
-            else:
-                self._seq = max(self._seq, record.event.seq)
+            if self._auto_seq:
+                if ev_record.event.seq is None:
+                    next_seq = self._seq + 1
+                    out_record = ev_record.model_copy(
+                        update={"event": ev_record.event.model_copy(update={"seq": next_seq})}
+                    )
+                else:
+                    next_seq = max(self._seq, ev_record.event.seq)
 
-        self._write_raw(dump_record(out_record) + b"\n")
+        payload = dump_record(out_record) + b"\n"
+        self._write_raw(payload)
         self.flush()
+        self._seq = next_seq
 
     def flush(self) -> None:
         """Flush buffered output (including gzip sync-flush) to the underlying stream."""
@@ -1907,6 +2214,7 @@ def load(
     attribute when loaded from a path, preserve original ``meta.schema_version``, envelope
     extras, per-step ``session_id`` presence, and interleaved record encounter order.
     """
+    require_pydantic("atif.codec.load")
     _validate_unknown_policy(unknown)
     with _open_source(source, restore_seekable=False) as (raw_reader, origin):
         unwrapped, compression = _unwrap_compression(raw_reader, limits)
@@ -1937,6 +2245,22 @@ def load(
                 )
             # Keep raising pydantic.ValidationError directly on the v1 path for Harbor compat.
             return V1TrajectoryCls.model_validate_json(raw_doc)
+
+        from atif.v2.documents import (
+            AtifEventsDocument,
+            AtifTrajectoriesDocument,
+            TrajectoryWithSteps,
+        )
+        from atif.v2.models import DocumentMeta
+        from atif.v2.records import (
+            EventRecord,
+            ExtensionRecord,
+            MetaRecord,
+            SessionRecord,
+            StepRecord,
+            TrajectoryRecord,
+            UnknownRecord,
+        )
 
         late_meta_rec: MetaRecord | None = None
 
@@ -2099,7 +2423,10 @@ def load_trajectories(
       when custom migration options (such as ``media_root``, ``normalizer``, or ``on_finding``)
       are required.
     """
+    require_pydantic("atif.codec.load_trajectories")
     loaded = load(source, on_finding=on_finding, limits=limits)
+    from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
+
     if isinstance(loaded, AtifTrajectoriesDocument):
         return loaded
     if isinstance(loaded, AtifEventsDocument):
@@ -2124,6 +2451,7 @@ def loads(
     limits: ReadLimits = DEFAULT_LIMITS,
 ) -> V1Trajectory | AtifEventsDocument | AtifTrajectoriesDocument:
     """Load an ATIF v1.x or v2.x document from raw ``bytes`` or ``str``."""
+    require_pydantic("atif.codec.loads")
     raw = _encode_text_preserving_surrogates(data) if isinstance(data, str) else data
     return load(
         io.BytesIO(raw),
@@ -2148,6 +2476,9 @@ def dump(
     floats, and lone surrogates; writes atomically with ``fsync`` and preserved/umask mode for
     filesystem paths; and writes deterministic gzip headers (``mtime=0``, ``filename=""``).
     """
+    require_pydantic("atif.codec.dump")
+    from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
+
     if isinstance(doc, (AtifEventsDocument, AtifTrajectoriesDocument)):
         write_records(doc.to_records(), dest, atomic=atomic, compress=compress)
         return
@@ -2177,6 +2508,7 @@ def dumps(doc: V1Trajectory | AtifEventsDocument | AtifTrajectoriesDocument) -> 
         elevated ``ReadLimits(max_line_bytes=...)`` to :func:`loads`, :func:`load`,
         :func:`iter_records`, and validation functions when reading the payload back.
     """
+    require_pydantic("atif.codec.dumps")
     buf = io.BytesIO()
     dump(doc, buf, atomic=False, compress="none")
     return buf.getvalue()
@@ -2200,10 +2532,12 @@ __all__ = [
     "dump",
     "dump_record",
     "dumps",
+    "iter_raw_records",
     "iter_records",
     "load",
     "load_trajectories",
     "loads",
     "parse_record",
+    "write_raw_records",
     "write_records",
 ]

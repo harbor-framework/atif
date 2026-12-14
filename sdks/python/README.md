@@ -2,8 +2,8 @@
 
 Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** supporting both archival **ATIF v1.0–v1.8** (`atif.v1`, behavior-frozen port of `harbor-framework/harbor@fc76b3a`) and **ATIF v2.0** (`atif.v2`, aligned with [`spec/v2.0/SPEC.md`](../../spec/v2.0/SPEC.md)).
 
-- **Sole runtime dependency:** `pydantic>=2.14.0` (Python `>=3.12`, `py.typed`).
-- **Dual-mode NDJSON + gzip I/O:** Automatic 4-step format detection (`v1_trajectory`, `v2_events` `.atif-e.jsonl`, `v2_trajectories` `.atif.jsonl`), magic-byte gzip decompression, deterministic gzip output (`mtime=0`), sans-IO `parse_record` / `dump_record`, crash-tolerant streaming reads, and strict `EventWriter`.
+- **Zero-dependency core + optional Pydantic extra:** Base `atif` has **no** runtime dependencies (Python `>=3.12`, `py.typed`) and supports format detection (`detect_format`), streaming raw NDJSON/gzip I/O (`iter_raw_records`, `write_raw_records`), `EventWriter` (accepting plain `Mapping` records), `BlobStore`, `Finding`, and `atif.errors` (including `MissingExtraError`). Install `atif[pydantic]` (`pydantic>=2.14.0`) for typed `atif.v1` / `atif.v2` models, typed codec helpers, validation, consolidation, hydration, migration, and normalization.
+- **Dual-mode NDJSON + gzip I/O:** Automatic 4-step format detection (`v1_trajectory`, `v2_events` `.atif-e.jsonl`, `v2_trajectories` `.atif.jsonl`), magic-byte gzip decompression, deterministic gzip output (`mtime=0`), zero-dep `iter_raw_records` / `write_raw_records` / `EventWriter`, typed sans-IO `parse_record` / `dump_record`, and crash-tolerant streaming reads.
 - **Wire-level rule-engine validation:** Streaming `validate()` and in-memory `validate_document()` emitting structured `Finding` values with canonical `kebab-case` rule slugs from [`conformance/rules.json`](../../conformance/rules.json).
 - **Pure-fold consolidation & standalone hydration:** Non-destructive, repeatable `StreamConsolidator` / `consolidate()` (Delta Mode & Self-Contained Mode) and idempotent Phase 3 `hydrate()` / `hydrate_trajectory()`.
 - **Lossless bidirectional `v1.x ↔ v2.0` migration:** Resolver-backed `upgrade_v1()` (forward `continued_trajectory_ref` chains, embedded & external subagents, sandboxed `media_root` SHA-256 digests, promote-by-copy `com.harborframework.v1` round-trip metadata) and multi-root `downgrade_to_v1()` guaranteed to produce valid `atif.v1.Trajectory` models.
@@ -11,7 +11,41 @@ Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** 
 - **Lazy import isolation:** Top-level `atif` uses PEP 562 lazy attribute lookup so `import atif.v1` never loads `atif.v2`, and loading ATIF v2 documents never loads `atif.v1`. Model classes live strictly under `atif.v1` and `atif.v2` (never re-exported at top level).
 - **Versioning policy:** The SDK follows SemVer independently of spec minor releases; `atif.SCHEMA_VERSION` (`"ATIF-v2.0"`) declares the supported specification version.
 
+## Installation
+
+```bash
+# Zero-dependency core (EventWriter with dict/Mapping, iter_raw_records, write_raw_records, detect_format, blobs, findings, errors)
+pip install atif          # or: uv add atif
+
+# Full SDK with Pydantic models, typed I/O, validation, consolidation, hydration, migration, and normalization
+pip install 'atif[pydantic]'   # or: uv add 'atif[pydantic]'
+```
+
+Importing a Pydantic-backed module (`atif.v1`, `atif.v2`, `atif.validation`, `atif.hydration`, `atif.consolidation`, `atif.migration`, `atif.normalization`) or calling a typed codec helper (`load`, `loads`, `load_trajectories`, `dump`, `dumps`, `iter_records`, `write_records`, `parse_record`, `dump_record`) without `pydantic` installed raises `atif.MissingExtraError` (a subclass of both `AtifError` and `ImportError`).
+
 ## Quickstart
+
+### Zero-Dependency Event Streaming (`atif`)
+
+```python
+import atif
+
+with atif.EventWriter("run.atif-e.jsonl", auto_seq=True) as writer:
+    writer.write(
+        {
+            "type": "event",
+            "trajectory_id": "traj-1",
+            "event": {
+                "event_id": "e1",
+                "timestamp": "2026-10-30T12:00:00Z",
+                "trajectory": {"agent": {"name": "demo-agent"}},
+            },
+        }
+    )
+
+for record in atif.iter_raw_records("run.atif-e.jsonl"):
+    print(record["type"], record.get("trajectory_id"))
+```
 
 ### Load Any ATIF Format
 
@@ -140,7 +174,7 @@ enriched_doc = atif.normalize_document_actions(v2_doc, chain, overwrite=False)
 | Area | `atif==1.8.0` (PyPI) | `atif>=2.0.0` |
 | :--- | :--- | :--- |
 | Python requirement | `>=3.11` | `>=3.12` |
-| Pydantic requirement | `>=2.9` | `>=2.14.0` (required for per-call `extra=` and `Field(exclude_if=...)`) |
+| Pydantic requirement | `>=2.9` | Optional via `atif[pydantic]` (`>=2.14.0`, for per-call `extra=` and `Field(exclude_if=...)`); core `atif` has zero runtime dependencies |
 | License | MIT | Apache-2.0 (`LICENSE` + `NOTICE` bundled in sdist/wheel) |
 | Versioning policy | `MAJOR.MINOR` tracked spec version | SDK SemVer independent of spec (`atif.SCHEMA_VERSION = "ATIF-v2.0"`) |
 | Model namespaces | Flat top-level `atif.*` (17 exports) | Versioned `atif.v1.*` and `atif.v2.*` (top-level `atif` exports functions/types/constants only) |
@@ -183,23 +217,28 @@ Requires Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
 ```bash
 cd sdks/python
 
-# Install package and dev dependencies
-uv sync --dev
+# Install full SDK (with optional `pydantic` extra) and dev dependencies
+uv sync --dev --extra pydantic
 
 # Lint and format check
-uv run ruff check .
-uv run ruff format --check .
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
 
 # Static type check
-uv run ty check
+uv run --no-sync ty check
 
 # Run unit, schema-parity, differential, property, and conformance tests
-uv run pytest
+uv run --no-sync pytest
+
+# Verify zero-dependency core without `pydantic`
+uv sync --dev --no-extra pydantic
+uv run --no-sync pytest tests/test_no_pydantic.py
 
 # Optional: include the 12-trajectory Harbor fc76b3a round-trip corpus test
-ATIF_HARBOR_CORPUS_DIR=/path/to/harbor-fc76b3a uv run pytest
+uv sync --dev --extra pydantic
+ATIF_HARBOR_CORPUS_DIR=/path/to/harbor-fc76b3a uv run --no-sync pytest
 
 # Verify lowest-direct dependency floor resolves and passes tests
-uv sync --dev --resolution lowest-direct
-uv run pytest
+uv sync --dev --extra pydantic --resolution lowest-direct
+uv run --no-sync pytest
 ```

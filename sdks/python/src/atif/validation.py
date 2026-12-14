@@ -27,9 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol, TextIO, runtime_checkable
 
-from pydantic import ValidationError
-from pydantic_core import PydanticSerializationError
-
+from atif._optional import require_pydantic
 from atif.codec import (
     _UTF8_BOM,
     DEFAULT_LIMITS,
@@ -51,9 +49,15 @@ from atif.codec import (
 )
 from atif.errors import AtifDecodeError, LimitExceededError
 from atif.findings import Finding, Severity
-from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
-from atif.v2.primitives import SHA256_URN_RE, V2_SCHEMA_VERSION_RE, ts_key
-from atif.v2.records import (
+
+require_pydantic("atif.validation")
+
+from pydantic import ValidationError  # noqa: E402
+from pydantic_core import PydanticSerializationError  # noqa: E402
+
+from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument  # noqa: E402
+from atif.v2.primitives import SHA256_URN_RE, V2_SCHEMA_VERSION_RE, ts_key  # noqa: E402
+from atif.v2.records import (  # noqa: E402
     _KNOWN_RECORD_TYPES,
     _RECORD_ADAPTER,
     AtifRecord,

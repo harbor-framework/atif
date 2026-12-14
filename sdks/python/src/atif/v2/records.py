@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Discriminator, Tag, TypeAdapter
 
+from atif._json_utils import KNOWN_RECORD_TYPES as _KNOWN_RECORD_TYPES
 from atif.v2.models import (
     DocumentMeta,
     ExtensionPayload,
@@ -93,10 +94,6 @@ _rebuild_manifest_models(
     manifest_trajectory_record_cls=ManifestTrajectoryRecord,
 )
 MetaRecord.model_rebuild()
-
-_KNOWN_RECORD_TYPES: frozenset[str] = frozenset(
-    {"meta", "event", "session", "trajectory", "step", "extension"}
-)
 
 
 def _record_tag(value: Any) -> str | None:

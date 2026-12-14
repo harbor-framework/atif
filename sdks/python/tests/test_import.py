@@ -63,6 +63,7 @@ _EXPECTED_LAZY_EXPORTS = {
     "Finding",
     "LimitExceededError",
     "MigrationError",
+    "MissingExtraError",
     "NoopActionNormalizer",
     "ReadLimits",
     "Rule",
@@ -83,6 +84,7 @@ _EXPECTED_LAZY_EXPORTS = {
     "fold_tool_name",
     "hydrate",
     "hydrate_trajectory",
+    "iter_raw_records",
     "iter_records",
     "load",
     "load_trajectories",
@@ -95,6 +97,7 @@ _EXPECTED_LAZY_EXPORTS = {
     "validate",
     "validate_bytes",
     "validate_document",
+    "write_raw_records",
     "write_records",
 }
 
@@ -121,6 +124,8 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "_LAZY",
         "_LAZY_SUBPACKAGES",
         "_INTERNAL_SUBMODULES",
+        "_json_utils",
+        "_optional",
         "Any",
         "TYPE_CHECKING",
         "import_module",
@@ -191,7 +196,7 @@ def test_lazy_import_isolation_in_fresh_subprocesses() -> None:
         proc = _run_python(
             f"import sys, {target}; "
             "loaded = {m for m in sys.modules if m == 'atif' or m.startswith('atif.')}; "
-            "allowed = {'atif', 'atif._version'} "
+            "allowed = {'atif', 'atif._version', 'atif._optional', 'atif.errors'} "
             "| {m for m in loaded if m == 'atif.v1' or m.startswith('atif.v1.')}; "
             f"assert {target!r} in loaded, loaded; "
             "assert loaded <= allowed, loaded"

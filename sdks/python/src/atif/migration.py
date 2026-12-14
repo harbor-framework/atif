@@ -27,24 +27,28 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from pydantic import ValidationError
-
+from atif._optional import require_pydantic
 from atif.errors import MigrationError
 from atif.findings import Finding, Severity
-from atif.hydration import _deep_copy_value, hydrate
-from atif.normalization import ActionNormalizer, normalize_document_actions
-from atif.v2.canonical_actions import (
+
+require_pydantic("atif.migration")
+
+from pydantic import ValidationError  # noqa: E402
+
+from atif.hydration import _deep_copy_value, hydrate  # noqa: E402
+from atif.normalization import ActionNormalizer, normalize_document_actions  # noqa: E402
+from atif.v2.canonical_actions import (  # noqa: E402
     CanonicalAction,
     CanonicalMultiAction,
     CanonicalSubagent,
 )
-from atif.v2.documents import (
+from atif.v2.documents import (  # noqa: E402
     DEFAULT_MAX_DELTA_DEPTH,
     AtifTrajectoriesDocument,
     TrajectoryWithSteps,
 )
-from atif.v2.extensions import V1_EXTENSION_NAMESPACE
-from atif.v2.models import (
+from atif.v2.extensions import V1_EXTENSION_NAMESPACE  # noqa: E402
+from atif.v2.models import (  # noqa: E402
     Action,
     AgentMetadata,
     CompactionInfo,
@@ -62,8 +66,8 @@ from atif.v2.models import (
     Trajectory,
     VcsInfo,
 )
-from atif.v2.primitives import WireModel, ts_key
-from atif.v2.records import SessionRecord
+from atif.v2.primitives import WireModel, ts_key  # noqa: E402
+from atif.v2.records import SessionRecord  # noqa: E402
 
 if TYPE_CHECKING:
     from atif.v1.trajectory import Trajectory as V1Trajectory

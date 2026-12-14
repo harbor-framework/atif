@@ -41,17 +41,21 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from atif._optional import require_pydantic
 
-from atif.v2.canonical_actions import CanonicalAction
-from atif.v2.documents import (
+require_pydantic("atif.hydration")
+
+from pydantic import BaseModel  # noqa: E402
+
+from atif.v2.canonical_actions import CanonicalAction  # noqa: E402
+from atif.v2.documents import (  # noqa: E402
     DEFAULT_MAX_DELTA_DEPTH,
     AtifTrajectoriesDocument,
     TrajectoryWithSteps,
     _resolve_delta_steps_shallow,
 )
-from atif.v2.extensions import V1_EXTENSION_NAMESPACE
-from atif.v2.models import (
+from atif.v2.extensions import V1_EXTENSION_NAMESPACE  # noqa: E402
+from atif.v2.models import (  # noqa: E402
     AgentMetadataPatch,
     ContentPart,
     DocumentManifest,
@@ -63,8 +67,8 @@ from atif.v2.models import (
     Step,
     StepMetrics,
 )
-from atif.v2.primitives import ts_key
-from atif.v2.records import (
+from atif.v2.primitives import ts_key  # noqa: E402
+from atif.v2.records import (  # noqa: E402
     ExtensionRecord,
     ManifestTrajectoryRecord,
     SessionRecord,

@@ -45,11 +45,97 @@ jobs:
       - name: Sync dependencies and run checks
         working-directory: sdks/python
         run: |
-          uv sync --dev
-          uv run ruff check .
-          uv run ruff format --check .
-          uv run ty check
-          uv run pytest
+          uv sync --dev --extra pydantic
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+          uv run --no-sync ty check
+          uv run --no-sync pytest
+
+  core-no-pydantic:
+    name: Core Zero-Dependency Test (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync without pydantic and test zero-dependency core
+        working-directory: sdks/python
+        run: |
+          uv sync --dev --no-extra pydantic
+          uv run --no-sync python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pydantic') is None else 1)"
+          uv run --no-sync pytest tests/test_no_pydantic.py
+
+      - name: Verify built wheel round-trip into atif[pydantic]
+        working-directory: sdks/python
+        run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
+          uv build --wheel --out-dir "$out_dir"
+          set -- "$out_dir"/atif-*.whl
+          wheel="$1"
+          uv run --isolated --no-project --with "$wheel" python - "$wheel" "$out_dir/events.atif-e.jsonl" <<'PY'
+          import importlib.util
+          import sys
+          import zipfile
+
+          import atif
+
+          assert importlib.util.find_spec("pydantic") is None
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+              meta_lines = zf.read(meta_name).decode("utf-8").splitlines()
+          req_lines = [
+              " ".join(line.split()).replace(" ;", ";")
+              for line in meta_lines
+              if line.startswith("Requires-Dist:")
+          ]
+          assert req_lines == ["Requires-Dist: pydantic>=2.14.0; extra == 'pydantic'"], req_lines
+          assert "Provides-Extra: pydantic" in meta_lines, meta_lines
+
+          with atif.EventWriter(sys.argv[2], create_time="2026-10-30T10:00:00Z", auto_seq=True) as w:
+              w.write(
+                  {
+                      "type": "event",
+                      "trajectory_id": "t1",
+                      "event": {
+                          "event_id": "e1",
+                          "timestamp": "2026-10-30T10:00:01Z",
+                          "trajectory": {"agent": {"name": "zero-dep"}},
+                      },
+                  }
+              )
+              w.write(
+                  {
+                      "type": "event",
+                      "trajectory_id": "t1",
+                      "event": {
+                          "event_id": "e2",
+                          "timestamp": "2026-10-30T10:00:02Z",
+                          "step": {"source": "user", "content": [{"text": "hello"}]},
+                      },
+                  }
+              )
+          PY
+          uv run --extra pydantic python - "$out_dir/events.atif-e.jsonl" <<'PY'
+          import sys
+
+          import atif
+          from atif import v2
+
+          records = list(atif.iter_records(sys.argv[1]))
+          assert len(records) == 3
+          assert isinstance(records[0], v2.MetaRecord)
+          assert isinstance(records[1], v2.EventRecord)
+          assert isinstance(records[2], v2.EventRecord)
+          assert [records[1].event.seq, records[2].event.seq] == [1, 2]
+          findings = atif.validate(sys.argv[1])
+          assert findings == [], findings
+          PY
 
   lowest-direct:
     name: Lowest-Direct Dependency Floor (Python 3.12)
@@ -66,5 +152,5 @@ jobs:
       - name: Sync lowest-direct dependencies and run tests
         working-directory: sdks/python
         run: |
-          uv sync --dev --resolution lowest-direct
-          uv run pytest
+          uv sync --dev --extra pydantic --resolution lowest-direct
+          uv run --no-sync pytest

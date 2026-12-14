@@ -25,7 +25,10 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
 ]
-dependencies = [
+dependencies = []
+
+[project.optional-dependencies]
+pydantic = [
     # Required for per-call `extra=` validation overrides and `Field(exclude_if=...)`,
     # matching Harbor's own Pydantic floor.
     "pydantic>=2.14.0",

@@ -22,6 +22,7 @@ _LAZY: dict[str, str] = {
     "Finding": ".findings",
     "LimitExceededError": ".errors",
     "MigrationError": ".errors",
+    "MissingExtraError": ".errors",
     "NoopActionNormalizer": ".normalization",
     "ReadLimits": ".codec",
     "Rule": ".validation",
@@ -42,6 +43,7 @@ _LAZY: dict[str, str] = {
     "fold_tool_name": ".normalization",
     "hydrate": ".hydration",
     "hydrate_trajectory": ".hydration",
+    "iter_raw_records": ".codec",
     "iter_records": ".codec",
     "load": ".codec",
     "load_trajectories": ".codec",
@@ -54,6 +56,7 @@ _LAZY: dict[str, str] = {
     "validate": ".validation",
     "validate_bytes": ".validation",
     "validate_document": ".validation",
+    "write_raw_records": ".codec",
     "write_records": ".codec",
 }
 
@@ -101,6 +104,7 @@ __all__ = [
     "Finding",
     "LimitExceededError",
     "MigrationError",
+    "MissingExtraError",
     "NoopActionNormalizer",
     "ReadLimits",
     "Rule",
@@ -123,6 +127,7 @@ __all__ = [
     "fold_tool_name",
     "hydrate",
     "hydrate_trajectory",
+    "iter_raw_records",
     "iter_records",
     "load",
     "load_trajectories",
@@ -135,6 +140,7 @@ __all__ = [
     "validate",
     "validate_bytes",
     "validate_document",
+    "write_raw_records",
     "write_records",
 ]
 
@@ -150,11 +156,13 @@ if _TYPE_CHECKING:
         dump,
         dump_record,
         dumps,
+        iter_raw_records,
         iter_records,
         load,
         load_trajectories,
         loads,
         parse_record,
+        write_raw_records,
         write_records,
     )
     from .consolidation import StreamConsolidator, consolidate
@@ -163,6 +171,7 @@ if _TYPE_CHECKING:
         AtifError,
         LimitExceededError,
         MigrationError,
+        MissingExtraError,
         UnsupportedFormatError,
         UnsupportedVersionError,
     )

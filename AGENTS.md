@@ -68,5 +68,5 @@ node scripts/sync-mintlify.mjs --check
 ### Python SDK (`sdks/python/`)
 
 ```bash
-(cd sdks/python && uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run pytest)
+(cd sdks/python && uv sync --dev --extra pydantic && uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync ty check && uv run --no-sync pytest)
 ```
