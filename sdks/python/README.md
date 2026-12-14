@@ -1,24 +1,26 @@
 # `atif` — Python SDK for ATIF
 
-Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** supporting both archival **ATIF v1.0–v1.8** (`atif.v1`, behavior-frozen port of `harbor-framework/harbor@fc76b3a`) and **ATIF v2.0** (`atif.v2`, aligned with [`spec/v2.0/SPEC.md`](../../spec/v2.0/SPEC.md)).
+Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** supporting both archival **ATIF v1.0–v1.8** (`atif.v1`, behavior-frozen port of `harbor-framework/harbor@fc76b3a`) and **ATIF v2.0** (`atif.v2`, aligned with [`spec/v2.0/SPEC.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/spec/v2.0/SPEC.md)).
 
 - **Zero-dependency core + optional Pydantic extra:** Base `atif` has **no** runtime dependencies (Python `>=3.12`, `py.typed`) and supports format detection (`detect_format`), streaming raw NDJSON/gzip I/O (`iter_raw_records`, `write_raw_records`), `EventWriter` (accepting plain `Mapping` records), `BlobStore`, `Finding`, and `atif.errors` (including `MissingExtraError`). Install `atif[pydantic]` (`pydantic>=2.14.0`) for typed `atif.v1` / `atif.v2` models, typed codec helpers, validation, consolidation, hydration, migration, and normalization.
 - **Dual-mode NDJSON + gzip I/O:** Automatic 4-step format detection (`v1_trajectory`, `v2_events` `.atif-e.jsonl`, `v2_trajectories` `.atif.jsonl`), magic-byte gzip decompression, deterministic gzip output (`mtime=0`), zero-dep `iter_raw_records` / `write_raw_records` / `EventWriter`, typed sans-IO `parse_record` / `dump_record`, and crash-tolerant streaming reads.
-- **Wire-level rule-engine validation:** Streaming `validate()` and in-memory `validate_document()` emitting structured `Finding` values with canonical `kebab-case` rule slugs from [`conformance/rules.json`](../../conformance/rules.json).
+- **Wire-level rule-engine validation:** Streaming `validate()` and in-memory `validate_document()` emitting structured `Finding` values with canonical `kebab-case` rule slugs from [`conformance/rules.json`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/conformance/rules.json).
 - **Pure-fold consolidation & standalone hydration:** Non-destructive, repeatable `StreamConsolidator` / `consolidate()` (Delta Mode & Self-Contained Mode) and idempotent Phase 3 `hydrate()` / `hydrate_trajectory()`.
 - **Lossless bidirectional `v1.x ↔ v2.0` migration:** Resolver-backed `upgrade_v1()` (forward `continued_trajectory_ref` chains, embedded & external subagents, sandboxed `media_root` SHA-256 digests, promote-by-copy `com.harborframework.v1` round-trip metadata) and multi-root `downgrade_to_v1()` guaranteed to produce valid `atif.v1.Trajectory` models.
-- **Action-scoped canonical normalization:** Opt-in `ActionNormalizer` protocol, `ActionNormalizerChain`, `NoopActionNormalizer`, `fold_tool_name`, and pure `normalize_*_actions()` helpers (built-in cross-harness mapping tables arrive in Wave 2; see [`ROADMAP.md`](./ROADMAP.md)).
+- **Action-scoped canonical normalization:** Opt-in `ActionNormalizer` protocol, `ActionNormalizerChain`, `NoopActionNormalizer`, `fold_tool_name`, and pure `normalize_*_actions()` helpers (built-in cross-harness mapping tables arrive in Wave 2; see [`ROADMAP.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/ROADMAP.md)).
 - **Lazy import isolation:** Top-level `atif` uses PEP 562 lazy attribute lookup so `import atif.v1` never loads `atif.v2`, and loading ATIF v2 documents never loads `atif.v1`. Model classes live strictly under `atif.v1` and `atif.v2` (never re-exported at top level).
 - **Versioning policy:** The SDK follows SemVer independently of spec minor releases; `atif.SCHEMA_VERSION` (`"ATIF-v2.0"`) declares the supported specification version.
 
 ## Installation
 
+This release candidate requires Python 3.12 or later. Pin the version to try it.
+
 ```bash
 # Zero-dependency core (EventWriter with dict/Mapping, iter_raw_records, write_raw_records, detect_format, blobs, findings, errors)
-pip install atif          # or: uv add atif
+pip install 'atif==2.0.0rc1'          # or: uv add 'atif==2.0.0rc1'
 
 # Full SDK with Pydantic models, typed I/O, validation, consolidation, hydration, migration, and normalization
-pip install 'atif[pydantic]'   # or: uv add 'atif[pydantic]'
+pip install 'atif[pydantic]==2.0.0rc1'   # or: uv add 'atif[pydantic]==2.0.0rc1'
 ```
 
 Importing a Pydantic-backed module (`atif.v1`, `atif.v2`, `atif.validation`, `atif.hydration`, `atif.consolidation`, `atif.migration`, `atif.normalization`) or calling a typed codec helper (`load`, `loads`, `load_trajectories`, `dump`, `dumps`, `iter_records`, `write_records`, `parse_record`, `dump_record`) without `pydantic` installed raises `atif.MissingExtraError` (a subclass of both `AtifError` and `ImportError`).
@@ -199,16 +201,12 @@ enriched_doc = atif.normalize_document_actions(v2_doc, chain, overwrite=False)
 
 For strict archival ATIF v1.x spec compliance (such as `session_id` required on `<= ATIF-v1.6`, `audio` gated to `>= ATIF-v1.8`, and embedded `subagent_trajectory_ref.trajectory_id` resolution), use `atif.validate()`.
 
-## PyPI Publishing Note
-
-The `atif` distribution on PyPI is already solely owned by `alexgshaw` (Harbor maintainer); only PyPI trusted publishing configuration remains before cutting releases from this repository.
-
 ## Further Documentation
 
-- [`PORTING.md`](./PORTING.md) — Completed Wave 1 package architecture and upstream Harbor `fc76b3a` inventory.
-- [`ROADMAP.md`](./ROADMAP.md) — Wave 2+ backlog, performance follow-ups, and known edge cases.
-- [`conformance/README.md`](../../conformance/README.md) — Language-agnostic folder-per-case conformance suite and canonical rule slug registry (`conformance/rules.json`).
-- [`conformance/v2/migration/README.md`](../../conformance/v2/migration/README.md) — `com.harborframework.v1` round-trip extension key catalog and v1.x equivalence contract.
+- [`PORTING.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/PORTING.md) — Completed Wave 1 package architecture and upstream Harbor `fc76b3a` inventory.
+- [`ROADMAP.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/ROADMAP.md) — Wave 2+ backlog, performance follow-ups, and known edge cases.
+- [`conformance/README.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/conformance/README.md) — Language-agnostic folder-per-case conformance suite and canonical rule slug registry (`conformance/rules.json`).
+- [`conformance/v2/migration/README.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/conformance/v2/migration/README.md) — `com.harborframework.v1` round-trip extension key catalog and v1.x equivalence contract.
 
 ## Local Development
 

@@ -2,7 +2,7 @@
 name = "atif"
 # Keep in sync with `src/atif/_version.py` (`uv_build` requires a static version;
 # parity is enforced in `tests/test_import.py`).
-version = "2.0.0.dev0"
+version = "2.0.0rc1"
 description = "Python SDK for the Agent Trajectory Interchange Format (ATIF)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -18,7 +18,6 @@ keywords = [
     "observability",
 ]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",

@@ -5,4 +5,4 @@ between ``__version__`` and ``importlib.metadata.version("atif")`` is enforced
 by ``tests/test_import.py``.
 """
 
-__version__ = "2.0.0.dev0"
+__version__ = "2.0.0rc1"
