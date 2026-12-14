@@ -45,6 +45,15 @@ ATIF's rich semantics provide a common foundation for an ecosystem of tools acro
 - **If you run evals or RL**: Compare runs across frameworks and models on equal footing: the same steps, the same action names, the same token and cost fields.
 - **If you debug trajectories**: See what actually happened including the retries, rewinds, and subagents that most logs quietly throw away.
 
+<Card
+  title="Why ATIF, and why not just OpenTelemetry?"
+  icon="activity"
+  href="/guides/opentelemetry"
+  cta="Read how ATIF & OTel work together"
+>
+  OpenTelemetry is the live instrumentation and telemetry wire standard for spans, logs, and metrics. ATIF captures crash-tolerant trajectory logs and durable session records for offline analysis, evaluation, and training, rather than replacing OTLP as a runtime monitoring transport. Contributors to both are working together so semantics stay consistent and converge.
+</Card>
+
 ## From live stream to rich record
 
 ATIF has a stream-friendly event format optimized for live activity that consolidates into an analysis-friendly format easy for humans or agents to understand.

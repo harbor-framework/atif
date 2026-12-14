@@ -1,0 +1,72 @@
+---
+title: "ATIF & OpenTelemetry"
+sidebarTitle: "ATIF & OpenTelemetry"
+description: "How ATIF and OpenTelemetry complement each other: live instrumentation and telemetry wire standard vs. durable trajectory storage format, integration paths, and ongoing semantic convergence."
+---
+
+Teams already instrumenting agents with [OpenTelemetry (OTel)](https://opentelemetry.io) often ask why another format exists. The short answer: **ATIF and OpenTelemetry do different jobs, complement each other, and can be used together.**
+
+OpenTelemetry is the **live instrumentation and telemetry wire standard** (OTLP spans, logs, and metrics) built for runtime observability, alerting, latency, and cost monitoring. ATIF is the **durable storage and interchange format** with a semantic data model built for offline analysis, evaluation, debugging, replay, SQL warehousing, and model training.
+
+ATIF v2.0 ([working draft](/spec/v2.0)) also includes an append-only `.atif-e.jsonl` event log. That stream is a crash-tolerant capture log designed for deterministic consolidation into `.atif.jsonl`, not a replacement for OTLP as a runtime monitoring transport.
+
+## Why ATIF alongside OpenTelemetry?
+
+| Dimension | OpenTelemetry (OTel) | ATIF (v2.0 working draft) |
+| :--- | :--- | :--- |
+| **Primary role** | Live instrumentation and telemetry wire protocol (OTLP) | Portable trajectory storage and interchange format |
+| **Core unit** | Individual operational signals (spans, logs/events, metrics) | Complete agent runs (`Session`, `Trajectory`, `Step`, `Action`) |
+| **Optimized for** | Real-time production monitoring, latency, error rates, and alerts | Offline evaluation, trajectory replay, cross-harness SQL analytics, and supervised fine-tuning or RL training |
+| **Agent-specific semantics** | General-purpose runtime telemetry with GenAI semantic conventions | Ordered steps with colocated tool calls and outputs, non-linear lineage (subagents, forks, retries, rewinds), context compaction, and normalized canonical actions |
+
+Separating the telemetry wire layer from the trajectory record lets teams keep different sampling, retention, and storage policies for operational monitoring versus long-lived evaluation and training archives.
+
+---
+
+## How they connect
+
+You do not need to replace OpenTelemetry to adopt ATIF. The two standards connect along three paths, with tooling at different stages of maturity:
+
+1. **Export (`ATIF → OTel`, available for ATIF v1.x)**: [`harbor-atif2otel`](https://github.com/harbor-framework/harbor/tree/main/packages/harbor-atif2otel) (a Python library and Harbor plugin) converts ATIF v1.x `trajectory.json` files into OpenTelemetry `ResourceSpans` using OpenInference span kinds (`AGENT`, `LLM`, `TOOL`, and nested `AGENT` for subagents). It does not emit OTel `gen_ai.*` conventions or read ATIF v2.0 input today.
+2. **Correlate with shared trace context (ATIF v2.0 working draft)**: Store OpenTelemetry `trace_id` and `span_id` inside a reverse-DNS or RFC 3986 URI-namespaced JSON object on `Trajectory.extensions`, `Step.extensions`, or `Action.extensions`. No standard OTel-correlation namespace is finalized yet (aligning on one is part of the ongoing crosswalk work), and trace links resolve only while the tracing backend retains the corresponding trace.
+3. **Synthesize (`OTel → ATIF`, custom today / lossless convergence in progress)**: Teams can reconstruct ATIF trajectories from OTel GenAI spans and events collected over OTLP, though today this requires custom stitching logic because OTel GenAI conventions do not yet carry explicit trajectory IDs, branch lineage, or per-turn message deltas.
+
+<Note>
+  **Preserving trace IDs across consolidation:** For streaming `.atif-e.jsonl` producers, attach persistent `trace_id` and `span_id` fields to the inner payload (`event.trajectory.extensions`, `event.step.extensions`, or `event.action.extensions`) rather than `TrajectoryEvent.extensions`, which holds transport-only metadata and is not copied onto consolidated records. Whenever an update writes to a namespace key, emit the complete namespace object because extension consolidation uses top-level key replace across merged trajectory patches, step slices, and action updates (see [Field-Level Merge and Folding Rules](/spec/v2.0#field-level-merge-and-folding-rules)).
+</Note>
+
+---
+
+## How concepts line up (illustrative)
+
+There is no normative OTel-to-ATIF mapping specification yet, and [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai) are in Development status as of December 2026. The table below maps ATIF v2.0 to OTel GenAI conventions (distinct from `harbor-atif2otel`'s current OpenInference attributes) to show how core concepts approximate each other today:
+
+| OpenTelemetry GenAI | ATIF v2.0 (working draft) | Notes |
+| :--- | :--- | :--- |
+| `gen_ai.conversation.id` | `session_id` | Multi-turn conversation grouping; one conversation maps to one session containing one or more trajectories. |
+| `invoke_agent` span(s) | `Trajectory` | One execution path within a session; subagents, forks, and retries map to linked sibling trajectories in ATIF. |
+| Inference / `chat` span | `Step` (`source: "agent"`) | `user` and non-LLM `system` steps have no inference span; compaction steps whose summary came from an LLM call can still correspond to an inference span. |
+| `execute_tool` span | `Action` | ATIF colocates tool invocation, output, timing, errors, and optional `Action.canonical` on one `Action` object. |
+| `gen_ai.usage.*` | `StepMetrics` | May require normalization when instrumentations report provider-native (exclusive) counts; ATIF enforces inclusive accounting (`input_tokens` includes cache tokens; `output_tokens` includes reasoning tokens). |
+
+---
+
+## Working together toward semantic convergence
+
+ATIF contributors are participating in the [OpenTelemetry GenAI Semantic Conventions](https://github.com/open-telemetry/semantic-conventions-genai) SIG (see [open-telemetry/semantic-conventions-genai#338](https://github.com/open-telemetry/semantic-conventions-genai/issues/338) and related issue [#309](https://github.com/open-telemetry/semantic-conventions-genai/issues/309)) and the [Agentic AI Foundation (AAIF) Observability & Traceability Working Group](https://github.com/aaif/wg-observability-and-traceability) to keep semantics consistent and prevent drift between the two ecosystems.
+
+Discussion areas:
+
+- **Lossless `OTel → ATIF` synthesis**: Exploring additive OTel GenAI attributes for trajectory identity, parent-trajectory lineage (subagents and forks), causal step-to-tool linking, and per-turn message deltas so trajectories can be reconstructed from OTel signals without brittle heuristics.
+- **Shared vocabulary and crosswalk**: Documenting exact mappings across `session`, `trajectory`, `conversation`, `step`, `compaction`, token usage, and multimodal content parts, along with a shared extension namespace for OTel trace correlation.
+- **Streaming trajectory events over OTLP**: Exploring structured OTLP log events for crash-tolerant harness emission that can consolidate directly into ATIF records.
+
+ATIF scopes domain-specific trajectory concerns (such as the 28-variant [Canonical Actions catalog](/spec/v2.0/references/canonical-actions), RL training fields `prompt_token_ids`, `completion_token_ids`, and `logprobs`, and self-contained `.atif.tar.zst` blob archives) to ATIF rather than proposing them for general-purpose OpenTelemetry conventions.
+
+---
+
+## Related reading
+
+- [Ecosystem & Integrations](/guides/ecosystem): agent harnesses, observability platforms, DuckDB/BigQuery analytics, and eval/RL pipelines
+- [Quickstart](/guides/quickstart): emit streaming `.atif-e.jsonl` events and consolidated `.atif.jsonl` trajectories
+- [ATIF v2.0 Specification](/spec/v2.0): normative record model, consolidation algorithm, and extension rules

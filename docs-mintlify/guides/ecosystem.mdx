@@ -25,10 +25,10 @@ See **[Translating Native Harness Formats](/spec/v2.0/references/harness-example
 
 ## Observability & OpenTelemetry
 
-ATIF complements runtime telemetry standards like **OpenTelemetry (OTel)** rather than competing with them:
+ATIF complements runtime telemetry standards like **OpenTelemetry (OTel)** rather than competing with them (see [ATIF & OpenTelemetry](/guides/opentelemetry) for the full comparison, concept mapping, and semantic convergence work):
 
-- **OpenTelemetry Bridge (`harbor-atif2otel`)**: Converts consolidated ATIF trajectories into structured OTel traces and spans (trajectory → root trace, steps → LLM spans, actions → tool execution spans) so agent runs appear natively inside existing APM and tracing backends.
-- **Native Trace Correlation**: Attach persistent OpenTelemetry `trace_id`/`span_id` correlation in `Trajectory.extensions`, `Step.extensions`, or `Action.extensions` (which survive consolidation), while transport-only metadata (such as raw log offsets or broker sequence numbers) lives in `TrajectoryEvent.extensions`.
+- **OpenTelemetry Bridge ([`harbor-atif2otel`](https://github.com/harbor-framework/harbor/tree/main/packages/harbor-atif2otel))**: Converts ATIF v1.x `trajectory.json` files into OpenTelemetry spans using OpenInference span kinds; see [ATIF & OpenTelemetry](/guides/opentelemetry#how-they-connect) for mapping details and v2.0 status.
+- **Trace Correlation**: Store persistent OpenTelemetry `trace_id`/`span_id` fields inside a reverse-DNS or URI-namespaced object on `Trajectory.extensions`, `Step.extensions`, or `Action.extensions` (no standard correlation namespace is finalized yet; transport-only metadata stays on `TrajectoryEvent.extensions`).
 - **Observability Platforms**: External tracing and evaluation tools — including **Arize Phoenix**, **NVIDIA NeMo Relay**, **Langfuse**, and **Letta (`@letta-ai/trajectory`)** — integrate ATIF trajectories for debugging, prompt inspection, and cross-agent comparison.
 
 ---
