@@ -10,11 +10,28 @@ ATIF v2.0 is a major revision designed for streaming harnesses, non-linear execu
   **Interactive Visual Walkthrough & Normative Mapping:** For a visual, side-by-side tour of how ATIF evolved from v1.x to v2.0, open the **[ATIF 2.0 Interactive Explainer](https://mbleigh.github.io/harbor/)**. For the complete field-by-field normative upgrade contract and `com.harborframework.v1` round-trip schema, see **[ATIF v1.x to v2.0 Migration](/spec/v2.0/references/v1-migration)**.
 </Tip>
 
+## Harbor & Ecosystem v1 to v2 Transition Policy
+
+Nothing breaks at launch. Existing ATIF v1.x files remain valid and readable, and Harbor rolls out v2 in two phases:
+
+1. **Launch (December 2026):** No change to existing Harbor output. Every agent keeps writing `agent/trajectory.json` (`ATIF-v1.8`).
+2. **Dual-write window (through March 31, 2027):** Once Harbor adds v2 read/write support, agents with a v2 mapper (Claude Code and Codex first) write all three files per run:
+   - `agent/trajectory.json` (v1, from Harbor's existing converter)
+   - `agent/trajectory.atif.jsonl` (v2 consolidated trajectory, from the mapper)
+   - `agent/trajectory.atif-e.jsonl` (v2 event stream, from the mapper)
+
+   Agents without a v2 mapper keep writing `agent/trajectory.json`, with an opt-in setting to also emit an upgraded v2 file. Harbor reads `trajectory.atif.jsonl` when present and falls back to `trajectory.json`.
+3. **Default switch (April 1, 2027):** Every agent writes `trajectory.atif.jsonl` by default (either via a v2 mapper or via `upgrade_v1()`). Writing `trajectory.json` becomes opt-in, with at least **3 months' notice** before that opt-in is removed. Harbor continues reading v1 files for archival runs and custom v1 agents.
+
+<Tip>
+  **Building an agent harness?** Contribute a v2 mapper in `harbor-framework/atif` or ship one as a plugin so your users get native v2 output during the dual-write window.
+</Tip>
+
 ## Transition Strategy: Lossless Round-Tripping & Dual-Write
 
-Every valid ATIF v1.0–v1.8 document upgrades losslessly to ATIF v2.0, and downgrading back to v1.x recovers full semantic equivalence when the `extensions["com.harborframework.v1"]` compatibility namespace is preserved (with `Step.timestamp` normalized to UTC RFC 3339 `Z`).
+Every valid ATIF v1.0-v1.8 document upgrades losslessly to ATIF v2.0, and downgrading back to v1.x recovers full semantic equivalence when the `extensions["com.harborframework.v1"]` compatibility namespace is preserved (with `Step.timestamp` normalized to UTC RFC 3339 `Z`).
 
-During ecosystem migration, producers are encouraged to **dual-write** legacy `trajectory.json` (`ATIF-v1.8`) alongside `.atif.jsonl` (`ATIF-v2.0`) until downstream viewers, evaluators, and training pipelines adopt v2.0. Consumers should implement the 4-step [format detector](/guides/quickstart#consumer-path-detect-format--stream-records) so they read both v1.x JSON and v2.0 NDJSON transparently.
+During ecosystem migration, producers should **dual-write** legacy `trajectory.json` (`ATIF-v1.8`) alongside `trajectory.atif.jsonl` (`ATIF-v2.0`) until downstream viewers, evaluators, and training pipelines adopt v2.0. Consumers can call `atif.load_trajectories()` in the Python SDK or implement the 4-step [format detector](/guides/quickstart#consumer-path-detect-format--stream-records) to read both v1.x JSON and v2.0 NDJSON transparently.
 
 ---
 

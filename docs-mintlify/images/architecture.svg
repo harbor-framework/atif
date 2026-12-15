@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-labelledby="atif-arch-title atif-arch-desc">
+  <title id="atif-arch-title">ATIF v2.0 Architecture</title>
+  <desc id="atif-arch-desc">Agent harnesses and OpenTelemetry streams map into append-only ATIF v2 events (.atif-e.jsonl), which the ATIF SDK validates, consolidates, hydrates, and migrates into ATIF v2 trajectories (.atif.jsonl) for Harbor, the ATIF CLI and Explorer, evaluation pipelines, and SQL warehouses.</desc>
+  <defs>
+    <style>
+      .bg { fill: #fafafa; }
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 600; fill: #18181b; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #52525b; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; font-weight: 500; fill: #27272a; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; fill: #71717a; }
+      .node { fill: #ffffff; stroke: #d4d4d8; stroke-width: 1.25; rx: 8; }
+      .node-accent { fill: #f4f4f5; stroke: #a1a1aa; stroke-width: 1.5; rx: 10; }
+      .node-core { fill: #18181b; stroke: #18181b; stroke-width: 1.5; rx: 10; }
+      .core-title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 600; fill: #fafafa; }
+      .core-sub { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #d4d4d8; }
+      .line { fill: none; stroke: #71717a; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#71717a" />
+    </marker>
+  </defs>
+
+  <rect class="bg" width="920" height="560" rx="14" />
+
+  <!-- Row 1: Sources -->
+  <text class="label" x="32" y="34">Agent Harnesses &amp; Telemetry</text>
+
+  <rect class="node" x="32" y="46" width="134" height="44" />
+  <text class="title" x="99" y="73" text-anchor="middle">Claude Code</text>
+
+  <rect class="node" x="180" y="46" width="134" height="44" />
+  <text class="title" x="247" y="73" text-anchor="middle">Codex</text>
+
+  <rect class="node" x="328" y="46" width="134" height="44" />
+  <text class="title" x="395" y="73" text-anchor="middle">Cursor</text>
+
+  <rect class="node" x="476" y="46" width="134" height="44" />
+  <text class="title" x="543" y="73" text-anchor="middle">Antigravity</text>
+
+  <rect class="node" x="624" y="46" width="134" height="44" />
+  <text class="title" x="691" y="73" text-anchor="middle">OpenTelemetry</text>
+
+  <rect class="node" x="772" y="46" width="116" height="44" />
+  <text class="title" x="830" y="73" text-anchor="middle">Other Agents</text>
+
+  <!-- Arrows Row 1 -> Row 2 -->
+  <line class="line" x1="99" y1="90" x2="99" y2="116" marker-end="url(#arrow)" />
+  <line class="line" x1="247" y1="90" x2="247" y2="116" marker-end="url(#arrow)" />
+  <line class="line" x1="395" y1="90" x2="395" y2="116" marker-end="url(#arrow)" />
+  <line class="line" x1="543" y1="90" x2="543" y2="116" marker-end="url(#arrow)" />
+  <line class="line" x1="691" y1="90" x2="691" y2="116" marker-end="url(#arrow)" />
+  <line class="line" x1="830" y1="90" x2="830" y2="116" marker-end="url(#arrow)" />
+
+  <!-- Row 2: Mappers -->
+  <rect class="node" x="32" y="122" width="856" height="44" />
+  <text class="title" x="460" y="142" text-anchor="middle">Harness Mappers &amp; Native Emitters</text>
+  <text class="subtitle" x="460" y="158" text-anchor="middle">Translate native session logs, OTel spans, or live harness loops into ATIF v2 events</text>
+
+  <!-- Arrow Row 2 -> Row 3 -->
+  <line class="line" x1="460" y1="166" x2="460" y2="196" marker-end="url(#arrow)" />
+
+  <!-- Row 3: ATIF v2 Events -->
+  <rect class="node-accent" x="230" y="202" width="460" height="58" />
+  <text class="title" x="460" y="226" text-anchor="middle">ATIF v2 Events</text>
+  <text class="mono" x="460" y="246" text-anchor="middle">*.atif-e.jsonl  (append-only live stream)</text>
+
+  <!-- Arrow Row 3 -> Row 4 -->
+  <line class="line" x1="460" y1="260" x2="460" y2="290" marker-end="url(#arrow)" />
+
+  <!-- Row 4: ATIF SDK -->
+  <rect class="node-core" x="230" y="296" width="460" height="62" />
+  <text class="core-title" x="460" y="322" text-anchor="middle">ATIF v2 SDK</text>
+  <text class="core-sub" x="460" y="344" text-anchor="middle">Validate  ·  Consolidate  ·  Hydrate  ·  Migrate (v1 ↔ v2)</text>
+
+  <!-- Arrow Row 4 -> Row 5 -->
+  <line class="line" x1="460" y1="358" x2="460" y2="388" marker-end="url(#arrow)" />
+
+  <!-- Row 5: ATIF v2 Trajectories -->
+  <rect class="node-accent" x="230" y="394" width="460" height="58" />
+  <text class="title" x="460" y="418" text-anchor="middle">ATIF v2 Trajectories</text>
+  <text class="mono" x="460" y="438" text-anchor="middle">*.atif.jsonl  /  *.atif.tar.zst  (consolidated record)</text>
+
+  <!-- Fan-out Row 5 -> Row 6 -->
+  <line class="line" x1="460" y1="452" x2="460" y2="472" />
+  <line class="line" x1="138" y1="472" x2="786" y2="472" />
+  <line class="line" x1="138" y1="472" x2="138" y2="490" marker-end="url(#arrow)" />
+  <line class="line" x1="352" y1="472" x2="352" y2="490" marker-end="url(#arrow)" />
+  <line class="line" x1="566" y1="472" x2="566" y2="490" marker-end="url(#arrow)" />
+  <line class="line" x1="786" y1="472" x2="786" y2="490" marker-end="url(#arrow)" />
+
+  <!-- Row 6: Consumers -->
+  <rect class="node" x="32" y="496" width="212" height="46" />
+  <text class="title" x="138" y="517" text-anchor="middle">Harbor</text>
+  <text class="subtitle" x="138" y="533" text-anchor="middle">Viewer, RewardKit, Hub</text>
+
+  <rect class="node" x="256" y="496" width="192" height="46" />
+  <text class="title" x="352" y="517" text-anchor="middle">ATIF CLI &amp; Explorer</text>
+  <text class="subtitle" x="352" y="533" text-anchor="middle">Inspect, diff, DuckDB UI</text>
+
+  <rect class="node" x="460" y="496" width="212" height="46" />
+  <text class="title" x="566" y="517" text-anchor="middle">Evals &amp; RL Pipelines</text>
+  <text class="subtitle" x="566" y="533" text-anchor="middle">Scoring, SFT, fine-tuning</text>
+
+  <rect class="node" x="684" y="496" width="204" height="46" />
+  <text class="title" x="786" y="517" text-anchor="middle">SQL Warehouses</text>
+  <text class="subtitle" x="786" y="533" text-anchor="middle">BigQuery, DuckDB, Parquet</text>
+</svg>

@@ -20,6 +20,75 @@ Line 1 of every ATIF v2.0 file is a `type: "meta"` header that declares `schema_
 
 ---
 
+## Python SDK Quickstart (`atif`)
+
+The official Python SDK ships in two layers (Python 3.12+):
+
+- `atif`: zero runtime dependencies. Reads and writes raw JSONL records as plain dicts (`iter_raw_records`, `write_raw_records`, `EventWriter`, `detect_format`).
+- `atif[pydantic]`: adds typed `atif.v1` and `atif.v2` Pydantic models, rule-engine validation, stream consolidation, hydration, and bidirectional v1/v2 migration.
+
+```bash
+pip install 'atif==2.0.0rc1'             # zero-dependency core
+pip install 'atif[pydantic]==2.0.0rc1'   # typed models, validate, consolidate, migrate
+```
+
+### Write Events, Consolidate, Validate, and Read
+
+```python
+import atif
+from atif import v2
+from atif.findings import has_errors
+
+# 1. Stream append-only events during a run
+with atif.EventWriter("run.atif-e.jsonl", auto_seq=True) as writer:
+    writer.write(
+        v2.EventRecord(
+            trajectory_id="traj-1",
+            event=v2.TrajectoryEvent(
+                event_id="e1",
+                timestamp="2026-10-30T12:00:00Z",
+                trajectory=v2.TrajectoryPatch(
+                    agent=v2.AgentMetadataPatch(name="demo-agent")
+                ),
+            ),
+        )
+    )
+    writer.write(
+        v2.EventRecord(
+            trajectory_id="traj-1",
+            event=v2.TrajectoryEvent(
+                event_id="e2",
+                timestamp="2026-10-30T12:00:01Z",
+                step=v2.StepEvent(
+                    source="user",
+                    content=[v2.ContentPartEvent(text="Run pytest on auth.")],
+                ),
+            ),
+        )
+    )
+
+# 2. Consolidate events into a trajectory document and write it out
+events_doc = atif.load("run.atif-e.jsonl")
+consolidated = atif.consolidate(events_doc)
+hydrated = atif.hydrate(consolidated, recompute=False)
+atif.dump(hydrated, "run.atif.jsonl")
+
+# 3. Validate the output
+findings = atif.validate("run.atif.jsonl")
+if has_errors(findings):
+    for f in findings:
+        print(f.line, f.severity, f.rule_id, f.message)
+
+# 4. Load any ATIF file (v1 JSON, v2 events, or v2 trajectories) as consolidated v2
+doc = atif.load_trajectories("run.atif.jsonl")
+for entry in doc.trajectories:
+    print(entry.trajectory_id, entry.trajectory.status, len(entry.steps))
+```
+
+For zero-dependency dict streaming, `upgrade_v1()` / `downgrade_to_v1()`, and `ReadLimits` tuning, see [SDKs & Tooling](/guides/sdks-and-tooling).
+
+---
+
 ## Producer Path A: Emit a Consolidated Trajectory (`.atif.jsonl`)
 
 If your harness or post-hoc converter already has completed turns, emit a `.atif.jsonl` file directly. Every line is a self-contained JSON object wrapped in the `AtifRecord` envelope:

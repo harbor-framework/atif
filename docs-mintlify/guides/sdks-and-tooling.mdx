@@ -1,6 +1,6 @@
 ---
 title: "SDKs & Tooling"
-description: "Current status of the standalone atif Python SDK skeleton, planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
+description: "Current status of the atif Python SDK (2.0.0rc1), planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
 ---
 
 ATIF is designed as a language-agnostic specification backed by machine-readable schemas and a shared conformance suite. This page documents what is shipping today in `harbor-framework/atif` and what is on the SDK and CLI roadmap.
@@ -13,7 +13,7 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Protocol Buffers (`proto3`)** | `spec/v2.0/schema/atif.proto` | **Available** | 1:1 wire schema with `buf.yaml`; passes `buf lint` and `buf build` cleanly for multi-language codegen. |
 | **Warehouse SQL DDL** | `spec/v2.0/schema/warehouse.sql` | **Available** | Normalized 6-table BigQuery / DuckDB DDL validated via `sqlglot`. |
 | **Conformance Suite** | `conformance/` | **Available** | Language-agnostic valid/invalid fixtures for v1.x and v2.0 plus deterministic consolidation golden pairs. |
-| **Python SDK (`atif`)** | `sdks/python/` | **Package Skeleton (`2.0.0.dev0`)** | Installable `uv_build` package ready for Harbor ATIF extraction and v2.0 model/consolidator implementation. |
+| **Python SDK (`atif`)** | `sdks/python/` | **Available (`2.0.0rc1` on PyPI)** | Zero-dependency core (`atif`) plus `atif[pydantic]` extra with v1/v2 models, rule-engine validation, consolidation, hydration, and lossless v1/v2 migration. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
 | **Standalone `atif` CLI** | `tools/cli/` *(planned)* | **Planned** | `validate`, `consolidate`, `upgrade`, `downgrade`, and `inspect` commands. |
@@ -22,29 +22,27 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 
 ## Python SDK (`sdks/python/`)
 
-The standalone Python distribution **`atif`** lives in [`sdks/python/`](https://github.com/harbor-framework/atif/tree/main/sdks/python). Right now it is intentionally a **minimal package skeleton** (`version = "2.0.0.dev0"`, Python `>= 3.12`, `uv_build`, `pydantic >= 2.14.0`, PEP 561 `py.typed`) with CI linting (`ruff`), type checking (`ty`), and smoke tests (`pytest`).
+The official Python package **`atif`** (`2.0.0rc1` on [PyPI](https://pypi.org/project/atif/2.0.0rc1/)) lives in [`sdks/python/`](https://github.com/harbor-framework/atif/tree/main/sdks/python) and requires Python `>= 3.12`. It ships in two layers:
 
-### Planned Extraction & v2.0 Roadmap
+- **`atif` (zero dependencies):** Format detection (`detect_format`), streaming raw NDJSON/gzip I/O (`iter_raw_records`, `write_raw_records`), `EventWriter` accepting plain dicts, `BlobStore`, `Finding`, and `atif.errors`.
+- **`atif[pydantic]` (`pydantic >= 2.14.0`):** Typed `atif.v1` and `atif.v2` Pydantic models, typed codec helpers (`load`, `load_trajectories`, `dump`), wire-level rule-engine validation (`validate`, `validate_document`), pure-fold stream consolidation (`consolidate`), hydration (`hydrate`), lossless `upgrade_v1()` / `downgrade_to_v1()`, and pluggable `ActionNormalizer` chains.
 
-Rather than inventing throwaway model stubs, the Python SDK will be populated in two focused milestones (tracked in [`sdks/python/PORTING.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/PORTING.md)):
+```bash
+pip install 'atif==2.0.0rc1'             # zero-dependency core
+pip install 'atif[pydantic]==2.0.0rc1'   # full SDK with Pydantic models
+```
 
-1. **Extract Harbor's Existing ATIF v1.x Code**: Port Harbor's battle-tested models (`src/harbor/models/trajectories/*`), validator (`trajectory_validator.py`), utilities (`trajectory_utils.py`), and unit tests into `atif` so Harbor and third-party Python projects share one standalone dependency.
-2. **Add Full ATIF v2.0 Support**:
-   - Strongly typed Pydantic v2 models for `AtifRecord`, `AtifEventsDocument`, `AtifTrajectoriesDocument`, `Action`, and all `CanonicalAction` variants.
-   - Automatic format detection (`v1.x` JSON vs `v2.0` `events` / `trajectories`).
-   - Reference implementation of the 3-phase Stream Consolidation Algorithm (`.atif-e.jsonl` → `.atif.jsonl` / `.atif.tar.zst`).
-   - Lossless `upgrade_v1_to_v2` and `downgrade_v2_to_v1` converters.
-   - Automated conformance runner executing every folder-per-case fixture under `conformance/`.
+See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/README.md) for full API examples and [`sdks/python/ROADMAP.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/ROADMAP.md) for Wave 2 work (harness mappers and CLI).
 
 ### Local Development Commands
 
 ```bash
 cd sdks/python
-uv sync --dev
-uv run ruff check .
-uv run ruff format --check .
-uv run ty check
-uv run pytest
+uv sync --dev --extra pydantic
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync ty check
+uv run --no-sync pytest
 ```
 
 ---
