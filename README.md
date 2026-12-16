@@ -1,8 +1,8 @@
 # Agent Trajectory Interchange Format (ATIF)
 
-[![PyPI stable](https://img.shields.io/pypi/v/atif?label=PyPI%20stable)](https://pypi.org/project/atif/) · [Try 2.0.0rc1 on PyPI](https://pypi.org/project/atif/2.0.0rc1/)
+[Docs](https://atif.harborframework.com/) · [v2.0 Spec](./spec/v2.0/SPEC.md) · [PyPI (`1.8` / `2.0.0rc1`)](https://pypi.org/project/atif/2.0.0rc1/) · [ATIF & OpenTelemetry](https://atif.harborframework.com/guides/opentelemetry) · [Discord](https://discord.gg/QVvyhRw5UQ)
 
-**ATIF** is an open, vendor-neutral format for recording, streaming, evaluating, and analyzing AI agent trajectories.
+**ATIF** is an open, vendor-neutral format for recording AI agent runs in one predictable shape—so you can debug, evaluate, query, and train on trajectories across harnesses without writing another parser.
 
 Born in the [Harbor](https://github.com/harbor-framework/harbor) benchmarking ecosystem and built with the wider agent tooling community, ATIF v2.0 uses one dual-mode NDJSON format for **live harness event streaming** (`.atif-e.jsonl`) and **consolidated analytical trajectories** (`.atif.jsonl`). The format ships with matching JSON Schema 2020-12, Protobuf v3, and BigQuery/DuckDB SQL definitions.
 
@@ -11,6 +11,31 @@ Born in the [Harbor](https://github.com/harbor-framework/harbor) benchmarking ec
 ![ATIF v2.0 architecture: agent harnesses and OpenTelemetry map into append-only .atif-e.jsonl events, which the ATIF SDK validates, consolidates, hydrates, and migrates into .atif.jsonl trajectories for Harbor, CLI/Explorer tools, evals, and SQL warehouses.](./docs-mintlify/images/architecture.svg)
 
 Harnesses append small JSON lines as events happen (`.atif-e.jsonl`), so a crash never wipes out a run. A deterministic consolidation pass folds those events into numbered steps with colocated tool inputs and outputs (`.atif.jsonl`), ready for viewers, evals, RL pipelines, and SQL.
+
+## Why ATIF Alongside OpenTelemetry?
+
+OpenTelemetry handles live instrumentation and telemetry transport (OTLP spans, logs, and metrics). ATIF is the durable trajectory storage and interchange format built for offline evaluation, replay, SQL analytics, and model training. You can use both together—correlate runs with shared OTel trace IDs via `extensions`, or map OTel telemetry into ATIF trajectories (see the [ATIF & OpenTelemetry guide](https://atif.harborframework.com/guides/opentelemetry) for what works today and ongoing convergence).
+
+## Where to Start
+
+| If you want to... | Use this |
+| :--- | :--- |
+| **Emit live logs from a Python harness** | Zero-dependency `atif` (`EventWriter` to `.atif-e.jsonl`) |
+| **Validate, consolidate, or analyze runs** | `atif[pydantic]` (typed models, consolidation, hydration, validation) |
+| **Upgrade existing Harbor v1.x files** | `atif.upgrade_v1()` (lossless v1.0–v1.8 to v2.0 migration) |
+| **Convert emitted OTel to ATIF v2** | Custom mapping today (built-in support in progress) — see the [ATIF & OpenTelemetry guide](https://atif.harborframework.com/guides/opentelemetry) |
+| **Generate Go, Rust, TypeScript, or Java types** | [`spec/v2.0/schema/atif.proto`](./spec/v2.0/schema/atif.proto) with Buf, or [JSON Schema](./spec/v2.0/schema/atif-record.schema.json) |
+
+## What an ATIF File Looks Like
+
+Every `.atif.jsonl` file is plain newline-delimited JSON—a header line, a trajectory summary, and one line per step (minimal example):
+
+```jsonl
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories"}}
+{"type":"trajectory","trajectory_id":"traj-1","trajectory":{"status":"completed","agent":{"name":"my-agent","model":{"name":"gemini-4-neon"}}}}
+{"type":"step","trajectory_id":"traj-1","step":{"step_id":1,"source":"user","content":[{"type":"text","text":"Run pytest."}]}}
+{"type":"step","trajectory_id":"traj-1","step":{"step_id":2,"source":"agent","content":[{"type":"action","action_id":"call_1"}],"actions":[{"action_id":"call_1","name":"Bash","arguments":{"command":"pytest"},"output":[{"type":"text","text":"1 passed"}],"canonical":{"type":"shell_command","shell_command":{"command":"pytest","exit_code":0}}}]}}
+```
 
 ## Python Quickstart
 
@@ -54,6 +79,20 @@ findings = atif.validate("run.atif.jsonl")
 
 See the full [Python SDK README](./sdks/python/README.md) and [documentation site](https://atif.harborframework.com/) for v1 migration, large-record limits, and canonical action normalization.
 
+## Use with AI Coding Agents
+
+Let your coding agent read the spec and schemas directly instead of hand-writing glue code:
+
+```bash
+npx skills add https://atif.harborframework.com
+```
+
+Or connect the hosted Docs MCP server at `https://atif.harborframework.com/mcp` ([setup guide](https://atif.harborframework.com/ai-agents)).
+
+## Coming from ATIF v1.x?
+
+ATIF v1.8 stays readable and stable on PyPI (`pip install atif`). The `2.0.0rc1` SDK includes lossless `upgrade_v1()` and `downgrade_to_v1()` helpers, and Harbor plans to keep v1 supported through a dual-write period ahead of switching defaults on April 1, 2027. See the [v1.x to v2.0 Migration Guide](https://atif.harborframework.com/guides/migrating-from-v1).
+
 ## Why ATIF v2.0?
 
 - **Dual-Mode Unified NDJSON**: Append-only streaming event logs (`.atif-e.jsonl`) and consolidated multi-trajectory documents (`.atif.jsonl`) share one universal `AtifRecord` envelope and deterministic consolidation semantics.
@@ -92,7 +131,7 @@ atif/
 └── .github/workflows/     # CI workflows for specs/schemas, docs site, and Python SDK
 ```
 
-## Quickstart: Validate & Build Locally
+## Local Development & Validation
 
 ### Validate Specifications, Schemas, & Conformance Suite
 
