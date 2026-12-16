@@ -47,11 +47,11 @@ def ts_key(value: str) -> int:
 
     if ss_s == "60":
         base_59 = datetime.fromisoformat(f"{date_part}T{hh_s}:{mm_s}:59{offset}")
-        utc_59 = base_59.astimezone(UTC)
-        if utc_59.hour != 23 or utc_59.minute != 59:
-            raise ValueError(f"invalid leap second timestamp (must be UTC 23:59:60): {value!r}")
         delta = base_59 - _EPOCH
-        whole_seconds = delta.days * 86_400 + delta.seconds + 1
+        sec_59 = delta.days * 86_400 + delta.seconds
+        if sec_59 % 86_400 != 86_399:
+            raise ValueError(f"invalid leap second timestamp (must be UTC 23:59:60): {value!r}")
+        whole_seconds = sec_59 + 1
         return whole_seconds * _NANOS_PER_SECOND + nanos
 
     base = datetime.fromisoformat(f"{date_part}T{hh_s}:{mm_s}:{ss_s}{offset}")
