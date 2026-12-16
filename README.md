@@ -12,9 +12,7 @@ Born in the [Harbor](https://github.com/harbor-framework/harbor) benchmarking ec
 
 Harnesses append small JSON lines as events happen (`.atif-e.jsonl`), so a crash never wipes out a run. A deterministic consolidation pass folds those events into numbered steps with colocated tool inputs and outputs (`.atif.jsonl`), ready for viewers, evals, RL pipelines, and SQL.
 
-## Why ATIF Alongside OpenTelemetry?
-
-OpenTelemetry handles live instrumentation and telemetry transport (OTLP spans, logs, and metrics). ATIF is the durable trajectory storage and interchange format built for offline evaluation, replay, SQL analytics, and model training. You can use both together—correlate runs with shared OTel trace IDs via `extensions`, or map OTel telemetry into ATIF trajectories (see the [ATIF & OpenTelemetry guide](https://atif.harborframework.com/guides/opentelemetry) for what works today and ongoing convergence).
+> **Using OpenTelemetry?** OpenTelemetry handles live telemetry transport; ATIF is the durable trajectory format for evals, replay, and training. See [ATIF & OpenTelemetry](https://atif.harborframework.com/guides/opentelemetry) for how they compare and work together.
 
 ## Where to Start
 
