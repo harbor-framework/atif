@@ -26,7 +26,7 @@ Harnesses append small JSON lines as events happen (`.atif-e.jsonl`), so a crash
 
 ## What an ATIF File Looks Like
 
-Every `.atif.jsonl` file is plain newline-delimited JSON—a header line, a trajectory summary, and one line per step (minimal example):
+Every `.atif.jsonl` file is plain newline-delimited JSON beginning with a header line. A minimal example:
 
 ```jsonl
 {"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories"}}
