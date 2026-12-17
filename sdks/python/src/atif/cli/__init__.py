@@ -129,6 +129,44 @@ def _write_events(events: Sequence[dict[str, Any]], dest: Path) -> None:
             writer.write(rec)
 
 
+def _write_v1_outputs(
+    doc: Any,
+    *,
+    src: Path,
+    stem: str,
+    base_dir: Path,
+    out_file: Path | None,
+) -> list[Path]:
+    v1_list = atif.downgrade_to_v1(doc)
+    if not v1_list:
+        raise ValueError(f"No trajectories found in {src}")
+    written: list[Path] = []
+    if len(v1_list) == 1:
+        dest = out_file if out_file is not None else base_dir / f"{stem}.trajectory.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            json.dumps(v1_list[0].model_dump(mode="json", exclude_none=True), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        written.append(dest)
+        return written
+    multi_dir = out_file.parent if out_file is not None else base_dir
+    multi_stem = (
+        out_file.name.removesuffix(".trajectory.json")
+        if out_file is not None and out_file.name.endswith(".trajectory.json")
+        else (out_file.stem if out_file is not None else stem)
+    )
+    for idx, item in enumerate(v1_list, 1):
+        dest = multi_dir / f"{multi_stem}.{idx}.trajectory.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            json.dumps(item.model_dump(mode="json", exclude_none=True), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        written.append(dest)
+    return written
+
+
 def _convert_single_file(
     src: Path,
     *,
@@ -144,64 +182,40 @@ def _convert_single_file(
     base_dir = out_dir if out_dir is not None else src.parent
     written: list[Path] = []
 
-    if target_version == "v1":
-        doc = atif.load_trajectories(src)
-        v1_list = atif.downgrade_to_v1(doc)
-        if not v1_list:
-            raise ValueError(f"No trajectories found in {src}")
-        if len(v1_list) == 1:
-            dest = out_file if out_file is not None else base_dir / f"{stem}.trajectory.json"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(
-                json.dumps(v1_list[0].model_dump(mode="json", exclude_none=True), indent=2) + "\n",
-                encoding="utf-8",
-            )
-            written.append(dest)
-            return written
-        multi_dir = out_file.parent if out_file is not None else base_dir
-        multi_stem = (
-            out_file.name.removesuffix(".trajectory.json")
-            if out_file is not None and out_file.name.endswith(".trajectory.json")
-            else (out_file.stem if out_file is not None else stem)
-        )
-        for idx, item in enumerate(v1_list, 1):
-            dest = multi_dir / f"{multi_stem}.{idx}.trajectory.json"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(
-                json.dumps(item.model_dump(mode="json", exclude_none=True), indent=2) + "\n",
-                encoding="utf-8",
-            )
-            written.append(dest)
-        return written
-
-    # Check if input is already ATIF v1.x or v2.0 before trying harness mappers.
+    detected = None
     if agent is None:
         try:
             detected = atif.detect_format(src)
         except AtifError:
             detected = None
-        if detected is not None and detected.kind == "v1_trajectory":
+
+    if detected is not None:
+        if target_version == "v1":
+            if detected.kind == "v1_trajectory":
+                loaded = atif.load(src)
+                doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
+            else:
+                doc = atif.load_trajectories(src)
+            return _write_v1_outputs(doc, src=src, stem=stem, base_dir=base_dir, out_file=out_file)
+        if detected.kind == "v1_trajectory":
             loaded = atif.load(src)
             doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
             dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
             dest.parent.mkdir(parents=True, exist_ok=True)
             atif.dump(doc, dest)
-            written.append(dest)
-            return written
-        if detected is not None and detected.kind == "v2_events":
+            return [dest]
+        if detected.kind == "v2_events":
             doc = atif.load_trajectories(src)
             dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
             dest.parent.mkdir(parents=True, exist_ok=True)
             atif.dump(doc, dest)
-            written.append(dest)
-            return written
-        if detected is not None and detected.kind == "v2_trajectories":
+            return [dest]
+        if detected.kind == "v2_trajectories":
             dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
             if dest.resolve() != src.resolve():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 atif.dump(atif.load_trajectories(src), dest)
-            written.append(dest)
-            return written
+            return [dest]
 
     events = adapters.convert_to_events(
         src,
@@ -221,6 +235,11 @@ def _convert_single_file(
     from atif.adapters._common.events import consolidate_events
 
     doc = consolidate_events(events, bundle=True)
+    if target_version == "v1":
+        written.extend(
+            _write_v1_outputs(doc, src=src, stem=stem, base_dir=base_dir, out_file=out_file)
+        )
+        return written
     dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
     dest.parent.mkdir(parents=True, exist_ok=True)
     atif.dump(doc, dest)
@@ -274,18 +293,11 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     out_file = out_arg if out_arg is not None and out_dir is None else None
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
-        resolved_out = out_dir.resolve()
-        if batch_root is not None:
-            sources = [
-                p
-                for p in sources
-                if not (
-                    p.resolve().is_relative_to(resolved_out)
-                    and p.name.endswith((".atif.jsonl", ".atif-e.jsonl"))
-                )
-            ]
 
+    written_paths: set[Path] = set()
     for src in sources:
+        if src.resolve() in written_paths:
+            continue
         file_out_dir = (
             out_dir / src.relative_to(batch_root).parent
             if out_dir is not None and batch_root is not None
@@ -302,6 +314,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             agent_version=args.agent_version,
         )
         for p in written:
+            written_paths.add(p.resolve())
             print(p)
     return 0
 

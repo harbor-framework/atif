@@ -95,3 +95,27 @@ def test_cli_edge_cases(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     capsys.readouterr()
     assert (out_dir / "a" / "session.atif.jsonl").exists()
     assert (out_dir / "b" / "session.atif.jsonl").exists()
+
+    # Native harness log converted directly to ATIF v1.
+    direct_v1 = tmp_path / "direct.trajectory.json"
+    assert (
+        main(
+            [
+                "convert",
+                str(FIXTURES / "claude_code" / "minimal.jsonl"),
+                "--to",
+                "v1",
+                "-o",
+                str(direct_v1),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert direct_v1.exists()
+
+    # Batch --to v1 with shared input/output directory preserves existing .atif.jsonl inputs.
+    assert main(["convert", str(out_dir), "--to", "v1", "-o", str(out_dir)]) == 0
+    capsys.readouterr()
+    assert (out_dir / "a" / "session.trajectory.json").exists()
+    assert (out_dir / "b" / "session.trajectory.json").exists()
