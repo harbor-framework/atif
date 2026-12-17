@@ -13,13 +13,14 @@ The Python SDK separates single-stream conversion from multi-session discovery a
 
 ## Built-in Adapters
 
-Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Today the Python SDK ships three zero-dependency adapters under `sdks/python/src/atif/adapters/`:
+Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Today the Python SDK ships four zero-dependency adapters under `sdks/python/src/atif/adapters/`:
 
 | Name | Harness | Default local store locations |
 | :--- | :--- | :--- |
 | `claude-code` | Claude Code | `~/.claude`, `~/.config/claude` |
 | `codex` | Codex CLI | `~/.codex` |
 | `cursor` | Cursor | `~/.cursor` |
+| `otel` | OpenTelemetry (OTLP traces and GenAI logs as JSON, JSONL, or protobuf) | None: pass exported OTLP files directly |
 
 Top-level helpers match `atif.load` and `atif.validate` — `str` arguments are always treated as filesystem paths:
 

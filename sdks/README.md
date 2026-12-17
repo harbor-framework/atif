@@ -8,11 +8,11 @@ All official SDKs are validated against the language-agnostic conformance suite 
 
 | Package | Path | Status | Target Scope |
 | :--- | :--- | :--- | :--- |
-| **Python SDK (`atif`)** | [`sdks/python/`](./python/) | Skeleton (`2.0.0.dev0`) | Extract Harbor's existing ATIF v1.x Pydantic models & validator, then implement full ATIF v2.0 models, format auto-detection, `.atif-e.jsonl` → `.atif.jsonl` consolidation, and v1.x ↔ v2.0 migration. |
+| **Python SDK (`atif`)** | [`sdks/python/`](./python/) | Available (`2.0.0rc1` on PyPI) | Zero-dependency core plus `atif[pydantic]`: ATIF v1.x and v2.0 models, format auto-detection, validation, `.atif-e.jsonl` → `.atif.jsonl` consolidation, hydration, and v1.x ↔ v2.0 migration. |
 | **Go SDK** | `sdks/go/` *(planned)* | Planned | Idiomatic Go types and streaming NDJSON readers/writers generated from and aligned with [`spec/v2.0/schema/atif.proto`](../spec/v2.0/schema/atif.proto). |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | Planned | Zero-dependency TypeScript types, JSON Schema validation bindings, and browser/Node NDJSON utilities for web harnesses and viewers. |
-| **ATIF CLI** | `tools/cli/` *(planned)* | Planned | Standalone CLI for validating, inspecting, consolidating (`.atif-e.jsonl` → `.atif.jsonl`), diffing, and migrating ATIF trajectories. |
-| **Harness Adapters** | *(ecosystem / planned)* | Planned | Reference translators converting native harness logs (Claude Code, Codex, Cursor, Gemini CLI, OpenHands, etc.) into canonical ATIF v2.0 streams — see [`spec/v2.0/references/harness-examples.md`](../spec/v2.0/references/harness-examples.md). |
+| **ATIF CLI** | [`sdks/python/src/atif/cli/`](./python/src/atif/cli/) | Available (after `2.0.0rc1`) | `atif` console script (`atif[cli]`): `agents`, `sessions`, `convert`, `consolidate`, `validate`, `inspect`, `diff`, and `schema`. |
+| **Harness Mappers** | [`sdks/python/src/atif/adapters/`](./python/src/atif/adapters/) | Available (after `2.0.0rc1`) | Zero-dependency mappers from native logs to ATIF v2.0 events: `claude-code`, `codex`, `cursor`, and `otel` (OpenTelemetry OTLP traces and GenAI logs). Third-party mappers register through the `atif.mappers` entry point; see the [Write a Mapper](https://atif.harborframework.com/guides/writing-a-mapper) guide. |
 
 ## Conformance Requirement
 

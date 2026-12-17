@@ -1,6 +1,6 @@
 ---
 title: "SDKs & Tooling"
-description: "Current status of the atif Python SDK (2.0.0rc1), planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
+description: "Current status of the atif Python SDK (2.0.0rc1), harness mappers, the atif CLI, planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
 ---
 
 ATIF is designed as a language-agnostic specification backed by machine-readable schemas and a shared conformance suite. This page documents what is shipping today in `harbor-framework/atif` and what is on the SDK and CLI roadmap.
@@ -14,25 +14,47 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Warehouse SQL DDL** | `spec/v2.0/schema/warehouse.sql` | **Available** | Normalized 6-table BigQuery / DuckDB DDL validated via `sqlglot`. |
 | **Conformance Suite** | `conformance/` | **Available** | Language-agnostic valid/invalid fixtures for v1.x and v2.0 plus deterministic consolidation golden pairs. |
 | **Python SDK (`atif`)** | `sdks/python/` | **Available (`2.0.0rc1` on PyPI)** | Zero-dependency core (`atif`) plus `atif[pydantic]` extra with v1/v2 models, rule-engine validation, consolidation, hydration, and lossless v1/v2 migration. |
+| **Harness Mappers (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (after `2.0.0rc1`)** | Zero-dependency mappers for Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.mappers` entry-point plugins. |
+| **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (after `2.0.0rc1`)** | `agents`, `sessions`, `convert`, `consolidate`, `validate`, `inspect`, `diff`, and `schema`. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
-| **Standalone `atif` CLI** | `tools/cli/` *(planned)* | **Planned** | `validate`, `consolidate`, `upgrade`, `downgrade`, and `inspect` commands. |
 
 ---
 
 ## Python SDK (`sdks/python/`)
 
-The official Python package **`atif`** (`2.0.0rc1` on [PyPI](https://pypi.org/project/atif/2.0.0rc1/)) lives in [`sdks/python/`](https://github.com/harbor-framework/atif/tree/main/sdks/python) and requires Python `>= 3.12`. It ships in two layers:
+The official Python package **`atif`** (`2.0.0rc1` on [PyPI](https://pypi.org/project/atif/2.0.0rc1/)) lives in [`sdks/python/`](https://github.com/harbor-framework/atif/tree/main/sdks/python) and requires Python `>= 3.12`. It ships in layers:
 
 - **`atif` (zero dependencies):** Format detection (`detect_format`), streaming raw NDJSON/gzip I/O (`iter_raw_records`, `write_raw_records`), `EventWriter` accepting plain dicts, `BlobStore`, `Finding`, and `atif.errors`.
 - **`atif[pydantic]` (`pydantic >= 2.14.0`):** Typed `atif.v1` and `atif.v2` Pydantic models, typed codec helpers (`load`, `load_trajectories`, `dump`), wire-level rule-engine validation (`validate`, `validate_document`), pure-fold stream consolidation (`consolidate`), hydration (`hydrate`), lossless `upgrade_v1()` / `downgrade_to_v1()`, and pluggable `ActionNormalizer` chains.
+- **`atif[adapters]`:** Harness mappers in `atif.adapters` that turn native agent logs into ATIF v2.0 events. They add no dependencies; consolidating their output into `.atif.jsonl` uses `atif[pydantic]`.
+- **`atif[cli]` and `atif[all]`:** The `atif` command line tool, with Pydantic for consolidation and validation.
 
 ```bash
 pip install 'atif==2.0.0rc1'             # zero-dependency core
 pip install 'atif[pydantic]==2.0.0rc1'   # full SDK with Pydantic models
 ```
 
-See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/README.md) for full API examples and [`sdks/python/ROADMAP.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/ROADMAP.md) for Wave 2 work (harness mappers and CLI).
+<Note>
+  The mappers and the `atif` CLI landed after `2.0.0rc1` and ship in the next release. Until then, install from source: `pip install 'atif[all] @ git+https://github.com/harbor-framework/atif#subdirectory=sdks/python'`.
+</Note>
+
+See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/README.md) for full API examples, [Write a Mapper](/guides/writing-a-mapper) for adding a harness, and [`sdks/python/ROADMAP.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/ROADMAP.md) for remaining Wave 2 work.
+
+### The `atif` CLI
+
+```bash
+atif agents                                # supported mappers and their log roots
+atif sessions claude-code                  # recent native sessions on this machine
+atif convert session.jsonl                 # harness auto-detected, writes session.atif.jsonl
+atif convert --agent codex --latest        # newest local Codex session
+atif convert otlp-export.jsonl --events    # OTLP traces and logs; also writes .atif-e.jsonl
+atif convert trajectory.json               # ATIF v1 in, v2 out
+atif convert run.atif.jsonl --to v1        # v2 in, v1 out
+atif consolidate run.atif-e.jsonl          # events to trajectories
+atif validate --strict run.atif.jsonl      # non-zero exit on findings; --json for CI
+atif inspect run.atif.jsonl                # agent, model, steps, and token totals
+```
 
 ### Local Development Commands
 
@@ -65,13 +87,12 @@ Because `atif.proto` ships with a `buf.yaml` configuration and maps 1:1 to the A
 
 ---
 
-## Planned Go, TypeScript, & CLI Tooling
+## Planned Go & TypeScript SDKs
 
-The multi-language roadmap in [`sdks/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/README.md) prioritizes three additional deliverables once the Python SDK extraction lands:
+The multi-language roadmap in [`sdks/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/README.md) prioritizes two additional SDKs:
 
 - **Go SDK (`sdks/go/`)**: Backed by generated `atif.proto` packages (`github.com/harbor-framework/atif/proto/atif/v2`), focused on high-throughput stream ingestion, crash-tolerant `.atif-e.jsonl` reading, consolidation, and `.atif.tar.zst` archive packing.
 - **TypeScript SDK (`sdks/typescript/`)**: Shared TypeScript interfaces matching `spec/v2.0/SPEC.md`, Ajv Draft 2020-12 validation helpers, and browser-ready trajectory tree builders for trace UIs.
-- **Standalone CLI (`atif`)**: Single binary / CLI supporting `atif validate`, `atif consolidate`, `atif upgrade`, `atif downgrade`, and `atif inspect` (head-of-file `meta.manifest` summaries).
 
 ---
 

@@ -8,6 +8,8 @@ Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** 
 - **Pure-fold consolidation & standalone hydration:** Non-destructive, repeatable `StreamConsolidator` / `consolidate()` (Delta Mode & Self-Contained Mode) and idempotent Phase 3 `hydrate()` / `hydrate_trajectory()`.
 - **Lossless bidirectional `v1.x ↔ v2.0` migration:** Resolver-backed `upgrade_v1()` (forward `continued_trajectory_ref` chains, embedded & external subagents, sandboxed `media_root` SHA-256 digests, promote-by-copy `com.harborframework.v1` round-trip metadata) and multi-root `downgrade_to_v1()` guaranteed to produce valid `atif.v1.Trajectory` models.
 - **Action-scoped canonical normalization:** Opt-in `ActionNormalizer` protocol, `ActionNormalizerChain`, `NoopActionNormalizer`, `fold_tool_name`, and pure `normalize_*_actions()` helpers (built-in cross-harness mapping tables arrive in Wave 2; see [`ROADMAP.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/ROADMAP.md)).
+- **Harness mappers (`atif.adapters`):** Zero-dependency mappers that turn native agent logs into ATIF v2.0 events for Claude Code (`claude-code`), Codex CLI (`codex`), Cursor (`cursor`), and OpenTelemetry OTLP traces and GenAI logs (`otel`). Third-party packages add mappers through the `atif.mappers` entry-point group.
+- **`atif` command line tool:** `agents`, `sessions`, `convert`, `consolidate`, `validate`, `inspect`, `diff`, and `schema`.
 - **Lazy import isolation:** Top-level `atif` uses PEP 562 lazy attribute lookup so `import atif.v1` never loads `atif.v2`, and loading ATIF v2 documents never loads `atif.v1`. Model classes live strictly under `atif.v1` and `atif.v2` (never re-exported at top level).
 - **Versioning policy:** The SDK follows SemVer independently of spec minor releases; `atif.SCHEMA_VERSION` (`"ATIF-v2.0"`) declares the supported specification version.
 
@@ -24,6 +26,19 @@ pip install 'atif[pydantic]==2.0.0rc1'   # or: uv add 'atif[pydantic]==2.0.0rc1'
 ```
 
 Importing a Pydantic-backed module (`atif.v1`, `atif.v2`, `atif.validation`, `atif.hydration`, `atif.consolidation`, `atif.migration`, `atif.normalization`) or calling a typed codec helper (`load`, `loads`, `load_trajectories`, `dump`, `dumps`, `iter_records`, `write_records`, `parse_record`, `dump_record`) without `pydantic` installed raises `atif.MissingExtraError` (a subclass of both `AtifError` and `ImportError`).
+
+The harness mappers and the `atif` CLI landed after `2.0.0rc1` and ship in the next release. Until then, install them from source:
+
+```bash
+pip install 'atif[all] @ git+https://github.com/harbor-framework/atif#subdirectory=sdks/python'
+```
+
+| Extra | Adds |
+| :--- | :--- |
+| `atif[pydantic]` | Typed models, validation, consolidation, hydration, migration, and normalization |
+| `atif[adapters]` | Harness mappers (no extra dependencies today) |
+| `atif[cli]` | The `atif` command line tool and its Pydantic dependency |
+| `atif[all]` | Everything above |
 
 ## Quickstart
 
@@ -170,6 +185,33 @@ class BashNormalizer:
 chain = atif.ActionNormalizerChain([BashNormalizer(), atif.NoopActionNormalizer()])
 enriched_doc = atif.normalize_document_actions(v2_doc, chain, overwrite=False)
 ```
+
+### Convert Native Agent Logs (`atif.adapters`)
+
+```python
+from atif import adapters
+
+# Harness auto-detected from the file name and first lines; pass agent="codex" etc. to override.
+events = adapters.convert_to_events("session.jsonl")  # plain ATIF-E dicts, zero dependencies
+doc = adapters.convert("session.jsonl")               # consolidated AtifTrajectoriesDocument (atif[pydantic])
+
+for info in adapters.list_mappers():
+    print(info.name, info.label, info.log_roots)
+```
+
+The same conversions are available from the command line:
+
+```bash
+atif agents                              # supported mappers and their log roots
+atif sessions claude-code                # recent native sessions on this machine
+atif convert session.jsonl --events      # writes session.atif.jsonl and session.atif-e.jsonl
+atif convert --agent codex --latest      # newest local Codex session
+atif convert otlp-export.jsonl           # OTLP traces and logs (JSON, JSONL, or protobuf)
+atif validate --strict session.atif.jsonl
+atif inspect session.atif.jsonl
+```
+
+To add a harness, see the [Write a Mapper](https://atif.harborframework.com/guides/writing-a-mapper) guide.
 
 ## Migrating from `atif==1.8.0` to `2.0.0`
 
