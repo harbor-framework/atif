@@ -221,9 +221,12 @@ Or check interactively with the CLI:
 
 ```bash
 atif agents
-atif convert session.jsonl --agent terminus-2 --events -o out.atif.jsonl
-atif validate --strict out.atif.jsonl
+atif convert session.jsonl --agent terminus-2 -o out.atif.jsonl --events-out out.atif-e.jsonl
+atif validate --strict out.atif.jsonl out.atif-e.jsonl
 atif inspect out.atif.jsonl
+
+# Or stream directly through stdout/stdin (pass --format events for raw zero-dep events):
+atif convert session.jsonl --agent terminus-2 --format events | atif consolidate - | atif validate -
 ```
 
 ## Contributing an In-Repo Adapter
