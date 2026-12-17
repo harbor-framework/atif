@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from atif.adapters._common import consolidate_events
-from atif.adapters._common._helpers import normalize_timestamp, utc_now_rfc3339
+from atif.adapters._common._helpers import EPOCH_ISO, normalize_timestamp
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.events import make_atif_event
 
@@ -338,7 +338,7 @@ class CursorTranslator:
     def _finalize_timestamps(self) -> list[dict[str, Any]]:
         self._close_open_agent_step()
         if self._empty_ts_indices:
-            fallback_ts = self._first_ts or utc_now_rfc3339()
+            fallback_ts = self._first_ts or EPOCH_ISO
             for idx in self._empty_ts_indices:
                 _apply_ts(self._events[idx], fallback_ts)
             self._empty_ts_indices.clear()

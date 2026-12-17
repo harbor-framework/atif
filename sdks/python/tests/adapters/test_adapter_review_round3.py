@@ -19,14 +19,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters import detect_mapper
+from atif.adapters import detect_adapter
 from atif.adapters.cursor import blocks as cur_blocks
-from atif.adapters.cursor import (
-    looks_like_cursor,
-    translate_cursor,
-    translate_cursor_to_atif_events,
-)
 from atif.adapters.cursor import norm as cur_norm
+from atif.adapters.cursor.norm import looks_like_cursor
+from atif.adapters.cursor.translator import translate_cursor, translate_cursor_to_atif_events
 from atif.v2 import AtifTrajectoriesDocument
 
 _UUID_1 = "11111111-2222-4333-8444-555555555555"
@@ -114,7 +111,7 @@ def test_cursor_large_prefix_detection_and_session_id_stem_precedence() -> None:
     )
     sample_arr = big_arr[:32768]
     assert looks_like_cursor(sample_arr) is True
-    assert detect_mapper(sample_arr.encode("utf-8"), filename="t.json") == "cursor"
+    assert detect_adapter(sample_arr.encode("utf-8"), filename="t.json") == "cursor"
 
     big_obj = json.dumps(
         {

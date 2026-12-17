@@ -46,7 +46,8 @@ class CursorAdapter:
         )
 
     def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
-        return bool(looks_like_cursor(raw_data, filename=filename))
+        del filename
+        return bool(looks_like_cursor(raw_data))
 
     def convert(
         self,

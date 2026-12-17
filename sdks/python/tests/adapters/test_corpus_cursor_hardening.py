@@ -19,8 +19,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.cursor import looks_like_cursor, translate_cursor
-from atif.adapters.cursor.norm import DEFAULT_MAX_LINE_BYTES, _decode_truncated_obj_prefix
+from atif.adapters.cursor.norm import (
+    DEFAULT_MAX_LINE_BYTES,
+    _decode_truncated_obj_prefix,
+    looks_like_cursor,
+)
+from atif.adapters.cursor.translator import translate_cursor
 from atif.v2 import AtifTrajectoriesDocument
 
 from ._compat import dumps_atif_jsonl, loads_atif_jsonl, validate_trajectories_document_strict

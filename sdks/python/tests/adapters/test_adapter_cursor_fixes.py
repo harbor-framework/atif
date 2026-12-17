@@ -19,13 +19,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.cursor import (
-    looks_like_cursor,
+from atif.adapters.cursor import norm as cur_norm
+from atif.adapters.cursor.norm import looks_like_cursor
+from atif.adapters.cursor.translator import (
+    CursorTranslator,
     translate_cursor,
     translate_cursor_to_atif_events,
 )
-from atif.adapters.cursor import norm as cur_norm
-from atif.adapters.cursor.translator import CursorTranslator
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 _FILE_UUID = "11111111-2222-4333-8444-555555555555"

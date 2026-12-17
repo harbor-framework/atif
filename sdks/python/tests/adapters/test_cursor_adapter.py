@@ -24,12 +24,12 @@ from typing import Any
 import pytest
 
 from atif import adapters
-from atif.adapters.cursor import (
-    looks_like_cursor,
+from atif.adapters.cursor import translator as cur_translator
+from atif.adapters.cursor.norm import looks_like_cursor
+from atif.adapters.cursor.translator import (
     translate_cursor,
     translate_cursor_to_atif_events,
 )
-from atif.adapters.cursor import translator as cur_translator
 from atif.v2 import AtifTrajectoriesDocument, EventRecord, TrajectoryWithSteps
 
 from ._compat import validate_events_strict, validate_trajectories_document_strict
@@ -178,7 +178,7 @@ def test_cursor_translation_tools_reasoning_errors_backfill_and_validation() -> 
     assert actions[1].canonical is not None and actions[1].canonical.shell_command is not None
 
 
-def test_cursor_discovery_and_mapper_detection(tmp_path: Path) -> None:
+def test_cursor_discovery_and_adapter_detection(tmp_path: Path) -> None:
     proj_dir = tmp_path / "projects" / "my-repo" / "agent-transcripts"
     proj_dir.mkdir(parents=True)
     transcript_path = proj_dir / "11111111-2222-3333-4444-555555555555.jsonl"
@@ -213,8 +213,8 @@ def test_cursor_discovery_and_mapper_detection(tmp_path: Path) -> None:
     assert [s.path for s in adapters.discover_sessions("cursor", roots=(flat_root,))] == [flat_path]
 
     # Auto-detection and conversion via public registry API.
-    assert adapters.detect_mapper(transcript_path) == "cursor"
-    assert adapters.detect_mapper(raw_bytes, filename=str(transcript_path)) == "cursor"
+    assert adapters.detect_adapter(transcript_path) == "cursor"
+    assert adapters.detect_adapter(raw_bytes, filename=str(transcript_path)) == "cursor"
     events = adapters.convert_to_events(transcript_path)
     assert len(events) >= 3
     for ev in events:
