@@ -156,3 +156,66 @@ def test_skill_script_omits_exit_code_and_streaming_feed() -> None:
         }
     )
     assert any(ev["event"].get("step", {}).get("source") == "user" for ev in out1)
+
+
+def test_skill_script_outcome_omits_exit_code_and_preserves_error(tmp_path: Path) -> None:
+    """Skill-script outcome patches omit unsupported ``exit_code`` while preserving ``errored``."""
+    cc_log = (
+        '{"type":"user","uuid":"u1","sessionId":"s-sk","timestamp":"2026-10-30T10:00:00Z",'
+        '"message":{"role":"user","content":"run script"}}\n'
+        '{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"s-sk",'
+        '"timestamp":"2026-10-30T10:00:01Z","message":{"id":"m1","role":"assistant",'
+        '"model":"claude-sonnet-4-5","stop_reason":"tool_use","content":['
+        '{"type":"tool_use","id":"c_ok","name":"Bash",'
+        '"input":{"command":"python skills/demo/scripts/ok.py"}},'
+        '{"type":"tool_use","id":"c_fail","name":"Bash",'
+        '"input":{"command":"python skills/demo/scripts/fail.py"}}'
+        "]}}\n"
+        '{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"s-sk",'
+        '"timestamp":"2026-10-30T10:00:02Z","toolUseResult":{"exitCode":0},'
+        '"message":{"role":"user","content":['
+        '{"type":"tool_result","tool_use_id":"c_ok","content":"done"}'
+        "]}}\n"
+        '{"type":"user","uuid":"u3","parentUuid":"u2","sessionId":"s-sk",'
+        '"timestamp":"2026-10-30T10:00:03Z","toolUseResult":{"exitCode":2},'
+        '"message":{"role":"user","content":['
+        '{"type":"tool_result","tool_use_id":"c_fail","content":"boom"}'
+        "]}}\n"
+    )
+    events = adapters.convert_to_events(cc_log, agent="claude-code")
+    ev_path = tmp_path / "sk.atif-e.jsonl"
+    with atif.EventWriter(ev_path, auto_seq=False) as writer:
+        for rec in events:
+            writer.write(rec)
+    assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
+
+    doc = adapters.convert(cc_log, agent="claude-code")
+    actions = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
+    assert actions["c_ok"].errored is False
+    assert actions["c_fail"].errored is True
+    assert actions["c_ok"].canonical is not None
+    assert actions["c_ok"].canonical.type == "skill_script"
+
+
+def test_codex_legacy_chat_function_call_pairs_generated_id(tmp_path: Path) -> None:
+    """Legacy chat ``role: function`` results attach to the generated ``call-*`` ID."""
+    legacy_log = (
+        '{"timestamp":"2026-10-30T10:00:00Z","role":"user","content":"list files"}\n'
+        '{"timestamp":"2026-10-30T10:00:01Z","role":"assistant",'
+        '"function_call":{"name":"shell_command","arguments":"{\\"command\\":\\"ls\\"}"}}\n'
+        '{"timestamp":"2026-10-30T10:00:02Z","role":"function","name":"shell_command",'
+        '"content":"Exit code: 0\\nOutput:\\nREADME.md"}\n'
+    )
+    doc = adapters.convert(legacy_log, agent="codex")
+    actions = [a for s in doc.trajectories[0].steps for a in s.actions]
+    assert len(actions) == 1
+    assert actions[0].action_id == "call-1"
+    assert actions[0].errored is False
+    assert actions[0].output and "README.md" in (actions[0].output[0].text or "")
+    assert actions[0].canonical is not None
+    assert actions[0].canonical.shell_command is not None
+    assert actions[0].canonical.shell_command.exit_code == 0
+
+    out_path = tmp_path / "legacy.atif.jsonl"
+    atif.dump(doc, out_path)
+    assert [f for f in atif.validate(out_path) if f.severity == Severity.ERROR] == []

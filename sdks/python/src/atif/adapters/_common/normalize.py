@@ -107,12 +107,15 @@ def exit_code_canonical(
     *,
     fallback_text: str = "",
 ) -> dict[str, Any] | None:
-    """Builds a minimal canonical `exit_code` patch for shell or skill_script actions."""
+    """Build a minimal canonical ``exit_code`` patch for shell actions.
+
+    ATIF v2.0 ``CanonicalSkillScript`` omits ``exit_code`` and forbids
+    additional properties, so skill-script outcomes return ``None`` while
+    callers still propagate ``errored`` and ``error`` from the exit code.
+    """
     del fallback_text
     if exit_code is None or isinstance(exit_code, bool):
         return None
-    if can_type == "skill_script":
-        return {"skill_script": {"exit_code": exit_code}}
     if can_type == "shell_command":
         return {"shell_command": {"exit_code": exit_code}}
     return None

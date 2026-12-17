@@ -78,13 +78,19 @@ def build_tool_result_action_payload(
     exit_code = extract_exit_code_from_tool_result(entry, flat_text)
     can_type = action_canonical_types.get(call_id)
     exit_canon = exit_code_canonical(can_type, exit_code)
-    if exit_canon is not None and exit_code is not None:
+    if exit_canon is not None:
         action_payload["canonical"] = exit_canon
-        if not has_err_flag and not is_interrupt and exit_code != 0:
-            action_payload["errored"] = True
-            action_payload.setdefault(
-                "error", {"message": (flat_text or f"Exited with code {exit_code}")[:500]}
-            )
+    if (
+        can_type in ("shell_command", "skill_script")
+        and exit_code is not None
+        and not has_err_flag
+        and not is_interrupt
+        and exit_code != 0
+    ):
+        action_payload["errored"] = True
+        action_payload.setdefault(
+            "error", {"message": (flat_text or f"Exited with code {exit_code}")[:500]}
+        )
     child_tid = subagent_child_id(
         call_id, entry, session_id=session_id, action_tool_names=action_tool_names
     )

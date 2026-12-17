@@ -212,6 +212,7 @@ def build_chat_assistant_step(
     *,
     model: str = "",
     model_provider: str = "openai",
+    pending_chat_calls: deque[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Builds an ATIF `agent` step from a chat-format assistant turn."""
     raw_tools_val = data.get("tool_calls")
@@ -223,8 +224,8 @@ def build_chat_assistant_step(
     for tc in raw_tools:
         if not isinstance(tc, Mapping):
             continue
-        fallback_cid = next_call_id()
-        cid = str(tc.get("id") or fallback_cid)
+        raw_cid = str(tc.get("id") or "").strip()
+        cid = raw_cid or next_call_id()
         func = tc.get("function")
         if isinstance(func, Mapping):
             fname = str(func.get("name") or "command")
@@ -232,6 +233,8 @@ def build_chat_assistant_step(
         else:
             fname = str(func or tc.get("name") or "command")
             fargs_raw = tc.get("arguments") or {}
+        if not raw_cid and pending_chat_calls is not None:
+            pending_chat_calls.append((fname, cid))
         fargs = parse_tool_args(fargs_raw, non_mapping_key="raw")
         step_content.append({"action_id": cid})
         act_obj: dict[str, Any] = {
@@ -263,17 +266,34 @@ def build_chat_assistant_step(
     return step_obj
 
 
+def _pop_pending_chat_call(
+    pending_chat_calls: deque[tuple[str, str]] | None, fname: str
+) -> str | None:
+    if not pending_chat_calls:
+        return None
+    if fname:
+        for idx, (pending_name, pending_cid) in enumerate(pending_chat_calls):
+            if pending_name == fname:
+                del pending_chat_calls[idx]
+                return pending_cid
+        return None
+    return pending_chat_calls.popleft()[1]
+
+
 def build_chat_tool_action(
     ts: str,
     raw_content: Any,
     data: Mapping[str, Any],
     next_call_id: Callable[[], str],
     action_canonical_types: Mapping[str, str] | None = None,
+    *,
+    pending_chat_calls: deque[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Builds an ATIF tool outcome payload from a chat-format tool/function message."""
+    explicit_cid = str(data.get("tool_call_id") or data.get("id") or "").strip()
+    fname = str(data.get("name") or "").strip()
     cid = (
-        str(data.get("tool_call_id") or data.get("id") or data.get("name") or "").strip()
-        or next_call_id()
+        explicit_cid or _pop_pending_chat_call(pending_chat_calls, fname) or fname or next_call_id()
     )
     out_str, exit_code, explicit_ok = parse_codex_output_envelope(raw_content)
     if data.get("error"):

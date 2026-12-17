@@ -67,6 +67,7 @@ class CodexTranslator:
         self._user_turn_anchor_ids: list[str | None] = []
         self._action_canonical_types: dict[str, str] = {}
         self._unpaired_call_ids: deque[str] = deque()
+        self._pending_chat_calls: deque[tuple[str, str]] = deque()
         self._prev_total_token_usage: dict[str, int] | None = None
         self._prev_last_token_usage: dict[str, int] | None = None
 
@@ -275,12 +276,25 @@ class CodexTranslator:
                 self.model_provider,
             )
             step = cx_steps.build_chat_assistant_step(
-                ts, parts, data, self.cwd, nx, ct, model=m, model_provider=p
+                ts,
+                parts,
+                data,
+                self.cwd,
+                nx,
+                ct,
+                model=m,
+                model_provider=p,
+                pending_chat_calls=self._pending_chat_calls,
             )
             out.append(self._emit(ts, step=step, reset_dedup=True))
         elif role in ("tool", "function"):
             act = cx_steps.build_chat_tool_action(
-                ts, raw_content, data, self._next_call_id, self._action_canonical_types
+                ts,
+                raw_content,
+                data,
+                self._next_call_id,
+                self._action_canonical_types,
+                pending_chat_calls=self._pending_chat_calls,
             )
             out.extend(self._emit_action(ts, act))
         return out
