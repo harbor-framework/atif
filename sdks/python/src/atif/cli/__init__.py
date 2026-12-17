@@ -37,12 +37,20 @@ def _format_mtime(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_ATIF_GZ_SUFFIXES = (".atif-e.jsonl.gz", ".atif.jsonl.gz")
+_ATIF_SUFFIXES = (*_ATIF_GZ_SUFFIXES, ".atif-e.jsonl", ".atif.jsonl")
+
+
 def _strip_atif_stem(path: Path) -> str:
     name = path.name
-    for suffix in (".atif-e.jsonl.gz", ".atif.jsonl.gz", ".atif-e.jsonl", ".atif.jsonl"):
+    for suffix in _ATIF_SUFFIXES:
         if name.endswith(suffix):
             return name[: -len(suffix)] or "trajectory"
     return path.stem or "trajectory"
+
+
+def _is_batch_input_file(path: Path) -> bool:
+    return path.suffix in {".jsonl", ".json"} or path.name.endswith(_ATIF_GZ_SUFFIXES)
 
 
 def _cmd_agents(args: argparse.Namespace) -> int:
@@ -278,7 +286,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 sorted(
                     p
                     for p in inp.rglob("*")
-                    if not p.is_symlink() and p.is_file() and p.suffix in {".jsonl", ".json"}
+                    if not p.is_symlink() and p.is_file() and _is_batch_input_file(p)
                 )
             )
         else:
