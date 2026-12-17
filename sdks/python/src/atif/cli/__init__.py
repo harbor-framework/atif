@@ -12,43 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standalone ``atif`` command-line interface (issue #10 item #14)."""
+"""Standalone ``atif`` command-line interface (issue #10 item #14).
+
+Single-output commands (``convert``, ``migrate``, ``consolidate``) follow a uniform
+Unix filter contract: accept ``-`` for stdin, write the output stream to stdout by
+default (or to ``-o FILE``), and emit diagnostics/errors to stderr.
+
+Exit codes:
+    - ``0``: success (valid document, identical diff, or clean conversion/sync).
+    - ``1``: runtime/data failure (validation findings, diff differences, corrupt or
+      unrecognized input, missing optional extra, write failure, or sync failure).
+    - ``2``: CLI usage error or missing/unreadable input source.
+"""
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import io
 import json
 import os
 import re
+import stat
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import atif
 from atif import adapters
-from atif.errors import (
-    AmbiguousAdapterError,
-    AtifDecodeError,
-    AtifError,
-    MissingExtraError,
-    UnsupportedFormatError,
-)
+from atif.errors import AtifError, MissingExtraError, UnsupportedFormatError
 from atif.findings import Finding, Severity, has_errors
 
-_SCHEMA_VERSION_RE = re.compile(r"^\d+\.\d+$")
-_KNOWN_SCHEMA_VERSIONS: frozenset[str] = frozenset(
-    {"1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "2.0"}
-)
+_ATIF_GZ_SUFFIXES = (".atif-e.jsonl.gz", ".atif.jsonl.gz", ".trajectory.json.gz")
+_ATIF_SUFFIXES = (*_ATIF_GZ_SUFFIXES, ".atif-e.jsonl", ".atif.jsonl", ".trajectory.json")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class _CliUsageError(Exception):
+    """Raised for invalid CLI arguments or missing/unreadable input sources (exit 2)."""
 
 
 def _format_mtime(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-_ATIF_GZ_SUFFIXES = (".atif-e.jsonl.gz", ".atif.jsonl.gz", ".trajectory.json.gz")
-_ATIF_SUFFIXES = (*_ATIF_GZ_SUFFIXES, ".atif-e.jsonl", ".atif.jsonl", ".trajectory.json")
 
 
 def _strip_atif_stem(path: Path) -> str:
@@ -59,12 +65,105 @@ def _strip_atif_stem(path: Path) -> str:
     return path.stem or "trajectory"
 
 
-def _v1_default_filename(stem: str) -> str:
-    return "trajectory.json" if stem == "trajectory" else f"{stem}.trajectory.json"
+def _safe_session_filename(session_id: str) -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", session_id.strip()).strip("._-")
+    return cleaned or "session"
 
 
-def _is_batch_input_file(path: Path) -> bool:
-    return path.suffix in {".jsonl", ".json"} or path.name.endswith(_ATIF_GZ_SUFFIXES)
+def _has_trailing_sep(raw: str) -> bool:
+    return raw.endswith(("/", os.sep)) or (bool(os.altsep) and raw.endswith(os.altsep))
+
+
+def _read_stdin_bytes() -> bytes:
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return bytes(buf.read())
+    return sys.stdin.read().encode("utf-8")
+
+
+def _write_stdout_bytes(data: bytes) -> None:
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        sys.stdout.write(data.decode("utf-8"))
+        sys.stdout.flush()
+
+
+def _require_input_file(raw: str, *, dir_hint: str = "") -> Path:
+    path = Path(raw).expanduser()
+    if not path.exists():
+        raise _CliUsageError(f"input file does not exist: {path}")
+    if path.is_dir():
+        suffix = f"; {dir_hint}" if dir_hint else ""
+        raise _CliUsageError(f"input path is a directory: {path}{suffix}")
+    return path
+
+
+def _require_output_file(raw: str | None, *, flag: str = "-o") -> Path | None:
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise _CliUsageError(f"{flag} must not be empty")
+    path = Path(raw).expanduser()
+    if _has_trailing_sep(raw) or path.is_dir():
+        raise _CliUsageError(f"{flag} path must be a file, not a directory: {path}")
+    return path
+
+
+def _check_not_same_file(dest: Path, src: Path | None) -> None:
+    if src is not None and dest.resolve() == src.resolve():
+        raise _CliUsageError(f"refusing to overwrite input file {src}; choose a different path")
+
+
+def _build_events_meta(extensions: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
+    meta_body: dict[str, Any] = {
+        "schema_version": atif.SCHEMA_VERSION,
+        "document_type": "events",
+    }
+    if extensions:
+        meta_body["extensions"] = {k: dict(v) for k, v in extensions.items()}
+    return {"type": "meta", "meta": meta_body}
+
+
+def _events_to_bytes(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    extensions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bytes:
+    buf = io.BytesIO()
+    atif.write_raw_records([_build_events_meta(extensions), *events], buf, atomic=False)
+    return buf.getvalue()
+
+
+def _write_events_file(
+    events: Sequence[Mapping[str, Any]],
+    dest: Path,
+    *,
+    extensions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    atif.write_raw_records([_build_events_meta(extensions), *events], dest, atomic=True)
+
+
+def _write_document(doc: Any, dest: Path | None) -> None:
+    if dest is None:
+        _write_stdout_bytes(atif.dumps(doc))
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    atif.dump(doc, dest)
+
+
+def _require_known_agent(raw: str) -> str:
+    agent = adapters.normalize_agent_name(raw)
+    if adapters.find_session_store(agent) is not None:
+        return agent
+    try:
+        adapters.get_adapter(agent)
+    except UnsupportedFormatError as exc:
+        raise _CliUsageError(str(exc)) from exc
+    return agent
 
 
 def _agent_info_and_locations(
@@ -73,9 +172,9 @@ def _agent_info_and_locations(
     store = adapters.find_session_store(name)
     try:
         info = adapters.get_adapter(name).info
-    except UnsupportedFormatError:
+    except UnsupportedFormatError as exc:
         if store is None:
-            raise
+            raise _CliUsageError(str(exc)) from exc
         info = store.info
     locations = store.default_locations if store is not None else ()
     existing = [str(p) for p in adapters.existing_locations(store)] if store is not None else []
@@ -131,18 +230,14 @@ def _cmd_agents(args: argparse.Namespace) -> int:
 
 def _cmd_sessions(args: argparse.Namespace) -> int:
     if args.limit < 0:
-        raise ValueError("--limit must be >= 0")
-    agent = adapters.normalize_agent_name(args.agent) if args.agent else None
-    if agent is not None:
-        store = adapters.find_session_store(agent)
-        if store is None:
-            # Verify the adapter name exists; storeless adapters (e.g. otel) have no local sessions.
-            adapters.get_adapter(agent)
-            if args.json:
-                print("[]")
-            else:
-                print("No local sessions found.")
-            return 0
+        raise _CliUsageError("--limit must be >= 0")
+    agent = _require_known_agent(args.agent) if args.agent else None
+    if agent is not None and adapters.find_session_store(agent) is None:
+        if args.json:
+            print("[]")
+        else:
+            print("No local sessions found.")
+        return 0
     sessions = adapters.discover_sessions(agent, limit=args.limit)
     if args.json:
         print(
@@ -169,590 +264,515 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     for s in sessions:
         mod = _format_mtime(s.modified_at) if s.modified_at is not None else "-"
         size = s.size if s.size is not None else 0
-        loc = str(s.path) if s.path is not None else s.session_id
-        print(f"{mod}  {s.agent:12s}  {size:9d}B  {loc}")
+        loc = str(s.path) if s.path is not None else "-"
+        print(f"{mod}  {s.agent:12s}  {s.session_id}  {size:9d}B  {loc}")
     return 0
 
 
-def _check_not_protected(dest: Path, src: Path, protected_inputs: frozenset[Path]) -> None:
-    resolved_dest = dest.resolve()
-    if resolved_dest in protected_inputs and resolved_dest != src.resolve():
-        raise ValueError(
-            f"Refusing to overwrite input file {dest} while converting {src}; "
-            "pass a separate -o output directory."
+def _read_store_ref_events(
+    store: adapters.SessionStore,
+    ref: adapters.SessionRef,
+    *,
+    location: Path | None,
+    options: adapters.ConvertOptions,
+) -> list[dict[str, Any]]:
+    if ref.path is not None:
+        return list(adapters.iter_events(ref.path, agent=store.info.name, options=options))
+    with store.open(location) as sess:
+        events = list(sess.iter_events(ref, options=options))
+    if (ref.size or 0) > 0 and not adapters.has_step_or_action_events(events):
+        raise UnsupportedFormatError(
+            f"Adapter {store.info.name!r} produced no step or action events for session "
+            f"{ref.session_id!r}."
         )
+    return events
 
 
-def _write_events(
+def _emit_converted_session(
     events: Sequence[dict[str, Any]],
-    dest: Path,
     *,
-    extensions: Mapping[str, Mapping[str, Any]] | None = None,
+    agent: str,
+    fmt: str,
+    out_file: Path | None,
+    events_out: Path | None,
+    self_contained: bool,
 ) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with atif.EventWriter(dest, mode="w", auto_seq=False, extensions=extensions) as writer:
-        for rec in events:
-            writer.write(rec)
-
-
-def _write_v1_outputs(
-    v1_list: Sequence[Any],
-    *,
-    stem: str,
-    base_dir: Path,
-    out_file: Path | None,
-    src: Path,
-    protected_inputs: frozenset[Path] = frozenset(),
-) -> list[Path]:
-    written: list[Path] = []
-    if len(v1_list) == 1:
-        dest = out_file if out_file is not None else base_dir / _v1_default_filename(stem)
-        _check_not_protected(dest, src, protected_inputs)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        atif.dump(v1_list[0], dest)
-        written.append(dest)
-        return written
-    multi_dir = out_file.parent if out_file is not None else base_dir
-    multi_suffix = ".json" if out_file is None and stem == "trajectory" else ".trajectory.json"
-    if out_file is not None:
-        raw_name = out_file.name
-        if raw_name.endswith(".trajectory.json.gz"):
-            multi_stem = raw_name[: -len(".trajectory.json.gz")] or stem
-            multi_suffix = ".trajectory.json.gz"
-        elif raw_name.endswith(".trajectory.json"):
-            multi_stem = raw_name[: -len(".trajectory.json")] or stem
-        elif raw_name.endswith(".json.gz"):
-            multi_stem = raw_name[: -len(".json.gz")] or stem
-            multi_suffix = ".json.gz" if multi_stem == "trajectory" else ".trajectory.json.gz"
-        elif raw_name == "trajectory.json":
-            multi_stem = "trajectory"
-            multi_suffix = ".json"
+    meta_ext = adapters.adapter_meta_extensions(agent)
+    if fmt == "events":
+        if out_file is None:
+            _write_stdout_bytes(_events_to_bytes(events, extensions=meta_ext))
         else:
-            multi_stem = out_file.stem or stem
-    else:
-        multi_stem = stem
-    dests = [multi_dir / f"{multi_stem}.{idx}{multi_suffix}" for idx in range(1, len(v1_list) + 1)]
-    for dest in dests:
-        _check_not_protected(dest, src, protected_inputs)
-    for dest, item in zip(dests, v1_list, strict=True):
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        atif.dump(item, dest)
-        written.append(dest)
-    return written
-
-
-def _warn_events_ignored(kind: str, src: Path) -> None:
-    print(f"warning: --events is ignored for ATIF input ({kind}): {src}", file=sys.stderr)
-
-
-def _expected_primary_output(
-    src: Path,
-    *,
-    file_out_dir: Path | None,
-    target_version: str,
-) -> Path:
-    stem = _strip_atif_stem(src)
-    base_dir = file_out_dir if file_out_dir is not None else src.parent
-    if target_version == "v1":
-        return (base_dir / _v1_default_filename(stem)).resolve()
-    return (base_dir / f"{stem}.atif.jsonl").resolve()
-
-
-def _source_priority_rank(src: Path, *, agent: str | None) -> int:
-    if agent is None:
-        try:
-            detected = atif.detect_format(src)
-        except AtifError:
-            detected = None
-        if detected is not None:
-            if detected.kind == "v2_trajectories":
-                return 4
-            if detected.kind == "v2_events":
-                return 3
-            if detected.kind == "v1_trajectory" and detected.schema_version is not None:
-                return 1
-        try:
-            if adapters.detect_adapter(src) is not None:
-                return 2
-        except AmbiguousAdapterError:
-            return 2
-        return 0
-    return 2
-
-
-def _dedup_batch_sources(
-    sources: Sequence[Path],
-    *,
-    batch_root: Path | None,
-    out_dir: Path | None,
-    target_version: str,
-    agent: str | None,
-) -> list[Path]:
-    groups: dict[Path, list[Path]] = {}
-    order: list[Path] = []
-    for src in sources:
-        file_out_dir = (
-            out_dir / src.relative_to(batch_root).parent
-            if out_dir is not None and batch_root is not None
-            else out_dir
-        )
-        key = _expected_primary_output(
-            src, file_out_dir=file_out_dir, target_version=target_version
-        )
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(src)
-
-    selected: list[Path] = []
-    for key in order:
-        candidates = groups[key]
-        if len(candidates) == 1:
-            selected.append(candidates[0])
-            continue
-        ranked = sorted(
-            candidates,
-            key=lambda p: (-_source_priority_rank(p, agent=agent), str(p)),
-        )
-        winner = ranked[0]
-        if _source_priority_rank(winner, agent=agent) > 0:
-            dropped = ranked[1:]
-            dropped_str = ", ".join(str(p) for p in dropped)
-            print(
-                f"note: keeping richer source {winner} over {dropped_str} (same output {key})",
-                file=sys.stderr,
-            )
-        selected.append(winner)
-    return selected
-
-
-def _convert_single_file(
-    src: Path,
-    *,
-    out_dir: Path | None,
-    out_file: Path | None,
-    agent: str | None,
-    target_version: str,
-    write_events: bool,
-    model: str,
-    agent_version: str,
-    skip_empty: bool = False,
-    announce_detected: bool = False,
-    protected_inputs: frozenset[Path] = frozenset(),
-) -> list[Path]:
-    stem = _strip_atif_stem(src)
-    base_dir = out_dir if out_dir is not None else src.parent
-    written: list[Path] = []
-
-    detected = None
-    if agent is None:
-        try:
-            detected = atif.detect_format(src)
-        except AtifError:
-            detected = None
-
-    if detected is not None:
-        try:
-            if target_version == "v1":
-                if detected.kind == "v1_trajectory":
-                    loaded = atif.load(src)
-                    if write_events:
-                        _warn_events_ignored(detected.kind, src)
-                    dest = (
-                        out_file if out_file is not None else base_dir / _v1_default_filename(stem)
-                    )
-                    if dest.resolve() != src.resolve():
-                        _check_not_protected(dest, src, protected_inputs)
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        atif.dump(loaded, dest)
-                    return [dest]
-                doc = atif.load_trajectories(src)
-                v1_list = atif.downgrade_to_v1(doc)
-                if not v1_list:
-                    raise ValueError(f"No trajectories found in {src}")
-                if write_events:
-                    _warn_events_ignored(detected.kind, src)
-                return _write_v1_outputs(
-                    v1_list,
-                    stem=stem,
-                    base_dir=base_dir,
-                    out_file=out_file,
-                    src=src,
-                    protected_inputs=protected_inputs,
-                )
-            if detected.kind == "v1_trajectory":
-                loaded = atif.load(src)
-                doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
-                if write_events:
-                    _warn_events_ignored(detected.kind, src)
-                dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-                _check_not_protected(dest, src, protected_inputs)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                atif.dump(doc, dest)
-                return [dest]
-            if detected.kind == "v2_events":
-                doc = atif.load_trajectories(src)
-                if write_events:
-                    _warn_events_ignored(detected.kind, src)
-                dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-                _check_not_protected(dest, src, protected_inputs)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                atif.dump(doc, dest)
-                return [dest]
-            if detected.kind == "v2_trajectories":
-                dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-                if dest.resolve() != src.resolve():
-                    _check_not_protected(dest, src, protected_inputs)
-                    doc = atif.load_trajectories(src)
-                    if write_events:
-                        _warn_events_ignored(detected.kind, src)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    atif.dump(doc, dest)
-                elif write_events:
-                    _warn_events_ignored(detected.kind, src)
-                return [dest]
-        except (AtifDecodeError, ValueError):
-            if detected.schema_version is not None:
-                raise
-
-    auto_detected = agent is None
-    resolved_agent = agent or adapters.detect_adapter(src)
-    opts = adapters.ConvertOptions(
-        model=model or None,
-        agent_version=agent_version or None,
+            _write_events_file(events, out_file, extensions=meta_ext)
+        return
+    doc = adapters.consolidate_events(
+        events,
+        bundle=True,
+        self_contained=self_contained,
+        meta_extensions=meta_ext,
     )
-    events = list(adapters.iter_events(src, agent=resolved_agent, options=opts))
-    if skip_empty and not adapters.has_step_or_action_events(events):
-        return []
-    if auto_detected and announce_detected and resolved_agent:
-        print(f"detected adapter: {resolved_agent} ({src.name})", file=sys.stderr)
-
-    meta_ext = adapters.adapter_meta_extensions(resolved_agent) if resolved_agent else None
-    doc = adapters.consolidate_events(events, bundle=True, meta_extensions=meta_ext)
-    ev_dest: Path | None = None
-    if write_events:
-        ev_dest = (
-            out_file.with_name(f"{_strip_atif_stem(out_file)}.atif-e.jsonl")
-            if out_file is not None
-            else base_dir / f"{stem}.atif-e.jsonl"
-        )
-        _check_not_protected(ev_dest, src, protected_inputs)
-
-    if target_version == "v1":
-        v1_list = atif.downgrade_to_v1(doc)
-        if not v1_list:
-            raise ValueError(f"No trajectories found in {src}")
-        eff_out_file = out_file
-        if (
-            ev_dest is not None
-            and eff_out_file is not None
-            and len(v1_list) == 1
-            and ev_dest.resolve() == eff_out_file.resolve()
-        ):
-            eff_out_file = eff_out_file.with_name(
-                _v1_default_filename(_strip_atif_stem(eff_out_file))
-            )
-        written_v1 = _write_v1_outputs(
-            v1_list,
-            stem=stem,
-            base_dir=base_dir,
-            out_file=eff_out_file,
-            src=src,
-            protected_inputs=protected_inputs,
-        )
-        if ev_dest is not None:
-            _write_events(events, ev_dest, extensions=meta_ext)
-            written.append(ev_dest)
-        written.extend(written_v1)
-        return written
-
-    dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-    if ev_dest is not None and ev_dest.resolve() == dest.resolve():
-        dest = dest.with_name(f"{_strip_atif_stem(dest)}.atif.jsonl")
-    _check_not_protected(dest, src, protected_inputs)
-    if ev_dest is not None:
-        _write_events(events, ev_dest, extensions=meta_ext)
-        written.append(ev_dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    atif.dump(doc, dest)
-    written.append(dest)
-    return written
-
-
-def _format_file_error(src: Path, exc: BaseException) -> str:
-    msg = str(exc)
-    return msg if str(src) in msg else f"{src}: {msg}"
-
-
-def _collect_batch_sources(
-    inp: Path, *, agent: str | None, excluded_out: Path | None
-) -> list[Path]:
-    """Collect batch input files via ``SessionStore.discover()`` plus ATIF/storeless files."""
-
-    def _allowed(p: Path) -> bool:
-        return excluded_out is None or not p.resolve().is_relative_to(excluded_out)
-
-    if agent is not None:
-        store = adapters.find_session_store(agent)
-        if store is not None:
-            refs = adapters.discover_sessions(agent, location=inp)
-            return sorted(r.path for r in refs if r.path is not None and _allowed(r.path))
-        return sorted(
-            p
-            for p in inp.rglob("*")
-            if not p.is_symlink() and p.is_file() and _is_batch_input_file(p) and _allowed(p)
-        )
-
-    store_refs = adapters.discover_sessions(None, location=inp)
-    store_realpaths = {
-        os.path.realpath(r.path) for r in store_refs if r.path is not None and _allowed(r.path)
-    }
-    collected: list[Path] = []
-    for p in sorted(inp.rglob("*")):
-        if p.is_symlink() or not p.is_file() or not _is_batch_input_file(p) or not _allowed(p):
-            continue
-        if os.path.realpath(p) in store_realpaths:
-            collected.append(p)
-            continue
-        if p.name.endswith(_ATIF_SUFFIXES) or p.suffix == ".json":
-            collected.append(p)
-            continue
-        # Skip native .jsonl files owned by a SessionStore that intentionally excluded them
-        # (for example, Claude Code nested subagents/ transcripts).
-        try:
-            detected_native = adapters.detect_adapter(p)
-        except AmbiguousAdapterError:
-            collected.append(p)
-            continue
-        if detected_native is not None and adapters.find_session_store(detected_native) is not None:
-            continue
-        collected.append(p)
-    return collected
+    if events_out is not None:
+        _write_events_file(events, events_out, extensions=meta_ext)
+    _write_document(doc, out_file)
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
-    out_raw = args.output
-    out_arg = Path(out_raw).expanduser() if out_raw else None
-    out_has_trailing_sep = bool(out_raw) and (
-        out_raw.endswith(("/", os.sep)) or (bool(os.altsep) and out_raw.endswith(os.altsep))
+    modes = sum(bool(x) for x in (args.input is not None, args.latest, args.session is not None))
+    if modes == 0:
+        raise _CliUsageError("provide a file path (or '-'), --latest, or --session ID")
+    if modes > 1:
+        raise _CliUsageError("pass only one of a file path/'-', --latest, or --session ID")
+    if args.events_out is not None and args.format != "trajectories":
+        raise _CliUsageError("--events-out is only valid with --format trajectories")
+
+    out_file = _require_output_file(args.output, flag="-o")
+    events_out = _require_output_file(args.events_out, flag="--events-out")
+    if (
+        out_file is not None
+        and events_out is not None
+        and out_file.resolve() == events_out.resolve()
+    ):
+        raise _CliUsageError("-o and --events-out must point to different files")
+
+    opts = adapters.ConvertOptions(
+        model=args.model or None,
+        agent_version=args.agent_version or None,
     )
-    sources: list[Path] = []
-    batch_root: Path | None = None
-    resolved_agent: str | None = args.agent
-    latest_auto_detected = False
-    if args.latest:
-        if args.input:
-            print("error: cannot pass both an input path and --latest", file=sys.stderr)
-            return 2
-        agent = adapters.normalize_agent_name(args.agent) if args.agent else None
-        if agent is not None and adapters.find_session_store(agent) is None:
-            adapters.get_adapter(agent)
-            print("No matching local session found.", file=sys.stderr)
-            return 2
-        found = adapters.discover_sessions(agent, limit=1)
+    explicit_agent = _require_known_agent(args.agent) if args.agent else None
+    src_path: Path | None = None
+
+    if args.session is not None:
+        if explicit_agent is None:
+            raise _CliUsageError("--session requires --agent NAME")
+        store = adapters.find_session_store(explicit_agent)
+        if store is None:
+            raise _CliUsageError(f"adapter {explicit_agent!r} does not provide a session store")
+        with store.open(None) as sess:
+            ref = next((r for r in sess.discover() if r.session_id == args.session), None)
+        if ref is None:
+            raise _CliUsageError(f"session {args.session!r} not found for agent {explicit_agent!r}")
+        src_path = ref.path
+        if out_file is not None:
+            _check_not_same_file(out_file, src_path)
+        if events_out is not None:
+            _check_not_same_file(events_out, src_path)
+        if ref.path is None and args.format == "trajectories" and events_out is None:
+            doc = adapters.convert_session(
+                explicit_agent, ref.session_id, options=opts, self_contained=args.self_contained
+            )
+            _write_document(doc, out_file)
+            return 0
+        resolved_agent = explicit_agent
+        events = _read_store_ref_events(store, ref, location=None, options=opts)
+    elif args.latest:
+        if explicit_agent is not None and adapters.find_session_store(explicit_agent) is None:
+            raise _CliUsageError(f"adapter {explicit_agent!r} does not provide a session store")
+        found = adapters.discover_sessions(explicit_agent, limit=1)
         if not found:
-            print("No matching local session found.", file=sys.stderr)
-            return 2
-        latest_ref = found[0]
-        if latest_ref.path is None:
-            print(
-                f"error: latest {latest_ref.agent} session ({latest_ref.session_id}) is not "
-                "backed by a standalone file; use atif.adapters.convert_session().",
-                file=sys.stderr,
+            raise _CliUsageError("no matching local session found")
+        ref = found[0]
+        resolved_agent = explicit_agent or ref.agent
+        if explicit_agent is None:
+            print(f"detected adapter: {resolved_agent} ({ref.session_id})", file=sys.stderr)
+        src_path = ref.path
+        if out_file is not None:
+            _check_not_same_file(out_file, src_path)
+        if events_out is not None:
+            _check_not_same_file(events_out, src_path)
+        if ref.path is None and args.format == "trajectories" and events_out is None:
+            doc = adapters.convert_session(
+                resolved_agent, ref.session_id, options=opts, self_contained=args.self_contained
             )
-            return 2
-        sources.append(latest_ref.path)
-        resolved_agent = agent or latest_ref.agent
-        latest_auto_detected = agent is None
+            _write_document(doc, out_file)
+            return 0
+        store = adapters.get_session_store(resolved_agent)
+        events = _read_store_ref_events(store, ref, location=None, options=opts)
+    elif args.input == "-":
+        raw = _read_stdin_bytes()
+        resolved_agent = explicit_agent or adapters.detect_adapter_bytes(raw)
+        if not resolved_agent:
+            raise UnsupportedFormatError(
+                "Could not auto-detect agent harness format from stdin; pass --agent NAME."
+            )
+        if explicit_agent is None:
+            print(f"detected adapter: {resolved_agent} (<stdin>)", file=sys.stderr)
+        events = list(adapters.iter_events_bytes(raw, agent=resolved_agent, options=opts))
     else:
-        if not args.input:
-            print("error: provide an input path or --latest", file=sys.stderr)
-            return 2
-        if args.agent:
-            resolved_agent = adapters.normalize_agent_name(args.agent)
-            adapters.get_adapter(resolved_agent)
-        inp = Path(args.input).expanduser()
-        if not inp.exists():
-            print(f"error: input path does not exist: {inp}", file=sys.stderr)
-            return 2
-        if inp.is_dir():
-            batch_root = inp
-            excluded_out: Path | None = None
-            if out_arg is not None and not out_arg.is_file():
-                inp_resolved = inp.resolve()
-                out_resolved = out_arg.resolve()
-                if out_resolved != inp_resolved and out_resolved.is_relative_to(inp_resolved):
-                    excluded_out = out_resolved
-            sources.extend(
-                _collect_batch_sources(inp, agent=resolved_agent, excluded_out=excluded_out)
-            )
-        else:
-            sources.append(inp)
-    is_batch = len(sources) > 1 or batch_root is not None
-    if (is_batch or out_has_trailing_sep) and out_arg is not None and out_arg.is_file():
-        kind = "batch output" if is_batch else "output"
-        print(f"error: {kind} path must be a directory: {out_arg}", file=sys.stderr)
-        return 2
-    if batch_root is not None and not sources:
-        print(f"No matching input files found in {batch_root}.", file=sys.stderr)
-        return 1
-    out_dir = (
-        out_arg
-        if is_batch or (out_arg is not None and (out_arg.is_dir() or out_has_trailing_sep))
-        else (Path.cwd() if args.latest and out_arg is None else None)
-    )
-    out_file = out_arg if out_arg is not None and out_dir is None else None
-
-    protected_inputs = frozenset(p.resolve() for p in sources) if is_batch else frozenset()
-    planned_sources = (
-        _dedup_batch_sources(
-            sources,
-            batch_root=batch_root,
-            out_dir=out_dir,
-            target_version=args.to,
-            agent=resolved_agent,
+        src_path = _require_input_file(
+            args.input,
+            dir_hint="use 'atif sync --agent NAME --in DIR --out OUT' for directories",
         )
-        if is_batch
-        else sources
+        if out_file is not None:
+            _check_not_same_file(out_file, src_path)
+        if events_out is not None:
+            _check_not_same_file(events_out, src_path)
+        try:
+            resolved_agent = explicit_agent or adapters.detect_adapter(src_path)
+            if not resolved_agent:
+                raise UnsupportedFormatError(
+                    f"Could not auto-detect agent harness format for {src_path}; pass --agent NAME."
+                )
+            if explicit_agent is None:
+                print(f"detected adapter: {resolved_agent} ({src_path.name})", file=sys.stderr)
+            events = list(adapters.iter_events(src_path, agent=resolved_agent, options=opts))
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
+
+    _emit_converted_session(
+        events,
+        agent=resolved_agent,
+        fmt=args.format,
+        out_file=out_file,
+        events_out=events_out,
+        self_contained=args.self_contained,
     )
+    return 0
 
-    if latest_auto_detected and resolved_agent:
-        print(f"detected adapter: {resolved_agent} ({planned_sources[0].name})", file=sys.stderr)
 
-    written_paths: set[Path] = set()
-    skipped_files: list[Path] = []
-    failed_count = 0
-    for src in planned_sources:
-        if src.resolve() in written_paths:
-            continue
-        file_out_dir = (
-            out_dir / src.relative_to(batch_root).parent
-            if out_dir is not None and batch_root is not None
-            else out_dir
+def _sync_dest_path(
+    ref: adapters.SessionRef,
+    *,
+    out_dir: Path,
+    in_dir: Path | None,
+    suffix: str,
+    used: set[Path],
+) -> Path:
+    if ref.path is not None and in_dir is not None:
+        try:
+            rel = ref.path.resolve().relative_to(in_dir.resolve())
+            base_dir = out_dir / rel.parent
+            stem = _strip_atif_stem(ref.path)
+            cand = base_dir / f"{stem}{suffix}"
+        except ValueError:
+            base_dir = out_dir
+            stem = _safe_session_filename(ref.session_id)
+            cand = base_dir / f"{stem}{suffix}"
+    else:
+        base_dir = out_dir
+        stem = _safe_session_filename(ref.session_id)
+        cand = base_dir / f"{stem}{suffix}"
+
+    idx = 2
+    while cand.resolve() in used:
+        cand = base_dir / f"{stem}-{idx}{suffix}"
+        idx += 1
+    used.add(cand.resolve())
+    return cand
+
+
+def _format_file_error(label: str, exc: BaseException) -> str:
+    msg = str(exc)
+    return msg if label in msg else f"{label}: {msg}"
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    agent = _require_known_agent(args.agent)
+    if args.events and args.format != "trajectories":
+        raise _CliUsageError("--events is only valid with --format trajectories")
+    if not args.out.strip():
+        raise _CliUsageError("--out must not be empty")
+    out_dir = Path(args.out).expanduser()
+    if out_dir.exists() and not out_dir.is_dir():
+        raise _CliUsageError(f"--out path must be a directory: {out_dir}")
+
+    in_path: Path | None = None
+    in_dir: Path | None = None
+    if args.in_location is not None:
+        in_path = Path(args.in_location).expanduser()
+        if not in_path.exists():
+            raise _CliUsageError(f"--in path does not exist: {in_path}")
+        if in_path.is_dir():
+            in_dir = in_path
+
+    out_resolved = out_dir.resolve()
+    excluded_out: Path | None = None
+    if in_dir is not None:
+        in_resolved = in_dir.resolve()
+        if out_resolved != in_resolved and out_resolved.is_relative_to(in_resolved):
+            excluded_out = out_resolved
+
+    def _allowed(ref: adapters.SessionRef) -> bool:
+        if excluded_out is None or ref.path is None:
+            return True
+        return not ref.path.resolve().is_relative_to(excluded_out)
+
+    store = adapters.find_session_store(agent)
+    if store is not None:
+        refs = [r for r in adapters.discover_sessions(agent, location=in_path) if _allowed(r)]
+    else:
+        if in_dir is None:
+            raise _CliUsageError(
+                f"adapter {agent!r} has no default session store; "
+                "pass --in DIR or use 'atif convert'"
+            )
+        refs = [
+            r
+            for r in adapters.walk_session_files(in_dir, agent, suffixes=(".jsonl", ".json"))
+            if _allowed(r)
+        ]
+
+    if not refs:
+        print(f"No matching {agent} sessions found.", file=sys.stderr)
+        return 1
+
+    opts = adapters.ConvertOptions(
+        model=args.model or None,
+        agent_version=args.agent_version or None,
+    )
+    primary_suffix = ".atif-e.jsonl" if args.format == "events" else ".atif.jsonl"
+    used_paths: set[Path] = set()
+    converted = 0
+    skipped = 0
+    failed = 0
+
+    for ref in refs:
+        label = str(ref.path) if ref.path is not None else ref.session_id
+        dest = _sync_dest_path(
+            ref, out_dir=out_dir, in_dir=in_dir, suffix=primary_suffix, used=used_paths
+        )
+        ev_out = (
+            dest.with_name(f"{_strip_atif_stem(dest)}.atif-e.jsonl")
+            if args.events and args.format == "trajectories"
+            else None
         )
         try:
-            written = _convert_single_file(
-                src,
-                out_dir=file_out_dir,
-                out_file=out_file,
-                agent=resolved_agent,
-                target_version=args.to,
-                write_events=args.events,
-                model=args.model,
-                agent_version=args.agent_version,
-                skip_empty=is_batch,
-                announce_detected=(not is_batch),
-                protected_inputs=protected_inputs,
+            if ref.path is not None and dest.resolve() == ref.path.resolve():
+                raise ValueError(f"refusing to overwrite input file {ref.path}")
+            if (
+                ev_out is not None
+                and ref.path is not None
+                and ev_out.resolve() == ref.path.resolve()
+            ):
+                raise ValueError(f"refusing to overwrite input file {ref.path}")
+            if store is not None:
+                events = _read_store_ref_events(store, ref, location=in_path, options=opts)
+            else:
+                assert ref.path is not None
+                events = list(adapters.iter_events(ref.path, agent=agent, options=opts))
+            if not adapters.has_step_or_action_events(events):
+                skipped += 1
+                continue
+            _emit_converted_session(
+                events,
+                agent=agent,
+                fmt=args.format,
+                out_file=dest,
+                events_out=ev_out,
+                self_contained=args.self_contained,
             )
+            converted += 1
         except MissingExtraError:
             raise
         except UnsupportedFormatError:
-            if not is_batch:
-                raise
-            skipped_files.append(src)
-            continue
+            skipped += 1
         except (AtifError, ValueError, OSError) as exc:
-            detail = _format_file_error(src, exc)
-            print(f"error: {detail}", file=sys.stderr)
-            if not is_batch:
-                return 2
-            failed_count += 1
-            continue
-        if not written:
-            skipped_files.append(src)
-            continue
-        for p in written:
-            written_paths.add(p.resolve())
-            print(p)
+            print(f"error: {_format_file_error(label, exc)}", file=sys.stderr)
+            failed += 1
 
-    if is_batch and skipped_files:
-        if len(skipped_files) <= 3:
-            names = ", ".join(p.name for p in skipped_files)
-            print(
-                f"note: skipped {len(skipped_files)} unrecognized or empty file(s): {names}",
-                file=sys.stderr,
-            )
-        else:
-            sample = ", ".join(p.name for p in skipped_files[:3])
-            print(
-                f"note: skipped {len(skipped_files)} unrecognized or empty file(s) "
-                f"(e.g. {sample}, ...)",
-                file=sys.stderr,
-            )
-    if failed_count:
-        print(f"error: {failed_count} file(s) failed to convert.", file=sys.stderr)
+    if skipped:
+        print(f"note: skipped {skipped} empty or unrecognized session(s).", file=sys.stderr)
+    print(f"synced {converted} session(s) to {out_dir}", file=sys.stderr)
+    if failed:
+        print(f"error: {failed} session(s) failed to sync.", file=sys.stderr)
         return 1
-    if is_batch and not written_paths:
-        target = f" in {batch_root}" if batch_root is not None else ""
-        print(
-            f"No convertible sessions found{target} ({len(skipped_files)} skipped).",
-            file=sys.stderr,
+    return 0 if converted > 0 else 1
+
+
+def _write_v1_list(v1_list: Sequence[Any], *, out_file: Path | None, src: Path | None) -> None:
+    if len(v1_list) == 1:
+        if out_file is not None:
+            _check_not_same_file(out_file, src)
+        _write_document(v1_list[0], out_file)
+        return
+    if out_file is None:
+        raise ValueError(
+            f"input contains {len(v1_list)} trajectories; pass -o FILE to write numbered v1 files"
         )
-        return 1
-    return 0
+    raw_name = out_file.name
+    if raw_name.endswith(".trajectory.json.gz"):
+        multi_stem = raw_name[: -len(".trajectory.json.gz")] or "trajectory"
+        multi_suffix = ".trajectory.json.gz"
+    elif raw_name.endswith(".trajectory.json"):
+        multi_stem = raw_name[: -len(".trajectory.json")] or "trajectory"
+        multi_suffix = ".trajectory.json"
+    elif raw_name.endswith(".json.gz"):
+        multi_stem = raw_name[: -len(".json.gz")] or "trajectory"
+        multi_suffix = ".json.gz" if multi_stem == "trajectory" else ".trajectory.json.gz"
+    elif raw_name == "trajectory.json":
+        multi_stem = "trajectory"
+        multi_suffix = ".json"
+    else:
+        multi_stem = out_file.stem or "trajectory"
+        multi_suffix = ".trajectory.json"
+    dests = [
+        out_file.parent / f"{multi_stem}.{idx}{multi_suffix}" for idx in range(1, len(v1_list) + 1)
+    ]
+    for dest in dests:
+        _check_not_same_file(dest, src)
+    for dest, item in zip(dests, v1_list, strict=True):
+        _write_document(item, dest)
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    out_file = _require_output_file(args.output, flag="-o")
+    src_path: Path | None = None
+    if args.input == "-":
+        raw = _read_stdin_bytes()
+        detected = atif.detect_format(io.BytesIO(raw))
+        source_for_load: Any = io.BytesIO(raw)
+        label = "<stdin>"
+    else:
+        src_path = _require_input_file(args.input)
+        try:
+            detected = atif.detect_format(src_path)
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
+        source_for_load = src_path
+        label = str(src_path)
+
+    if detected.kind == "v2_events":
+        raise UnsupportedFormatError(
+            f"{label} is an ATIF v2 event stream (.atif-e.jsonl); run 'atif consolidate' first."
+        )
+    if args.to == "v2":
+        try:
+            if detected.kind == "v1_trajectory":
+                loaded = atif.load(source_for_load)
+                doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
+            elif detected.kind == "v2_trajectories":
+                doc = atif.load_trajectories(source_for_load)
+            else:
+                raise UnsupportedFormatError(f"Unsupported ATIF format {detected.kind} in {label}")
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {label}: {exc}") from exc
+        if out_file is not None:
+            _check_not_same_file(out_file, src_path)
+        _write_document(doc, out_file)
+        return 0
+
+    if detected.kind == "v1_trajectory":
+        try:
+            loaded = atif.load(source_for_load)
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {label}: {exc}") from exc
+        if out_file is not None:
+            _check_not_same_file(out_file, src_path)
+        _write_document(loaded, out_file)
+        return 0
+    if detected.kind == "v2_trajectories":
+        try:
+            doc = atif.load_trajectories(source_for_load)
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {label}: {exc}") from exc
+        v1_list = atif.downgrade_to_v1(doc)
+        if not v1_list:
+            raise ValueError(f"No trajectories found in {label}")
+        _write_v1_list(v1_list, out_file=out_file, src=src_path)
+        return 0
+    raise UnsupportedFormatError(f"Unsupported ATIF format {detected.kind} in {label}")
 
 
 def _cmd_consolidate(args: argparse.Namespace) -> int:
-    src = Path(args.input).expanduser()
-    if not src.exists():
-        print(f"error: input file does not exist: {src}", file=sys.stderr)
-        return 2
-    detected = atif.detect_format(src)
+    out_file = _require_output_file(args.output, flag="-o")
+    src_path: Path | None = None
+    if args.input == "-":
+        raw = _read_stdin_bytes()
+        detected = atif.detect_format(io.BytesIO(raw))
+        source_for_load: Any = io.BytesIO(raw)
+        label = "<stdin>"
+    else:
+        src_path = _require_input_file(args.input)
+        try:
+            detected = atif.detect_format(src_path)
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
+        source_for_load = src_path
+        label = str(src_path)
     if detected.kind != "v2_events":
         raise UnsupportedFormatError(
-            f"Expected ATIF v2 event stream (.atif-e.jsonl), got {detected.kind}: {src}"
+            f"Expected ATIF v2 event stream (.atif-e.jsonl), got {detected.kind}: {label}"
         )
-    loaded = atif.load(src)
+    try:
+        loaded = atif.load(source_for_load)
+    except OSError as exc:
+        raise _CliUsageError(f"cannot read {label}: {exc}") from exc
     doc = atif.consolidate(loaded, self_contained=args.self_contained)  # ty: ignore[invalid-argument-type]
-    dest = (
-        Path(args.output).expanduser()
-        if args.output
-        else src.parent / f"{_strip_atif_stem(src)}.atif.jsonl"
-    )
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    atif.dump(doc, dest)
-    print(dest)
+    if out_file is not None:
+        _check_not_same_file(out_file, src_path)
+    _write_document(doc, out_file)
     return 0
 
 
-def _cmd_validate(args: argparse.Namespace) -> int:
-    raw_inputs: Sequence[str] = args.inputs
-    multi = len(raw_inputs) > 1
-    missing = False
-    failed = False
-    json_results: list[dict[str, Any]] = []
-    single_findings: list[Finding] = []
+def _walk_atif_files(root: Path) -> list[Path]:
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not (cur / d).is_symlink())
+        for fn in sorted(filenames):
+            if not fn.endswith(_ATIF_SUFFIXES) and fn != "trajectory.json":
+                continue
+            fp = cur / fn
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                found.append(fp)
+    return found
 
+
+def _expand_validate_targets(raw_inputs: Iterable[str]) -> list[tuple[str, Path | None]]:
+    targets: list[tuple[str, Path | None]] = []
+    saw_stdin = False
     for raw in raw_inputs:
-        src = Path(raw).expanduser()
-        if not src.exists():
-            print(f"error: input file does not exist: {src}", file=sys.stderr)
-            missing = True
+        if raw == "-":
+            if saw_stdin:
+                raise _CliUsageError("'-' (stdin) may only be specified once")
+            saw_stdin = True
+            targets.append(("<stdin>", None))
             continue
-        findings: list[Finding] = atif.validate(src)
-        if multi:
-            json_results.append({"path": str(src), "findings": [f.to_dict() for f in findings]})
+        p = Path(raw).expanduser()
+        if not p.exists():
+            raise _CliUsageError(f"input path does not exist: {p}")
+        if p.is_dir():
+            files = _walk_atif_files(p)
+            if not files:
+                raise _CliUsageError(f"no ATIF files found in directory: {p}")
+            for fp in files:
+                targets.append((str(fp), fp))
         else:
-            single_findings = findings
+            targets.append((str(p), p))
+    return targets
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    targets = _expand_validate_targets(args.inputs)
+    failed = False
+    file_results: list[dict[str, Any]] = []
+
+    for label, path in targets:
+        findings: list[Finding]
+        if path is None:
+            findings = atif.validate_bytes(_read_stdin_bytes())
+        else:
+            try:
+                findings = atif.validate(path)
+            except OSError as exc:
+                raise _CliUsageError(f"cannot read {path}: {exc}") from exc
+        file_results.append({"path": label, "findings": [f.to_dict() for f in findings]})
         if not args.json:
             if not findings:
-                print(f"OK: {src}")
+                print(f"OK: {label}")
             else:
                 for f in findings:
                     loc = f":{f.line}" if f.line is not None else ""
-                    print(f"{f.severity.value} [{f.rule_id}] {src}{loc}: {f.message}")
+                    print(f"{f.severity.value} [{f.rule_id}] {label}{loc}: {f.message}")
         if has_errors(findings) or (
             args.strict and any(f.severity == Severity.WARNING for f in findings)
         ):
             failed = True
 
-    if missing:
-        return 2
     if args.json:
-        if multi:
-            print(json.dumps(json_results, indent=2))
-        else:
-            print(json.dumps([f.to_dict() for f in single_findings], indent=2))
+        print(json.dumps({"files": file_results}, indent=2))
     return 1 if failed else 0
 
 
@@ -774,21 +794,22 @@ def _summarize_entry(entry: Any) -> dict[str, Any]:
     }
 
 
-def _summarize_doc(path: Path) -> dict[str, Any]:
-    doc = atif.load_trajectories(path)
-    return {
-        "path": str(path),
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    if args.input == "-":
+        doc = atif.load_trajectories(io.BytesIO(_read_stdin_bytes()))
+        label = "<stdin>"
+    else:
+        src = _require_input_file(args.input)
+        try:
+            doc = atif.load_trajectories(src)
+        except OSError as exc:
+            raise _CliUsageError(f"cannot read {src}: {exc}") from exc
+        label = str(src)
+    summary = {
+        "path": label,
         "schema_version": doc.meta.schema_version,
         "trajectories": [_summarize_entry(entry) for entry in doc.trajectories],
     }
-
-
-def _cmd_inspect(args: argparse.Namespace) -> int:
-    src = Path(args.input).expanduser()
-    if not src.exists():
-        print(f"error: input file does not exist: {src}", file=sys.stderr)
-        return 2
-    summary = _summarize_doc(src)
     if args.json:
         print(json.dumps(summary, indent=2))
         return 0
@@ -831,14 +852,13 @@ def _diff_step_details(left_entry: Any, right_entry: Any) -> dict[str, Any]:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    left = Path(args.left).expanduser()
-    right = Path(args.right).expanduser()
-    for p in (left, right):
-        if not p.exists():
-            print(f"error: file does not exist: {p}", file=sys.stderr)
-            return 2
-    left_doc = atif.load_trajectories(left)
-    right_doc = atif.load_trajectories(right)
+    left = _require_input_file(args.left)
+    right = _require_input_file(args.right)
+    try:
+        left_doc = atif.load_trajectories(left)
+        right_doc = atif.load_trajectories(right)
+    except OSError as exc:
+        raise _CliUsageError(f"cannot read input file: {exc}") from exc
     left_map = {e.trajectory_id: e for e in left_doc.trajectories}
     right_map = {e.trajectory_id: e for e in right_doc.trajectories}
     changes: list[dict[str, Any]] = []
@@ -894,95 +914,121 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 1
 
 
-def _cmd_schema(args: argparse.Namespace) -> int:
-    raw_ver = args.version or "2.0"
-    version = raw_ver[1:] if raw_ver[:1].lower() == "v" else raw_ver
-    if not _SCHEMA_VERSION_RE.fullmatch(version):
-        raise ValueError(f"Invalid ATIF schema version {args.version!r}; expected e.g. '2.0'.")
-    # Locate repo spec directory when running from a checkout.
-    here = Path(__file__).resolve()
-    spec_root = next((p / "spec" for p in here.parents if (p / "spec" / "v2.0").is_dir()), None)
-    known_versions = set(_KNOWN_SCHEMA_VERSIONS)
-    if spec_root is not None:
-        for child in spec_root.iterdir():
-            if child.is_dir() and child.name.startswith("v"):
-                cand = child.name[1:]
-                if _SCHEMA_VERSION_RE.fullmatch(cand):
-                    known_versions.add(cand)
-    if version not in known_versions:
-        avail = ", ".join(f"v{v}" for v in sorted(known_versions))
-        raise ValueError(f"Unknown ATIF schema version {args.version!r}. Known versions: {avail}.")
-    info: dict[str, Any] = {
-        "sdk_version": atif.__version__,
-        "schema_version": atif.SCHEMA_VERSION,
-        "requested": f"v{version}",
-        "spec_url": f"https://github.com/harbor-framework/atif/tree/main/spec/v{version}",
-    }
-    if spec_root is not None and (spec_root / f"v{version}").is_dir():
-        vdir = spec_root / f"v{version}"
-        info["spec_dir"] = str(vdir)
-        schema_dir = vdir / "schema"
-        if schema_dir.is_dir():
-            info["schemas"] = sorted(p.name for p in schema_dir.iterdir() if p.is_file())
-    if args.json or "schemas" not in info:
-        print(json.dumps(info, indent=2))
-        return 0
-    print(f"ATIF v{version} (SDK {atif.__version__}, {atif.SCHEMA_VERSION})")
-    for name in info["schemas"]:
-        print(f"  {Path(info['spec_dir']) / 'schema' / name}")
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level ``atif`` argument parser."""
-    parser = argparse.ArgumentParser(prog="atif", description="ATIF trajectory CLI.")
+    """Build the top-level ``atif`` CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="atif",
+        description=(
+            "ATIF v2.0 trajectory CLI "
+            "(convert, sync, migrate, consolidate, validate, inspect, diff, agents, sessions)."
+        ),
+        epilog=(
+            "Exit codes: 0 = success; 1 = validation/diff findings, data error, missing extra, "
+            "or write/sync failure; 2 = usage error or missing/unreadable input."
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"atif {atif.__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_agents = sub.add_parser("agents", help="List supported agent adapters or inspect one.")
-    p_agents.add_argument("name", nargs="?", help="Optional agent name (e.g. claude-code).")
+    p_agents = sub.add_parser("agents", help="List supported harness adapters and stores.")
+    p_agents.add_argument("name", nargs="?", help="Optional adapter/store name for details.")
     p_agents.add_argument("--json", action="store_true", help="Output JSON.")
     p_agents.set_defaults(func=_cmd_agents)
 
-    p_sessions = sub.add_parser("sessions", help="List recent native sessions on this machine.")
-    p_sessions.add_argument("agent", nargs="?", help="Optional agent filter.")
-    p_sessions.add_argument("--limit", type=int, default=20, help="Max sessions to display.")
-    p_sessions.add_argument("--json", action="store_true", help="Output JSON.")
-    p_sessions.set_defaults(func=_cmd_sessions)
+    p_sess = sub.add_parser("sessions", help="List recent local native agent sessions.")
+    p_sess.add_argument("agent", nargs="?", help="Optional harness name filter.")
+    p_sess.add_argument("--limit", type=int, default=20, help="Maximum sessions to display.")
+    p_sess.add_argument("--json", action="store_true", help="Output JSON.")
+    p_sess.set_defaults(func=_cmd_sessions)
 
     p_conv = sub.add_parser(
-        "convert", help="Convert native agent sessions or ATIF v1/v2 trajectories."
+        "convert",
+        help="Convert one native agent session to ATIF v2.0 (writes stdout by default).",
     )
-    p_conv.add_argument("input", nargs="?", help="Input file or directory.")
-    p_conv.add_argument("-o", "--output", help="Output file (single) or directory (batch).")
-    p_conv.add_argument("--agent", help="Override harness auto-detection.")
-    p_conv.add_argument("--latest", action="store_true", help="Convert the newest local session.")
-    p_conv.add_argument("--events", action="store_true", help="Also write .atif-e.jsonl events.")
-    p_conv.add_argument("--to", choices=("v1", "v2"), default="v2", help="Target ATIF version.")
-    p_conv.add_argument("--model", default="", help="Optional fallback model name hint.")
+    p_conv.add_argument("input", nargs="?", help="Input native log file, or '-' for stdin.")
+    p_conv.add_argument("--agent", help="Harness adapter name (auto-detected if omitted).")
+    p_conv.add_argument("--session", help="Session ID to read from --agent's SessionStore.")
     p_conv.add_argument(
-        "--agent-version", default="", help="Optional fallback harness version hint."
+        "--latest", action="store_true", help="Convert the newest discovered local session."
     )
+    p_conv.add_argument(
+        "--format",
+        choices=("trajectories", "events"),
+        default="trajectories",
+        help="Output stream format (default: trajectories).",
+    )
+    p_conv.add_argument(
+        "--events-out",
+        help="Also write the raw ATIF v2.0 event stream to FILE (with --format trajectories).",
+    )
+    p_conv.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
+    p_conv.add_argument("--self-contained", action="store_true", help="Emit self-contained v2.")
+    p_conv.add_argument("--model", default="", help="Fallback model name hint.")
+    p_conv.add_argument("--agent-version", default="", help="Fallback agent version hint.")
     p_conv.set_defaults(func=_cmd_convert)
 
-    p_cons = sub.add_parser("consolidate", help="Consolidate .atif-e.jsonl events to .atif.jsonl.")
-    p_cons.add_argument("input", help="Input .atif-e.jsonl file.")
-    p_cons.add_argument("-o", "--output", help="Output .atif.jsonl file.")
+    p_sync = sub.add_parser(
+        "sync",
+        help="Sync all discovered sessions from a SessionStore into --out DIR.",
+    )
+    p_sync.add_argument("--agent", required=True, help="Harness adapter/store name.")
+    p_sync.add_argument("--out", required=True, help="Output directory for converted ATIF files.")
+    p_sync.add_argument(
+        "--in",
+        dest="in_location",
+        help=(
+            "Optional input directory or database path (defaults to the store's default locations)."
+        ),
+    )
+    p_sync.add_argument(
+        "--format",
+        choices=("trajectories", "events"),
+        default="trajectories",
+        help="Primary output format (default: trajectories).",
+    )
+    p_sync.add_argument(
+        "--events",
+        action="store_true",
+        help="Also write sibling .atif-e.jsonl files (with --format trajectories).",
+    )
+    p_sync.add_argument("--self-contained", action="store_true", help="Emit self-contained v2.")
+    p_sync.add_argument("--model", default="", help="Fallback model name hint.")
+    p_sync.add_argument("--agent-version", default="", help="Fallback agent version hint.")
+    p_sync.set_defaults(func=_cmd_sync)
+
+    p_mig = sub.add_parser(
+        "migrate",
+        help="Migrate an ATIF document between v1 and v2 (writes stdout by default).",
+    )
+    p_mig.add_argument("input", help="Input ATIF file, or '-' for stdin.")
+    p_mig.add_argument("--to", choices=("v1", "v2"), required=True, help="Target ATIF version.")
+    p_mig.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
+    p_mig.set_defaults(func=_cmd_migrate)
+
+    p_cons = sub.add_parser(
+        "consolidate",
+        help="Consolidate an ATIF v2.0 event stream into trajectories (writes stdout by default).",
+    )
+    p_cons.add_argument("input", help="Input .atif-e.jsonl file, or '-' for stdin.")
+    p_cons.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
     p_cons.add_argument(
-        "--self-contained", action="store_true", help="Emit self-contained trajectories."
+        "--self-contained", action="store_true", help="Emit self-contained steps (no deltas)."
     )
     p_cons.set_defaults(func=_cmd_consolidate)
 
     p_val = sub.add_parser(
-        "validate", help="Validate one or more ATIF files (non-zero exit on errors)."
+        "validate",
+        help="Validate ATIF files, directories, or '-' stdin (exits 1 on findings).",
     )
-    p_val.add_argument("inputs", nargs="+", help="Input ATIF file(s).")
-    p_val.add_argument("--json", action="store_true", help="Output findings as JSON.")
+    p_val.add_argument("inputs", nargs="+", help="ATIF file(s), directory(ies), or '-' for stdin.")
+    p_val.add_argument(
+        "--json", action="store_true", help='Output JSON envelope: {"files": [...]}.'
+    )
     p_val.add_argument("--strict", action="store_true", help="Fail on warnings as well as errors.")
     p_val.set_defaults(func=_cmd_validate)
 
-    p_insp = sub.add_parser("inspect", help="Inspect agent, model, steps, and token totals.")
-    p_insp.add_argument("input", help="Input ATIF file.")
+    p_insp = sub.add_parser("inspect", help="Print a summary of an ATIF file or '-' stdin.")
+    p_insp.add_argument("input", help="Input ATIF file, or '-' for stdin.")
     p_insp.add_argument("--json", action="store_true", help="Output JSON.")
     p_insp.set_defaults(func=_cmd_inspect)
 
@@ -992,20 +1038,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--json", action="store_true", help="Output JSON.")
     p_diff.set_defaults(func=_cmd_diff)
 
-    p_schema = sub.add_parser("schema", help="Show schema version metadata and paths.")
-    p_schema.add_argument("version", nargs="?", default="2.0", help="ATIF version (e.g. 2.0).")
-    p_schema.add_argument("--json", action="store_true", help="Output JSON.")
-    p_schema.set_defaults(func=_cmd_schema)
-
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point returning a POSIX exit status."""
+    """Entry point for the ``atif`` console script."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except BrokenPipeError:
+        return 0
+    except _CliUsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except MissingExtraError as exc:
         if exc.extra == "pydantic":
             exc = MissingExtraError(
@@ -1014,10 +1060,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 feature=exc.feature or "this CLI command",
             )
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return 1
     except (AtifError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return 1
 
 
 __all__ = ["build_parser", "main"]
