@@ -193,7 +193,7 @@ from atif import adapters
 
 # Harness auto-detected from the file name and first lines; pass agent="codex" etc. to override.
 events = adapters.convert_to_events("session.jsonl")  # plain ATIF-E dicts, zero dependencies
-doc = adapters.convert("session.jsonl")               # consolidated AtifTrajectoriesDocument (atif[pydantic])
+doc = adapters.convert("session.jsonl")  # consolidated AtifTrajectoriesDocument (atif[pydantic])
 
 for info in adapters.list_mappers():
     print(info.name, info.label, info.log_roots)
