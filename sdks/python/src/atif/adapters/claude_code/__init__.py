@@ -12,70 +12,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Claude Code harness adapter converting native JSONL transcripts to ATIF v2.0."""
+"""Claude Code harness adapter and session store for ATIF v2.0."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters import AdapterInfo
-from atif.adapters._common import apply_hints
-from atif.adapters.discovery import DEFAULT_LOG_ROOTS, DiscoveredSession, discover_in_roots
+from atif.adapters.discovery import FilesystemSessionStore
+from atif.adapters.protocol import AdapterInfo, ConvertOptions, StreamAdapter
 
 from .norm import looks_like_claude_code
 from .translator import translate_claude_code_to_atif_events
 
 
 class ClaudeCodeAdapter:
-    """Built-in ATIF v2.0 adapter for Claude Code JSONL session transcripts."""
+    """Built-in ATIF v2.0 stream adapter for Claude Code JSONL session transcripts."""
 
-    _applies_hints = True
+    info: ClassVar[AdapterInfo] = AdapterInfo(
+        name="claude-code",
+        label="Claude Code",
+        version=__version__,
+        description="Claude Code JSONL session transcripts.",
+        source="builtin",
+    )
 
-    @property
-    def info(self) -> AdapterInfo:
-        return AdapterInfo(
-            name="claude-code",
-            label="Claude Code",
-            version=__version__,
-            log_roots=DEFAULT_LOG_ROOTS["claude-code"],
-            description="Claude Code JSONL session transcripts.",
-            source="builtin",
-        )
-
-    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+    def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         del filename
-        return looks_like_claude_code(raw_data)
+        return looks_like_claude_code(sample)
 
-    def convert(
-        self,
-        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
-        *,
-        session_id: str = "",
-        trajectory_id: str = "",
-        filename: str = "",
-        model: str = "",
-        agent_version: str = "",
-    ) -> list[dict[str, Any]]:
-        events = translate_claude_code_to_atif_events(
-            raw_data,
-            session_id=session_id,
-            trajectory_id=trajectory_id,
-            filename=filename,
-        )
-        return apply_hints(events, model=model, agent_version=agent_version)
-
-    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
-        """Discover Claude Code session logs, skipping nested ``subagents/`` directories."""
-        return discover_in_roots(
-            self.info.name,
-            roots,
-            self.info.log_roots,
-            subdirs=("projects",),
-            skip_dirs=frozenset({"subagents"}),
+    def iter_events(
+        self, stream: BinaryIO, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        opts = options or ConvertOptions()
+        raw = stream.read()
+        yield from translate_claude_code_to_atif_events(
+            raw,
+            session_id=opts.session_id or "",
+            trajectory_id=opts.trajectory_id or "",
+            filename=opts.filename or "",
         )
 
 
-__all__ = ["ClaudeCodeAdapter"]
+class ClaudeCodeStore(FilesystemSessionStore):
+    """Built-in filesystem session store for Claude Code, skipping ``subagents/``."""
+
+    info: ClassVar[AdapterInfo] = ClaudeCodeAdapter.info
+    default_locations: ClassVar[tuple[str, ...]] = ("~/.claude", "~/.config/claude")
+    adapter_cls: ClassVar[type[StreamAdapter]] = ClaudeCodeAdapter
+    subdirs: ClassVar[tuple[str, ...]] = ("projects",)
+    skip_dirs: ClassVar[frozenset[str]] = frozenset({"subagents"})
+
+
+__all__ = ["ClaudeCodeAdapter", "ClaudeCodeStore"]

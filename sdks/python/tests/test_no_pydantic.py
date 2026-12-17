@@ -786,8 +786,13 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         '{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-10-30T10:00:00Z",'
         '"message":{"role":"user","content":"hi"}}\n'
     )
-    assert atif.adapters.detect_adapter(cc_line) == "claude-code"
-    cc_events = atif.adapters.convert_to_events(cc_line, model="gemini-4-neon", agent_version="1.0")
+    assert atif.adapters.detect_adapter_bytes(cc_line) == "claude-code"
+    cc_events = list(
+        atif.adapters.iter_events_bytes(
+            cc_line,
+            options=atif.adapters.ConvertOptions(model="gemini-4-neon", agent_version="1.0"),
+        )
+    )
     assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cc_events)
 
     cx_line = (
@@ -796,13 +801,13 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         '{"timestamp":"2026-10-30T10:00:01Z","type":"response_item",'
         '"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}\n'
     )
-    assert atif.adapters.detect_adapter(cx_line) == "codex"
-    cx_events = atif.adapters.convert_to_events(cx_line)
+    assert atif.adapters.detect_adapter_bytes(cx_line) == "codex"
+    cx_events = list(atif.adapters.iter_events_bytes(cx_line))
     assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cx_events)
 
     proc = _run_python(
         "import sys, atif.adapters\n"
-        f"evs = atif.adapters.convert_to_events({cc_line!r})\n"
+        f"evs = list(atif.adapters.iter_events_bytes({cc_line!r}))\n"
         "assert evs\n"
         "assert 'pydantic' not in sys.modules\n"
         "assert 'pydantic_core' not in sys.modules\n"
@@ -811,5 +816,5 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
 
     if not HAS_PYDANTIC:
         with pytest.raises(MissingExtraError) as exc_info:
-            atif.adapters.convert(cc_line)
+            atif.adapters.convert_bytes(cc_line)
         _assert_missing_pydantic(exc_info.value)

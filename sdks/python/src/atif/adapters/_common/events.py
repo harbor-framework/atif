@@ -16,8 +16,7 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from atif.adapters._common._helpers import EPOCH_ISO
@@ -26,48 +25,55 @@ if TYPE_CHECKING:
     from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 
+def iter_apply_hints(
+    events: Iterable[dict[str, Any]],
+    *,
+    model: str | None = None,
+    agent_version: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Lazily backfill optional ``model`` and ``agent_version`` on the first agent trajectory."""
+    if not model and not agent_version:
+        yield from events
+        return
+    done = False
+    for rec in events:
+        if not done and rec.get("type") == "event":
+            ev = rec.get("event")
+            traj = ev.get("trajectory") if isinstance(ev, Mapping) else None
+            agent = traj.get("agent") if isinstance(traj, Mapping) else None
+            if isinstance(ev, Mapping) and isinstance(traj, Mapping) and isinstance(agent, Mapping):
+                new_agent = dict(agent)
+                changed = False
+                if agent_version and not new_agent.get("version"):
+                    new_agent["version"] = agent_version
+                    changed = True
+                if model and not new_agent.get("model"):
+                    new_agent["model"] = {"name": model}
+                    changed = True
+                elif (
+                    model
+                    and isinstance(new_agent.get("model"), Mapping)
+                    and not new_agent["model"].get("name")
+                ):
+                    new_agent["model"] = {**new_agent["model"], "name": model}
+                    changed = True
+                done = True
+                if changed:
+                    yield {**rec, "event": {**ev, "trajectory": {**traj, "agent": new_agent}}}
+                    continue
+        yield rec
+
+
 def apply_hints(
     events: list[dict[str, Any]],
     *,
-    model: str = "",
-    agent_version: str = "",
+    model: str | None = None,
+    agent_version: str | None = None,
 ) -> list[dict[str, Any]]:
     """Backfill optional ``model`` and ``agent_version`` onto the first agent trajectory patch."""
     if not model and not agent_version:
         return events
-    for idx, rec in enumerate(events):
-        if rec.get("type") != "event":
-            continue
-        ev = rec.get("event")
-        if not isinstance(ev, Mapping):
-            continue
-        traj = ev.get("trajectory")
-        if not isinstance(traj, Mapping):
-            continue
-        agent = traj.get("agent")
-        if not isinstance(agent, Mapping):
-            continue
-        new_agent = dict(agent)
-        changed = False
-        if agent_version and not new_agent.get("version"):
-            new_agent["version"] = agent_version
-            changed = True
-        if model and not new_agent.get("model"):
-            new_agent["model"] = {"name": model}
-            changed = True
-        elif (
-            model
-            and isinstance(new_agent.get("model"), Mapping)
-            and not new_agent["model"].get("name")
-        ):
-            new_agent["model"] = {**new_agent["model"], "name": model}
-            changed = True
-        if changed:
-            out = list(events)
-            out[idx] = {**rec, "event": {**ev, "trajectory": {**traj, "agent": new_agent}}}
-            return out
-        break
-    return events
+    return list(iter_apply_hints(events, model=model, agent_version=agent_version))
 
 
 def make_atif_event(
@@ -125,7 +131,7 @@ def make_atif_event(
 
 @overload
 def consolidate_events(
-    events: Sequence[dict[str, Any]],
+    events: Iterable[Mapping[str, Any]],
     *,
     bundle: Literal[True] = True,
     self_contained: bool = False,
@@ -135,7 +141,7 @@ def consolidate_events(
 
 @overload
 def consolidate_events(
-    events: Sequence[dict[str, Any]],
+    events: Iterable[Mapping[str, Any]],
     *,
     bundle: Literal[False],
     self_contained: bool = False,
@@ -145,7 +151,7 @@ def consolidate_events(
 
 @overload
 def consolidate_events(
-    events: Sequence[dict[str, Any]],
+    events: Iterable[Mapping[str, Any]],
     *,
     bundle: bool,
     self_contained: bool = False,
@@ -154,7 +160,7 @@ def consolidate_events(
 
 
 def consolidate_events(
-    events: Sequence[dict[str, Any]],
+    events: Iterable[Mapping[str, Any]],
     *,
     bundle: bool = True,
     self_contained: bool = False,
@@ -162,33 +168,31 @@ def consolidate_events(
 ) -> AtifTrajectoriesDocument | TrajectoryWithSteps:
     """Consolidate ATIF-E event dicts using ``atif[pydantic]``.
 
-    Returns an :class:`~atif.v2.documents.AtifTrajectoriesDocument` when
-    ``bundle=True`` (default) or the primary :class:`~atif.v2.documents.TrajectoryWithSteps`
-    when ``bundle=False``. Raises :class:`~atif.errors.MissingExtraError` when
-    ``pydantic`` is not installed.
+    Validates each event mapping directly through the SDK's internal mapping parser
+    (avoiding a per-event JSON encode/decode round-trip). Returns an
+    :class:`~atif.v2.documents.AtifTrajectoriesDocument` when ``bundle=True`` (default)
+    or the primary :class:`~atif.v2.documents.TrajectoryWithSteps` when ``bundle=False``.
+    Raises :class:`~atif.errors.MissingExtraError` when ``pydantic`` is not installed.
     """
-    from atif.codec import parse_record
+    from atif.codec import _parse_record_mapping
     from atif.consolidation import consolidate
     from atif.hydration import hydrate
     from atif.v2.models import DocumentMeta
     from atif.v2.records import MetaRecord
 
-    parsed: list[Any] = []
-    if meta_extensions:
-        parsed.append(
-            MetaRecord(
+    def _iter_records() -> Iterator[Any]:
+        if meta_extensions:
+            yield MetaRecord(
                 meta=DocumentMeta(
                     schema_version="ATIF-v2.0",
                     document_type="events",
                     extensions={k: dict(v) for k, v in meta_extensions.items()},
                 )
             )
-        )
-    parsed.extend(
-        parse_record(json.dumps(ev, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
-        for ev in events
-    )
-    doc = hydrate(consolidate(parsed, self_contained=self_contained), recompute=False)
+        for ev in events:
+            yield _parse_record_mapping(ev)
+
+    doc = hydrate(consolidate(_iter_records(), self_contained=self_contained), recompute=False)
     if bundle:
         return doc
     if not doc.trajectories:

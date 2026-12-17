@@ -1,8 +1,8 @@
 """Opt-in, action-scoped canonical action normalization protocol and pure helpers.
 
-This module intentionally ships only the normalization protocol, composition helpers,
-and deterministic tool-name folding helper in Wave 1 — no built-in cross-harness mapping
-table is bundled yet (see ``sdks/python/ROADMAP.md``).
+This module ships the :class:`ActionNormalizer` protocol, composition helpers,
+:class:`BuiltinActionNormalizer` (backed by the SDK's shared zero-dependency cross-harness
+rule table also used by :mod:`atif.adapters`), and the deterministic tool-name folding helper.
 
 All normalization functions are **pure**: they return deep-cloned, unaliased models with
 zero mutation of caller inputs and preserve ``model_extra``, ``model_fields_set``,
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from atif._optional import require_pydantic
@@ -56,6 +56,26 @@ class NoopActionNormalizer:
         """Always return ``None``."""
         del action
         return None
+
+
+class BuiltinActionNormalizer:
+    """Built-in :class:`ActionNormalizer` backed by the SDK's shared cross-harness rule table.
+
+    Wraps the same zero-dependency pure-dict rule engine used by :mod:`atif.adapters` so
+    callers can run, compose, or override built-in canonicalization via
+    :class:`ActionNormalizerChain`, :func:`normalize_document_actions`, or the
+    ``normalizer=`` argument on :func:`atif.adapters.convert`.
+    """
+
+    def normalize(self, action: Action) -> CanonicalAction | None:
+        """Return a normalized :class:`CanonicalAction` for ``action``, or ``None``."""
+        from atif.adapters._common.canonical import canonicalize_action
+
+        args = dict(action.arguments) if isinstance(action.arguments, Mapping) else None
+        raw = canonicalize_action(action.name or "", args)
+        if raw is None:
+            return None
+        return CanonicalAction.model_validate(raw)
 
 
 class ActionNormalizerChain:
@@ -291,6 +311,7 @@ def normalize_document_actions(
 __all__ = [
     "ActionNormalizer",
     "ActionNormalizerChain",
+    "BuiltinActionNormalizer",
     "NoopActionNormalizer",
     "fold_tool_name",
     "normalize_action",

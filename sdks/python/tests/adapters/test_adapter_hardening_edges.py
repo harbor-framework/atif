@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from collections import deque
+from collections.abc import Iterator
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, BinaryIO, ClassVar
 
 import pytest
 
@@ -42,7 +45,7 @@ from atif.adapters.claude_code.translator import (
 )
 from atif.adapters.codex.steps import build_chat_tool_action
 from atif.adapters.codex.translator import translate_codex, translate_codex_to_atif_events
-from atif.errors import UnsupportedFormatError
+from atif.errors import AtifDecodeError, UnsupportedFormatError
 from atif.findings import Severity
 from atif.v2 import AtifTrajectoriesDocument, CanonicalAction, EventRecord, TrajectoryWithSteps
 
@@ -339,18 +342,24 @@ def test_discovery_dedup_normalization_and_no_duplicates(
     assert len(found_all) == 2
 
     # Underscore agent name normalizes cleanly for both existing_log_roots and discover_sessions.
-    monkeypatch.setitem(adapters.DEFAULT_LOG_ROOTS, "claude-code", (str(tmp_path), str(tmp_path)))
-    assert adapters.existing_log_roots("claude_code") == [tmp_path]
-    found_cc = adapters.discover_sessions("claude_code", roots=(tmp_path,))
-    assert len(found_cc) == 2
-    assert all(s.agent == "claude-code" for s in found_cc)
+    monkeypatch.setattr(
+        adapters.ClaudeCodeStore, "default_locations", (str(tmp_path), str(tmp_path))
+    )
+    adapters.reset_registry_cache()
+    try:
+        assert adapters.existing_log_roots("claude_code") == [tmp_path]
+        found_cc = adapters.discover_sessions("claude_code", roots=(tmp_path,))
+        assert len(found_cc) == 2
+        assert all(s.agent == "claude-code" for s in found_cc)
+    finally:
+        adapters.reset_registry_cache()
 
 
 def test_plugin_version_isolation_and_hint_immutability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _custom_convert(raw_data: str | bytes, **_kwargs: Any) -> list[dict[str, Any]]:
-        del raw_data
+    def _custom_convert(stream: BinaryIO, options: adapters.ConvertOptions) -> list[dict[str, Any]]:
+        del stream, options
         return [
             {
                 "type": "event",
@@ -381,21 +390,25 @@ def test_plugin_version_isolation_and_hint_immutability(
             },
         ]
 
-    shared_events = _custom_convert("")
+    shared_events = _custom_convert(io.BytesIO(b""), adapters.ConvertOptions())
     original_snapshot = copy.deepcopy(shared_events)
 
     class _InstanceAdapter:
-        info = adapters.AdapterInfo(
+        info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
             name="inst-agent", label="Inst", version="1.2.3", source="plugin"
         )
 
-        def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
-            del raw_data, filename
+        def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
+            del sample, filename
             return False
 
-        def convert(self, raw_data: str | bytes, **_kwargs: Any) -> list[dict[str, Any]]:
-            del raw_data
-            return shared_events
+        def iter_events(
+            self, stream: BinaryIO, *, options: adapters.ConvertOptions | None = None
+        ) -> Iterator[dict[str, Any]]:
+            del stream, options
+            return iter(shared_events)
+
+    broken_loaded = False
 
     class _FakeEP:
         def __init__(self, name: str, value: str, loader: Any, version: str = "2.5.0") -> None:
@@ -407,34 +420,57 @@ def test_plugin_version_isolation_and_hint_immutability(
         def load(self) -> Any:
             return self._loader()
 
+    def _boom() -> Any:
+        nonlocal broken_loaded
+        broken_loaded = True
+        raise RuntimeError("boom")
+
     eps = (
-        _FakeEP(
-            "aaa-broken", "broken_pkg:bad", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
-        ),
+        _FakeEP("aaa-broken", "broken_pkg:bad", _boom),
         _FakeEP("ext-fn", "atif.adapters_extra:convert", lambda: _custom_convert, version="3.1.4"),
         _FakeEP("inst-agent", "inst_pkg:Adapter", _InstanceAdapter, version="1.2.3"),
     )
-    monkeypatch.setattr(adapters, "_iter_entry_points", lambda: eps)
-
-    # Broken 3P entry point must not break built-in auto-detection.
-    cc_sample = json.dumps(
-        {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "hi"}}
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda *, group="": eps if group == adapters.ENTRY_POINT_GROUP else (),
     )
-    assert adapters.detect_adapter(cc_sample) == "claude-code"
+    adapters.reset_registry_cache()
+    try:
+        # list_adapters() never calls ep.load() on third-party plugins.
+        listed = {a.name: a for a in adapters.list_adapters()}
+        assert not broken_loaded
+        assert listed["aaa-broken"].source == "plugin"
+        assert listed["ext-fn"].version == "3.1.4"
 
-    # Callable plugin version propagates from dist.version and non-builtin prefix is preserved.
-    assert adapters.get_adapter("ext-fn").info.version == "3.1.4"
-    listed = {a.name: a for a in adapters.list_adapters()}
-    assert listed["ext-fn"].version == "3.1.4"
+        # get_adapter() propagates plugin load errors instead of masking them.
+        with pytest.raises(RuntimeError, match="boom"):
+            adapters.get_adapter("aaa-broken")
+        assert broken_loaded
 
-    # Adapter instances receive hints without mutating returned dicts or adding nameless agent.
-    out = adapters.convert_to_events(
-        "payload", agent="inst-agent", model="gemini-4-neon", agent_version="0.9"
-    )
-    assert shared_events == original_snapshot
-    assert "agent" not in out[0]["event"]["trajectory"]
-    assert out[1]["event"]["trajectory"]["agent"]["model"] == {"name": "gemini-4-neon"}
-    assert out[1]["event"]["trajectory"]["agent"]["version"] == "0.9"
+        # Callable plugin version propagates from dist.version and non-builtin prefix is preserved.
+        assert adapters.get_adapter("ext-fn").info.version == "3.1.4"
+
+        # Plugin adapter instances are returned unwrapped (preserving isinstance).
+        inst = adapters.get_adapter("inst-agent")
+        assert isinstance(inst, _InstanceAdapter)
+        assert adapters.get_adapter("inst-agent") is inst
+
+        # Adapter instances receive hints without mutating returned dicts or adding nameless agent.
+        out = list(
+            adapters.iter_events_bytes(
+                "payload",
+                agent="inst-agent",
+                options=adapters.ConvertOptions(model="gemini-4-neon", agent_version="0.9"),
+            )
+        )
+        assert shared_events == original_snapshot
+        assert "agent" not in out[0]["event"]["trajectory"]
+        assert out[1]["event"]["trajectory"]["agent"]["model"] == {"name": "gemini-4-neon"}
+        assert out[1]["event"]["trajectory"]["agent"]["version"] == "0.9"
+    finally:
+        monkeypatch.setattr(metadata, "entry_points", lambda *, group="": ())
+        adapters.reset_registry_cache()
 
     # Line 2 > 64 KiB after a short non-identifying line 1 is read completely for detection.
     big_jsonl = tmp_path / "line2_big.jsonl"
@@ -453,14 +489,14 @@ def test_plugin_version_isolation_and_hint_immutability(
     )
     assert adapters.detect_adapter(big_jsonl) == "claude-code"
 
-    # Unrecognized Path fails fast via _read_detect_sample without calling Path.read_bytes.
+    # Unrecognized Path fails fast during detect without calling Path.read_bytes.
     unknown_file = tmp_path / "unknown.jsonl"
     unknown_file.write_text('{"unrelated": 1}\n', encoding="utf-8")
     monkeypatch.setattr(
         Path, "read_bytes", lambda _self: (_ for _ in ()).throw(AssertionError("read full file"))
     )
     with pytest.raises(UnsupportedFormatError):
-        adapters.convert_to_events(unknown_file)
+        adapters.iter_events(unknown_file)
 
 
 def test_apply_patch_end_markers_diff_counts_nan_and_chat_empty_output() -> None:
@@ -482,7 +518,7 @@ def test_apply_patch_end_markers_diff_counts_nan_and_chat_empty_output() -> None
     assert fw["lines_added"] == 1
     assert fw["lines_deleted"] == 1
 
-    with pytest.raises(ValueError):
+    with pytest.raises(AtifDecodeError):
         consolidate_events(
             [
                 {
@@ -518,7 +554,7 @@ def test_apply_patch_end_markers_diff_counts_nan_and_chat_empty_output() -> None
     )
     assert isinstance(translate_claude_code(cc_line, bundle=True), AtifTrajectoriesDocument)
     assert isinstance(translate_claude_code(cc_line, bundle=False), TrajectoryWithSteps)
-    assert isinstance(atif.adapters.convert(cc_line), AtifTrajectoriesDocument)
+    assert isinstance(atif.adapters.convert_bytes(cc_line), AtifTrajectoriesDocument)
 
 
 def test_codex_displaced_action_update_does_not_taint_later_turn_and_branch_ts() -> None:

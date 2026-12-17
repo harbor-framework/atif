@@ -55,9 +55,11 @@ def test_version_matches_package_metadata() -> None:
 _EXPECTED_LAZY_EXPORTS = {
     "ActionNormalizer",
     "ActionNormalizerChain",
+    "AmbiguousAdapterError",
     "AtifDecodeError",
     "AtifError",
     "BlobStore",
+    "BuiltinActionNormalizer",
     "DetectedFormat",
     "EventWriter",
     "Finding",

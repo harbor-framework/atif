@@ -12,69 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenAI Codex CLI harness adapter converting native rollout/chat logs to ATIF v2.0."""
+"""OpenAI Codex CLI harness adapter and session store for ATIF v2.0."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters import AdapterInfo
-from atif.adapters._common import apply_hints
-from atif.adapters.discovery import DEFAULT_LOG_ROOTS, DiscoveredSession, discover_in_roots
+from atif.adapters.discovery import FilesystemSessionStore
+from atif.adapters.protocol import AdapterInfo, ConvertOptions, StreamAdapter
 
 from .norm import looks_like_codex
 from .translator import translate_codex_to_atif_events
 
 
 class CodexAdapter:
-    """Built-in ATIF v2.0 adapter for OpenAI Codex CLI rollout and transcript logs."""
+    """Built-in ATIF v2.0 stream adapter for OpenAI Codex CLI rollout and transcript logs."""
 
-    _applies_hints = True
+    info: ClassVar[AdapterInfo] = AdapterInfo(
+        name="codex",
+        label="Codex CLI",
+        version=__version__,
+        description="OpenAI Codex CLI rollout and transcript logs.",
+        source="builtin",
+    )
 
-    @property
-    def info(self) -> AdapterInfo:
-        return AdapterInfo(
-            name="codex",
-            label="Codex CLI",
-            version=__version__,
-            log_roots=DEFAULT_LOG_ROOTS["codex"],
-            description="OpenAI Codex CLI rollout and transcript logs.",
-            source="builtin",
-        )
-
-    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+    def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         del filename
-        return looks_like_codex(raw_data)
+        return looks_like_codex(sample)
 
-    def convert(
-        self,
-        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
-        *,
-        session_id: str = "",
-        trajectory_id: str = "",
-        filename: str = "",
-        model: str = "",
-        agent_version: str = "",
-    ) -> list[dict[str, Any]]:
-        events = translate_codex_to_atif_events(
-            raw_data,
-            session_id=session_id,
-            trajectory_id=trajectory_id,
-            filename=filename,
-        )
-        return apply_hints(events, model=model, agent_version=agent_version)
-
-    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
-        """Discover Codex CLI rollout transcripts under ``sessions/`` or explicit roots."""
-        return discover_in_roots(
-            self.info.name,
-            roots,
-            self.info.log_roots,
-            subdirs=("sessions",),
+    def iter_events(
+        self, stream: BinaryIO, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        opts = options or ConvertOptions()
+        raw = stream.read()
+        yield from translate_codex_to_atif_events(
+            raw,
+            session_id=opts.session_id or "",
+            trajectory_id=opts.trajectory_id or "",
+            filename=opts.filename or "",
         )
 
 
-__all__ = ["CodexAdapter"]
+class CodexStore(FilesystemSessionStore):
+    """Built-in filesystem session store for OpenAI Codex CLI."""
+
+    info: ClassVar[AdapterInfo] = CodexAdapter.info
+    default_locations: ClassVar[tuple[str, ...]] = ("~/.codex",)
+    adapter_cls: ClassVar[type[StreamAdapter]] = CodexAdapter
+    subdirs: ClassVar[tuple[str, ...]] = ("sessions",)
+
+
+__all__ = ["CodexAdapter", "CodexStore"]

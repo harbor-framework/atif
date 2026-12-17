@@ -58,7 +58,7 @@ def test_adapter_golden_fixture(
     if not explicit:
         assert adapters.detect_adapter(input_path) == agent
 
-    events = adapters.convert_to_events(input_path, agent=agent if explicit else None)
+    events = list(adapters.iter_events(input_path, agent=agent if explicit else None))
     ev_path = tmp_path / f"{input_path.stem}.atif-e.jsonl"
     with atif.EventWriter(
         ev_path,

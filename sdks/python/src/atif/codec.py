@@ -970,6 +970,60 @@ def _parse_record_internal(
     return record
 
 
+def _parse_record_mapping(
+    data: Mapping[str, Any],
+    *,
+    line: int | None = None,
+    on_finding: FindingCallback | None = None,
+) -> AtifRecord:
+    """Validate an in-memory ATIF record mapping without a JSON encode/decode round-trip."""
+    require_pydantic("atif.codec._parse_record_mapping")
+    from pydantic import ValidationError
+
+    from atif.v2.primitives import assert_finite_freeform
+    from atif.v2.records import _RECORD_ADAPTER
+
+    if not isinstance(data, Mapping):
+        raise TypeError(f"ATIF record must be a Mapping, got {type(data).__name__}")
+    prefix = f"line {line}: " if line is not None else ""
+    try:
+        sanitized, replaced = _sanitize_surrogates(data)
+    except RecursionError as exc:
+        raise AtifDecodeError(
+            f"{prefix}Nesting depth limit exceeded while parsing ATIF record: {exc}",
+            line=line,
+        ) from exc
+    if replaced:
+        _emit(
+            on_finding,
+            Finding(
+                rule_id="reader-replaced-surrogate",
+                severity=Severity.WARNING,
+                message="Replaced lone UTF-16 surrogate escape(s) with U+FFFD.",
+                line=line,
+            ),
+        )
+    try:
+        record = _RECORD_ADAPTER.validate_python(sanitized, context=_READER_CONTEXT)
+    except RecursionError as exc:
+        raise AtifDecodeError(
+            f"{prefix}Nesting depth limit exceeded while parsing ATIF record: {exc}",
+            line=line,
+        ) from exc
+    except ValidationError as exc:
+        _maybe_raise_unsupported_version(sanitized)
+        raise AtifDecodeError(f"{prefix}Invalid ATIF record: {exc}", line=line) from exc
+
+    try:
+        assert_finite_freeform(record)
+    except ValueError as exc:
+        raise AtifDecodeError(
+            f"{prefix}Non-standard JSON float literal is not permitted (RFC 8259): {exc}",
+            line=line,
+        ) from exc
+    return record
+
+
 def parse_record(
     line: bytes | str,
     *,

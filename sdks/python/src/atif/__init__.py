@@ -14,9 +14,11 @@ SCHEMA_VERSION = "ATIF-v2.0"
 _LAZY: dict[str, str] = {
     "ActionNormalizer": ".normalization",
     "ActionNormalizerChain": ".normalization",
+    "AmbiguousAdapterError": ".errors",
     "AtifDecodeError": ".errors",
     "AtifError": ".errors",
     "BlobStore": ".blobs",
+    "BuiltinActionNormalizer": ".normalization",
     "DetectedFormat": ".codec",
     "EventWriter": ".codec",
     "Finding": ".findings",
@@ -96,9 +98,11 @@ _V1_ONLY: frozenset[str] = frozenset(
 __all__ = [
     "ActionNormalizer",
     "ActionNormalizerChain",
+    "AmbiguousAdapterError",
     "AtifDecodeError",
     "AtifError",
     "BlobStore",
+    "BuiltinActionNormalizer",
     "DetectedFormat",
     "EventWriter",
     "Finding",
@@ -168,6 +172,7 @@ if _TYPE_CHECKING:
     )
     from .consolidation import StreamConsolidator, consolidate
     from .errors import (
+        AmbiguousAdapterError,
         AtifDecodeError,
         AtifError,
         LimitExceededError,
@@ -182,6 +187,7 @@ if _TYPE_CHECKING:
     from .normalization import (
         ActionNormalizer,
         ActionNormalizerChain,
+        BuiltinActionNormalizer,
         NoopActionNormalizer,
         fold_tool_name,
         normalize_action,
