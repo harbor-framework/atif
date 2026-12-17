@@ -157,21 +157,35 @@ def _extract_read_path(tool_lower: str, args: Mapping[str, Any]) -> str:
 
 
 def _canon_skill_script_tool(
-    args: Mapping[str, Any], cwd: str, exit_code: int | None
+    args: Mapping[str, Any],
+    cwd: str,
+    exit_code: int | None,
+    *,
+    default_skill: str = "unknown",
 ) -> dict[str, Any]:
-    raw_script = str(
-        first_present(args, "script_name", "script", "ScriptName", "path", "command") or "run"
+    raw_script = (
+        str(
+            first_present(args, "script_name", "script", "ScriptName", "path", "command") or "run"
+        ).strip()
+        or "run"
     )
     inferred = extract_skill_script_from_cmd(raw_script, cwd=cwd, exit_code=exit_code)
-    sname = str(
-        first_present(args, "skill", "skill_name", "SkillName", "name")
-        or (inferred["skill_name"] if inferred else "")
+    sname = (
+        str(
+            first_present(args, "skill", "skill_name", "SkillName", "name")
+            or (inferred["skill_name"] if inferred else "")
+            or default_skill
+            or "unknown"
+        ).strip()
         or "unknown"
     )
     scr_name = (
-        inferred["script_name"]
-        if inferred and not args.get("script_name")
-        else os.path.basename(raw_script) or raw_script
+        str(
+            inferred["script_name"]
+            if inferred and not args.get("script_name")
+            else os.path.basename(raw_script) or raw_script
+        ).strip()
+        or "run"
     )
     ss_obj: dict[str, Any] = {"skill_name": sname, "script_name": scr_name}
     if args.get("skill_identifier"):
@@ -248,6 +262,8 @@ def _match_inferred_skill_action(
         if sk_type == "skill_reference":
             rpath = str(first_present(args, "path", "file_path", "uri") or "SKILL.md")
             return {"type": sk_type, sk_type: {"skill_name": sk_slug, "path": rpath}}
+        if sk_type == "skill_script":
+            return _canon_skill_script_tool(args, cwd, exit_code, default_skill=sk_slug)
         return {"type": sk_type, sk_type: {"skill_name": sk_slug}}
     if eff_lower in FILE_READ_TOOLS:
         skill_ref = extract_skill_ref_from_path(_extract_read_path(eff_lower, args))

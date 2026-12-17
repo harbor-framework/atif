@@ -266,3 +266,34 @@ def test_codex_exec_failed_file_change_preserves_error() -> None:
     assert actions["fc_fail"].errored is True
     assert actions["fc_fail"].output and actions["fc_fail"].output[0].text != "ok"
     assert actions["fc_fail"].error is not None
+
+
+def test_prefixed_skill_script_tool_populates_script_name(tmp_path: Path) -> None:
+    """Inferred ``run_<slug>_skill`` tools include required ``script_name`` for strict ATIF v2."""
+    from atif.adapters._common.canonical import canonicalize_action
+
+    canon = canonicalize_action("run_demo_skill", {"script_name": "demo.py", "args": "--fast"})
+    assert canon == {
+        "type": "skill_script",
+        "skill_script": {"skill_name": "demo", "script_name": "demo.py", "arguments": ["--fast"]},
+    }
+
+    fallback = canonicalize_action("execute_demo_skill", {})
+    assert fallback == {
+        "type": "skill_script",
+        "skill_script": {"skill_name": "demo", "script_name": "run"},
+    }
+
+    log = (
+        '{"timestamp":"2026-10-30T10:00:00Z","role":"user","content":"run demo"}\n'
+        '{"timestamp":"2026-10-30T10:00:01Z","role":"assistant","tool_calls":[{'
+        '"id":"c1","type":"function","function":{"name":"run_demo_skill",'
+        '"arguments":"{\\"script_name\\":\\"demo.py\\"}"}}]}\n'
+        '{"timestamp":"2026-10-30T10:00:02Z","role":"tool","tool_call_id":"c1","content":"ok"}\n'
+    )
+    events = adapters.convert_to_events(log, agent="codex")
+    ev_path = tmp_path / "prefixed_skill.atif-e.jsonl"
+    with atif.EventWriter(ev_path, auto_seq=False) as writer:
+        for rec in events:
+            writer.write(rec)
+    assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
