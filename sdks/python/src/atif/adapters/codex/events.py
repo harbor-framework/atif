@@ -191,10 +191,12 @@ def build_token_count_step(
     prev_total_usage: dict[str, int] | None,
     *,
     prev_last_usage: Mapping[str, int] | None = None,
-    model: str = "",
-    model_provider: str = "openai",
 ) -> tuple[dict[str, Any] | None, dict[str, int] | None]:
-    """Compute delta/last token metrics for a `token_count` event and updated cumulative."""
+    """Compute delta/last token metrics for a `token_count` event and updated cumulative.
+
+    Emits only ``source`` and ``metrics`` (omitting ``model`` and timestamps) so stream
+    consolidation attaches late usage patches to the preceding agent step under R9.
+    """
     info = data.get("info")
     if not isinstance(info, Mapping):
         return None, prev_total_usage
@@ -239,10 +241,7 @@ def build_token_count_step(
         and step_metrics == dict(prev_last_usage)
     ):
         return None, next_total
-    step_obj: dict[str, Any] = {"source": "agent", "metrics": step_metrics}
-    if model:
-        step_obj["model"] = codex_model_meta(model, model_provider)
-    return step_obj, next_total
+    return {"source": "agent", "metrics": step_metrics}, next_total
 
 
 def build_event_msg_step(
@@ -255,10 +254,8 @@ def build_event_msg_step(
 ) -> dict[str, Any] | None:
     """Builds an ATIF step payload for completion, abort, or error `event_msg` records."""
     if etype in _COMPLETE_EVENT_TYPES:
-        step: dict[str, Any] = {"source": "agent", "stop_reason": "completed"}
-        if model:
-            step["model"] = codex_model_meta(model, model_provider)
-        return step
+        # Omit `model` so completion stays eligible for R9 attachment to the prior agent step.
+        return {"source": "agent", "stop_reason": "completed"}
     if etype == "turn_aborted":
         reason = str(data.get("reason") or "aborted")
         step = {

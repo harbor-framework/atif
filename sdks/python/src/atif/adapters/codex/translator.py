@@ -234,8 +234,6 @@ class CodexTranslator:
                 data,
                 self._prev_total_token_usage,
                 prev_last_usage=self._prev_last_token_usage,
-                model=m,
-                model_provider=prov,
             )
             if step is not None:
                 self._prev_last_token_usage = dict(step["metrics"])

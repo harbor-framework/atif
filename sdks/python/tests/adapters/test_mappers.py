@@ -219,3 +219,50 @@ def test_codex_legacy_chat_function_call_pairs_generated_id(tmp_path: Path) -> N
     out_path = tmp_path / "legacy.atif.jsonl"
     atif.dump(doc, out_path)
     assert [f for f in atif.validate(out_path) if f.severity == Severity.ERROR] == []
+
+
+def test_codex_late_token_count_and_completion_attach_via_r9() -> None:
+    """Post-tool ``token_count`` and ``task_complete`` patch the prior agent step under R9."""
+    doc = adapters.convert(FIXTURES / "codex/minimal.jsonl")
+    steps = doc.trajectories[0].steps
+    assert len(steps) == 3
+    assert steps[1].actions and steps[1].actions[0].action_id == "call_cx_1"
+    assert steps[1].metrics is not None
+    assert steps[1].metrics.input_tokens == 90
+    assert steps[1].metrics.output_tokens == 20
+    assert steps[2].content and steps[2].content[0].text == "Working tree is clean."
+    assert steps[2].metrics is None
+
+    # A post-tool `task_complete` with a known model also merges into the prior agent step.
+    base_lines = (FIXTURES / "codex/minimal.jsonl").read_text(encoding="utf-8").splitlines()
+    completed_log = "\n".join(
+        [
+            *base_lines[:5],
+            '{"timestamp":"2026-10-30T11:00:04Z","type":"event_msg",'
+            '"payload":{"type":"task_complete"}}',
+        ]
+    )
+    completed_doc = adapters.convert(completed_log, agent="codex")
+    c_steps = completed_doc.trajectories[0].steps
+    assert len(c_steps) == 2
+    assert c_steps[1].stop_reason == "completed"
+
+
+def test_codex_exec_failed_file_change_preserves_error() -> None:
+    """Failed Codex exec JSON ``file_change`` items emit ``errored=True`` instead of ``ok``."""
+    exec_log = (
+        '{"type":"thread.started","thread_id":"th-fc","timestamp":"2026-10-30T10:00:00Z"}\n'
+        '{"type":"item.completed","timestamp":"2026-10-30T10:00:01Z","item":{'
+        '"id":"fc_ok","type":"file_change","status":"completed",'
+        '"changes":[{"path":"a.py","kind":"update"}]}}\n'
+        '{"type":"item.completed","timestamp":"2026-10-30T10:00:02Z","item":{'
+        '"id":"fc_fail","type":"file_change","status":"failed",'
+        '"changes":[{"path":"b.py","kind":"update"}]}}\n'
+    )
+    doc = adapters.convert(exec_log, agent="codex")
+    actions = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
+    assert actions["fc_ok"].errored is False
+    assert actions["fc_ok"].output and actions["fc_ok"].output[0].text == "ok"
+    assert actions["fc_fail"].errored is True
+    assert actions["fc_fail"].output and actions["fc_fail"].output[0].text != "ok"
+    assert actions["fc_fail"].error is not None

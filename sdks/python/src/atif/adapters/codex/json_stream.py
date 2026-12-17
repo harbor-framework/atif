@@ -79,6 +79,14 @@ def _extract_exec_tool_spec(
             if isinstance(changes, list) and changes and isinstance(changes[0], Mapping)
             else ""
         )
+        raw_err = item.get("error")
+        failed = str(item.get("status") or "").strip().lower() == "failed" or raw_err is not None
+        if failed:
+            if isinstance(raw_err, Mapping):
+                err_text = str(raw_err.get("message") or "").strip() or "file change failed"
+            else:
+                err_text = str(raw_err or item.get("message") or "").strip() or "file change failed"
+            return ("edit_file", {"path": first_p, "changes": changes or []}, err_text, False)
         return ("edit_file", {"path": first_p, "changes": changes or []}, "ok", None)
     if itype == "todo_list":
         return ("todo_write", {"items": item.get("items") or []}, "ok", None)
