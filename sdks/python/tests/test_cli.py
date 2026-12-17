@@ -68,7 +68,7 @@ def test_cli_agents_and_schema(
     assert detail["existing_roots"] == [str(tmp_path)]
 
     assert main(["agents", "no-such-agent"]) == 2
-    assert "Unknown mapper" in capsys.readouterr().err
+    assert "Unknown adapter" in capsys.readouterr().err
 
     assert main(["schema"]) == 0
     schema_text = capsys.readouterr().out
@@ -377,7 +377,7 @@ def test_cli_batch_skips_stray_files_and_trailing_slash_output(
 
     # Unknown --agent still fails immediately in batch mode, even on an empty dir.
     assert main(["convert", str(empty_dir), "--agent", "no-such-agent", "-o", str(empty_out)]) == 2
-    assert "Unknown mapper" in capsys.readouterr().err
+    assert "Unknown adapter" in capsys.readouterr().err
 
     # Single-file unrecognized input still exits 2 and names the file.
     assert main(["convert", str(stray)]) == 2
@@ -397,11 +397,15 @@ def test_cli_batch_skips_stray_files_and_trailing_slash_output(
     assert main(["convert", str(in_dir / "session.jsonl"), "-o", f"{blocker}/"]) == 2
     assert "must be a directory" in capsys.readouterr().err
 
-    # --events warns when ignored on already-ATIF inputs (.atif.jsonl and .atif-e.jsonl).
+    # --events writes adapter provenance in both .atif-e.jsonl and .atif.jsonl meta headers,
+    # and warns when ignored on already-ATIF inputs.
     ev_dir = tmp_path / "with_events"
     assert main(["convert", str(in_dir / "session.jsonl"), "--events", "-o", f"{ev_dir}/"]) == 0
     capsys.readouterr()
+    expected_ext = adapters.adapter_meta_extensions("claude-code")
     for atif_file in (ev_dir / "session.atif.jsonl", ev_dir / "session.atif-e.jsonl"):
+        first_meta = json.loads(atif_file.read_text(encoding="utf-8").splitlines()[0])
+        assert first_meta["meta"]["extensions"] == expected_ext
         out_copy = tmp_path / f"re_{atif_file.name.replace('.atif-e', '.atif')}"
         assert main(["convert", str(atif_file), "--events", "-o", str(out_copy)]) == 0
         warn_err = capsys.readouterr().err
@@ -651,8 +655,8 @@ def test_cli_review_hardening_edges(
     plugin_root = tmp_path / "custom_plugin_logs"
     plugin_root.mkdir()
 
-    class _CustomMapper:
-        info = adapters.MapperInfo(
+    class _CustomAdapter:
+        info = adapters.AdapterInfo(
             name="custom-plug",
             label="Custom",
             version="1.2.3",
@@ -666,7 +670,7 @@ def test_cli_review_hardening_edges(
         def convert(self, _raw: Any, **_kw: Any) -> list[dict[str, Any]]:
             return []
 
-    monkeypatch.setattr(adapters, "get_mapper", lambda _name: _CustomMapper())
+    monkeypatch.setattr(adapters, "get_adapter", lambda _name: _CustomAdapter())
     assert main(["agents", "custom-plug", "--json"]) == 0
     agent_payload = json.loads(capsys.readouterr().out)
     assert agent_payload["existing_roots"] == [str(plugin_root)]

@@ -62,7 +62,7 @@ def _has_trajectory_content(events: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
-def _existing_roots_for_info(info: adapters.MapperInfo) -> list[str]:
+def _existing_roots_for_info(info: adapters.AdapterInfo) -> list[str]:
     builtin = [str(p) for p in adapters.existing_log_roots(info.name)]
     if info.source == "builtin" or not info.log_roots:
         return builtin
@@ -81,8 +81,8 @@ def _existing_roots_for_info(info: adapters.MapperInfo) -> list[str]:
 
 def _cmd_agents(args: argparse.Namespace) -> int:
     if args.name:
-        mapper = adapters.get_mapper(args.name)
-        info = mapper.info
+        adapter = adapters.get_adapter(args.name)
+        info = adapter.info
         existing = _existing_roots_for_info(info)
         payload = {
             "name": info.name,
@@ -104,26 +104,26 @@ def _cmd_agents(args: argparse.Namespace) -> int:
             print(f"  detected:  {', '.join(existing) if existing else 'none'}")
         return 0
 
-    mappers = adapters.list_mappers()
+    registered = adapters.list_adapters()
     if args.json:
         print(
             json.dumps(
                 [
                     {
-                        "name": m.name,
-                        "label": m.label,
-                        "version": m.version,
-                        "source": m.source,
-                        "log_roots": list(m.log_roots),
+                        "name": a.name,
+                        "label": a.label,
+                        "version": a.version,
+                        "source": a.source,
+                        "log_roots": list(a.log_roots),
                     }
-                    for m in mappers
+                    for a in registered
                 ],
                 indent=2,
             )
         )
         return 0
-    for m in mappers:
-        print(f"{m.name:14s}  {m.label:14s}  v{m.version}  ({m.source})")
+    for a in registered:
+        print(f"{a.name:14s}  {a.label:14s}  v{a.version}  ({a.source})")
     return 0
 
 
@@ -132,7 +132,7 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         raise ValueError("--limit must be >= 0")
     agent = adapters.normalize_agent_name(args.agent) if args.agent else None
     if agent is not None:
-        adapters.get_mapper(agent)
+        adapters.get_adapter(agent)
     sessions = adapters.discover_sessions(agent, limit=args.limit)
     if args.json:
         print(
@@ -158,9 +158,14 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_events(events: Sequence[dict[str, Any]], dest: Path) -> None:
+def _write_events(
+    events: Sequence[dict[str, Any]],
+    dest: Path,
+    *,
+    extensions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with atif.EventWriter(dest, mode="w", auto_seq=False) as writer:
+    with atif.EventWriter(dest, mode="w", auto_seq=False, extensions=extensions) as writer:
         for rec in events:
             writer.write(rec)
 
@@ -283,18 +288,20 @@ def _convert_single_file(
             if detected.schema_version is not None:
                 raise
 
+    resolved_agent = agent or adapters.detect_adapter(src)
     events = adapters.convert_to_events(
         src,
-        agent=agent,
+        agent=resolved_agent,
         model=model,
         agent_version=agent_version,
     )
     if skip_empty and not _has_trajectory_content(events):
         return []
 
+    meta_ext = adapters.adapter_meta_extensions(resolved_agent) if resolved_agent else None
     from atif.adapters._common.events import consolidate_events
 
-    doc = consolidate_events(events, bundle=True)
+    doc = consolidate_events(events, bundle=True, meta_extensions=meta_ext)
     ev_dest: Path | None = None
     if write_events:
         ev_dest = (
@@ -318,7 +325,7 @@ def _convert_single_file(
                 f"{_strip_atif_stem(eff_out_file)}.trajectory.json"
             )
         if ev_dest is not None:
-            _write_events(events, ev_dest)
+            _write_events(events, ev_dest, extensions=meta_ext)
             written.append(ev_dest)
         written.extend(
             _write_v1_outputs(v1_list, stem=stem, base_dir=base_dir, out_file=eff_out_file)
@@ -329,7 +336,7 @@ def _convert_single_file(
     if ev_dest is not None and ev_dest.resolve() == dest.resolve():
         dest = dest.with_name(f"{_strip_atif_stem(dest)}.atif.jsonl")
     if ev_dest is not None:
-        _write_events(events, ev_dest)
+        _write_events(events, ev_dest, extensions=meta_ext)
         written.append(ev_dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     atif.dump(doc, dest)
@@ -352,7 +359,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             return 2
         agent = adapters.normalize_agent_name(args.agent) if args.agent else None
         if agent is not None:
-            adapters.get_mapper(agent)
+            adapters.get_adapter(agent)
         found = adapters.discover_sessions(agent, limit=1)
         if not found:
             print("No matching local session found.", file=sys.stderr)
@@ -365,7 +372,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             return 2
         if args.agent:
             resolved_agent = adapters.normalize_agent_name(args.agent)
-            adapters.get_mapper(resolved_agent)
+            adapters.get_adapter(resolved_agent)
         inp = Path(args.input).expanduser()
         if not inp.exists():
             print(f"error: input path does not exist: {inp}", file=sys.stderr)
@@ -428,7 +435,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 skip_empty=is_batch,
             )
         except UnsupportedFormatError as exc:
-            if not is_batch or resolved_agent is not None:
+            if not is_batch:
                 raise
             skipped += 1
             msg = str(exc)
@@ -619,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"atif {atif.__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_agents = sub.add_parser("agents", help="List supported agent mappers or inspect one.")
+    p_agents = sub.add_parser("agents", help="List supported agent adapters or inspect one.")
     p_agents.add_argument("name", nargs="?", help="Optional agent name (e.g. claude-code).")
     p_agents.add_argument("--json", action="store_true", help="Output JSON.")
     p_agents.set_defaults(func=_cmd_agents)
