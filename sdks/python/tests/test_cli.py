@@ -79,11 +79,9 @@ def test_cli_agents_and_schema(
     assert schema["schema_version"] == "ATIF-v2.0"
     assert schema["requested"] == "v2.0"
 
-    # Unknown numeric version has no local spec directory and emits JSON metadata.
-    assert main(["schema", "9.9"]) == 0
-    missing_schema = json.loads(capsys.readouterr().out)
-    assert missing_schema["requested"] == "v9.9"
-    assert "schemas" not in missing_schema
+    # Unknown numeric version is rejected instead of emitting a broken GitHub link.
+    assert main(["schema", "9.9"]) == 2
+    assert "Unknown ATIF schema version" in capsys.readouterr().err
 
     assert main(["schema", "../../etc"]) == 2
     capsys.readouterr()
@@ -345,9 +343,10 @@ def test_cli_batch_skips_stray_files_and_trailing_slash_output(
     # Explicit --agent skips stray settings.json instead of emitting header-only ATIF output.
     for agent_name in ("claude-code", "codex", "cursor"):
         agent_out = tmp_path / f"out_{agent_name}"
+        expected_rc = 0 if agent_name == "claude-code" else 1
         assert (
             main(["convert", str(in_dir), "--agent", agent_name, "--events", "-o", str(agent_out)])
-            == 0
+            == expected_rc
         )
         captured = capsys.readouterr()
         assert not (agent_out / "settings.atif.jsonl").exists()
@@ -356,22 +355,22 @@ def test_cli_batch_skips_stray_files_and_trailing_slash_output(
         if agent_name == "claude-code":
             assert (agent_out / "session.atif.jsonl").exists()
 
-    # Batch with only stray files prints a summary and leaves output dir uncreated.
+    # Batch with only stray files prints a summary, leaves output dir uncreated, and exits 1.
     stray_only = tmp_path / "stray_only"
     stray_only.mkdir()
     (stray_only / "settings.json").write_text('{"permissions": {}}', encoding="utf-8")
     stray_out = tmp_path / "stray_out"
-    assert main(["convert", str(stray_only), "-o", str(stray_out)]) == 0
+    assert main(["convert", str(stray_only), "-o", str(stray_out)]) == 1
     stray_err = capsys.readouterr().err
     assert "settings.json" in stray_err
     assert "No convertible sessions found" in stray_err
     assert not stray_out.exists()
 
-    # Empty batch directory exits 0 with a message on stderr.
+    # Empty batch directory exits 1 with a message on stderr.
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
     empty_out = tmp_path / "empty_out"
-    assert main(["convert", str(empty_dir), "-o", str(empty_out)]) == 0
+    assert main(["convert", str(empty_dir), "-o", str(empty_out)]) == 1
     assert "No matching input files found" in capsys.readouterr().err
     assert not empty_out.exists()
 
@@ -459,9 +458,9 @@ def test_cli_validate_inspect_and_diff(
     capsys.readouterr()
 
     assert main(["diff", str(cc_atif), str(cc_atif)]) == 0
-    assert "No summary differences." in capsys.readouterr().out
+    assert "No differences." in capsys.readouterr().out
 
-    assert main(["diff", str(cc_atif), str(cx_atif)]) == 0
+    assert main(["diff", str(cc_atif), str(cx_atif)]) == 1
     diff_text = capsys.readouterr().out
     assert "+ " in diff_text and "- " in diff_text
 
@@ -486,31 +485,42 @@ def test_cli_validate_inspect_and_diff(
         "trajectories"
     ][0]["trajectory_id"]
     cc_mod.write_text(cc_mod.read_text(encoding="utf-8").replace(mod_tid, cc_tid), encoding="utf-8")
-    assert main(["diff", str(cc_atif), str(cc_mod)]) == 0
+    assert main(["diff", str(cc_atif), str(cc_mod)]) == 1
     assert "~ " in capsys.readouterr().out
 
 
-def test_cli_convert_latest_repeated_skips_generated_atif(
+def test_cli_convert_latest_writes_to_cwd_and_skips_generated_atif(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    proj = tmp_path / "projects" / "repo"
+    home_logs = tmp_path / "home_claude"
+    proj = home_logs / "projects" / "repo"
     native = _copy_fixture(proj, "claude_code/minimal.jsonl", "sess.jsonl")
-    monkeypatch.setitem(discovery.DEFAULT_LOG_ROOTS, "claude-code", (str(tmp_path),))
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    for k in list(discovery.DEFAULT_LOG_ROOTS):
+        monkeypatch.setitem(
+            discovery.DEFAULT_LOG_ROOTS, k, (str(home_logs),) if k == "claude-code" else ()
+        )
 
-    assert main(["convert", "--latest", "--agent", "claude-code", "--events"]) == 0
-    capsys.readouterr()
-    out_atif = proj / "sess.atif.jsonl"
-    out_ev = proj / "sess.atif-e.jsonl"
+    assert main(["convert", "--latest", "--events"]) == 0
+    captured = capsys.readouterr()
+    assert "detected adapter: claude-code" in captured.err
+    # Outputs land in current working directory, leaving the agent log folder untouched.
+    out_atif = work_dir / "sess.atif.jsonl"
+    out_ev = work_dir / "sess.atif-e.jsonl"
     assert out_atif.exists() and out_ev.exists()
+    assert not (proj / "sess.atif.jsonl").exists()
+    assert not (proj / "sess.atif-e.jsonl").exists()
     first_steps = len(atif.load_trajectories(out_atif).trajectories[0].steps)
     assert first_steps > 0
 
-    # A second consecutive run selects the native session again instead of the newer ATIF output.
+    # A second consecutive run selects the native session again and keeps output identical.
     assert main(["convert", "--latest", "--agent", "claude-code"]) == 0
     capsys.readouterr()
     second_steps = len(atif.load_trajectories(out_atif).trajectories[0].steps)
     assert second_steps == first_steps
-    assert [s.path for s in discovery.discover_sessions("claude-code", roots=(tmp_path,))] == [
+    assert [s.path for s in discovery.discover_sessions("claude-code", roots=(home_logs,))] == [
         native
     ]
 
@@ -674,3 +684,103 @@ def test_cli_review_hardening_edges(
     assert main(["agents", "custom-plug", "--json"]) == 0
     agent_payload = json.loads(capsys.readouterr().out)
     assert agent_payload["existing_roots"] == [str(plugin_root)]
+
+
+def test_cli_pr24_review_fixes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Covers PR #24 review findings: collision safety, diff content, batch errors, validate."""
+    # 1. Harbor 3-file layout: folder convert keeps richer v2 over events/v1 (preserves canonical).
+    session = _copy_fixture(tmp_path, "claude_code/minimal.jsonl", "session.jsonl")
+    assert main(["convert", str(session), "--events"]) == 0
+    init_cap = capsys.readouterr()
+    assert "detected adapter: claude-code" in init_cap.err
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    v2_file = agent_dir / "trajectory.atif.jsonl"
+    ev_file = agent_dir / "trajectory.atif-e.jsonl"
+    v2_file.write_bytes((tmp_path / "session.atif.jsonl").read_bytes())
+    ev_file.write_bytes((tmp_path / "session.atif-e.jsonl").read_bytes())
+
+    # trajectory.atif.jsonl --to v1 writes trajectory.json (not trajectory.trajectory.json).
+    assert main(["convert", str(v2_file), "--to", "v1"]) == 0
+    v1_out_line = Path(capsys.readouterr().out.strip())
+    assert v1_out_line == agent_dir / "trajectory.json"
+    assert v1_out_line.exists()
+
+    orig_v2_bytes = v2_file.read_bytes()
+    assert main(["convert", str(agent_dir)]) == 0
+    cap = capsys.readouterr()
+    assert cap.out.strip().splitlines() == [str(v2_file)]
+    assert "keeping richer source" in cap.err
+    assert v2_file.read_bytes() == orig_v2_bytes
+    doc = atif.load_trajectories(v2_file)
+    assert any(a.canonical is not None for s in doc.trajectories[0].steps for a in s.actions)
+
+    # In-place --to v1 refuses to overwrite trajectory.json because it is also a batch input.
+    orig_v1_bytes = v1_out_line.read_bytes()
+    assert main(["convert", str(agent_dir), "--to", "v1"]) == 1
+    refuse_err = capsys.readouterr().err
+    assert "Refusing to overwrite input file" in refuse_err
+    assert "trajectory.json" in refuse_err
+    assert v1_out_line.read_bytes() == orig_v1_bytes
+
+    # 2. `atif diff` detects step content changes even when summary metrics match, and exits 1.
+    edited = tmp_path / "edited.atif.jsonl"
+    edited.write_text(
+        v2_file.read_text(encoding="utf-8").replace("All tests pass.", "Everything is broken."),
+        encoding="utf-8",
+    )
+    assert main(["diff", str(v2_file), str(edited)]) == 1
+    diff_out = capsys.readouterr().out
+    assert "step 3" in diff_out and "content" in diff_out
+
+    assert main(["diff", str(v2_file), str(edited), "--json"]) == 1
+    diff_json = json.loads(capsys.readouterr().out)
+    assert diff_json["changes"][0]["changed_steps"] == [{"step_id": 3, "fields": ["content"]}]
+
+    # 3. Folder mode names failing file, converts remaining files, and exits 1.
+    mixed = tmp_path / "mixed_err"
+    mixed.mkdir()
+    _copy_fixture(mixed, "claude_code/minimal.jsonl", "a.jsonl")
+    (mixed / "b.json").write_text(
+        '{"schema_version": "ATIF-v1.6", "steps": "oops"}', encoding="utf-8"
+    )
+    _copy_fixture(mixed, "codex/minimal.jsonl", "c.jsonl")
+    mixed_out = tmp_path / "mixed_out"
+    assert main(["convert", str(mixed), "-o", str(mixed_out)]) == 1
+    err_text = capsys.readouterr().err
+    assert "b.json" in err_text
+    assert "1 file(s) failed to convert." in err_text
+    assert (mixed_out / "a.atif.jsonl").exists()
+    assert (mixed_out / "c.atif.jsonl").exists()
+
+    # 4. Multi-file `atif validate` works in text and --json modes.
+    assert main(["validate", str(mixed_out / "a.atif.jsonl"), str(mixed_out / "c.atif.jsonl")]) == 0
+    val_text = capsys.readouterr().out
+    assert "OK:" in val_text and "a.atif.jsonl" in val_text and "c.atif.jsonl" in val_text
+
+    assert (
+        main(
+            [
+                "validate",
+                str(mixed_out / "a.atif.jsonl"),
+                str(mixed_out / "c.atif.jsonl"),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    val_json = json.loads(capsys.readouterr().out)
+    assert len(val_json) == 2 and all(entry["findings"] == [] for entry in val_json)
+
+    # 5. Many stray files in a folder produce one concise skip count line instead of N lines.
+    noisy = tmp_path / "noisy"
+    noisy.mkdir()
+    _copy_fixture(noisy, "claude_code/minimal.jsonl", "good.jsonl")
+    for idx in range(5):
+        (noisy / f"junk_{idx}.json").write_text(f'{{"junk": {idx}}}', encoding="utf-8")
+    noisy_out = tmp_path / "noisy_out"
+    assert main(["convert", str(noisy), "-o", str(noisy_out)]) == 0
+    noisy_err_lines = [line for line in capsys.readouterr().err.splitlines() if "skipped" in line]
+    assert len(noisy_err_lines) == 1
+    assert "skipped 5" in noisy_err_lines[0]

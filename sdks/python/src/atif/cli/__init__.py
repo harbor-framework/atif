@@ -32,6 +32,9 @@ from atif.errors import AtifDecodeError, AtifError, MissingExtraError, Unsupport
 from atif.findings import Finding, Severity, has_errors
 
 _SCHEMA_VERSION_RE = re.compile(r"^\d+\.\d+$")
+_KNOWN_SCHEMA_VERSIONS: frozenset[str] = frozenset(
+    {"1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "2.0"}
+)
 
 
 def _format_mtime(ts: float) -> str:
@@ -48,6 +51,10 @@ def _strip_atif_stem(path: Path) -> str:
         if name.endswith(suffix):
             return name[: -len(suffix)] or "trajectory"
     return path.stem or "trajectory"
+
+
+def _v1_default_filename(stem: str) -> str:
+    return "trajectory.json" if stem == "trajectory" else f"{stem}.trajectory.json"
 
 
 def _is_batch_input_file(path: Path) -> bool:
@@ -158,6 +165,15 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_not_protected(dest: Path, src: Path, protected_inputs: frozenset[Path]) -> None:
+    resolved_dest = dest.resolve()
+    if resolved_dest in protected_inputs and resolved_dest != src.resolve():
+        raise ValueError(
+            f"Refusing to overwrite input file {dest} while converting {src}; "
+            "pass a separate -o output directory."
+        )
+
+
 def _write_events(
     events: Sequence[dict[str, Any]],
     dest: Path,
@@ -176,16 +192,19 @@ def _write_v1_outputs(
     stem: str,
     base_dir: Path,
     out_file: Path | None,
+    src: Path,
+    protected_inputs: frozenset[Path] = frozenset(),
 ) -> list[Path]:
     written: list[Path] = []
     if len(v1_list) == 1:
-        dest = out_file if out_file is not None else base_dir / f"{stem}.trajectory.json"
+        dest = out_file if out_file is not None else base_dir / _v1_default_filename(stem)
+        _check_not_protected(dest, src, protected_inputs)
         dest.parent.mkdir(parents=True, exist_ok=True)
         atif.dump(v1_list[0], dest)
         written.append(dest)
         return written
     multi_dir = out_file.parent if out_file is not None else base_dir
-    multi_suffix = ".trajectory.json"
+    multi_suffix = ".json" if out_file is None and stem == "trajectory" else ".trajectory.json"
     if out_file is not None:
         raw_name = out_file.name
         if raw_name.endswith(".trajectory.json.gz"):
@@ -195,13 +214,18 @@ def _write_v1_outputs(
             multi_stem = raw_name[: -len(".trajectory.json")] or stem
         elif raw_name.endswith(".json.gz"):
             multi_stem = raw_name[: -len(".json.gz")] or stem
-            multi_suffix = ".trajectory.json.gz"
+            multi_suffix = ".json.gz" if multi_stem == "trajectory" else ".trajectory.json.gz"
+        elif raw_name == "trajectory.json":
+            multi_stem = "trajectory"
+            multi_suffix = ".json"
         else:
             multi_stem = out_file.stem or stem
     else:
         multi_stem = stem
-    for idx, item in enumerate(v1_list, 1):
-        dest = multi_dir / f"{multi_stem}.{idx}{multi_suffix}"
+    dests = [multi_dir / f"{multi_stem}.{idx}{multi_suffix}" for idx in range(1, len(v1_list) + 1)]
+    for dest in dests:
+        _check_not_protected(dest, src, protected_inputs)
+    for dest, item in zip(dests, v1_list, strict=True):
         dest.parent.mkdir(parents=True, exist_ok=True)
         atif.dump(item, dest)
         written.append(dest)
@@ -210,6 +234,83 @@ def _write_v1_outputs(
 
 def _warn_events_ignored(kind: str, src: Path) -> None:
     print(f"warning: --events is ignored for ATIF input ({kind}): {src}", file=sys.stderr)
+
+
+def _expected_primary_output(
+    src: Path,
+    *,
+    file_out_dir: Path | None,
+    target_version: str,
+) -> Path:
+    stem = _strip_atif_stem(src)
+    base_dir = file_out_dir if file_out_dir is not None else src.parent
+    if target_version == "v1":
+        return (base_dir / _v1_default_filename(stem)).resolve()
+    return (base_dir / f"{stem}.atif.jsonl").resolve()
+
+
+def _source_priority_rank(src: Path, *, agent: str | None) -> int:
+    if agent is None:
+        try:
+            detected = atif.detect_format(src)
+        except AtifError:
+            detected = None
+        if detected is not None:
+            if detected.kind == "v2_trajectories":
+                return 4
+            if detected.kind == "v2_events":
+                return 3
+            if detected.kind == "v1_trajectory" and detected.schema_version is not None:
+                return 1
+        if adapters.detect_adapter(src) is not None:
+            return 2
+        return 0
+    return 2
+
+
+def _dedup_batch_sources(
+    sources: Sequence[Path],
+    *,
+    batch_root: Path | None,
+    out_dir: Path | None,
+    target_version: str,
+    agent: str | None,
+) -> list[Path]:
+    groups: dict[Path, list[Path]] = {}
+    order: list[Path] = []
+    for src in sources:
+        file_out_dir = (
+            out_dir / src.relative_to(batch_root).parent
+            if out_dir is not None and batch_root is not None
+            else out_dir
+        )
+        key = _expected_primary_output(
+            src, file_out_dir=file_out_dir, target_version=target_version
+        )
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(src)
+
+    selected: list[Path] = []
+    for key in order:
+        candidates = groups[key]
+        if len(candidates) == 1:
+            selected.append(candidates[0])
+            continue
+        ranked = sorted(
+            candidates,
+            key=lambda p: (-_source_priority_rank(p, agent=agent), str(p)),
+        )
+        winner = ranked[0]
+        dropped = ranked[1:]
+        dropped_str = ", ".join(str(p) for p in dropped)
+        print(
+            f"note: keeping richer source {winner} over {dropped_str} (same output {key})",
+            file=sys.stderr,
+        )
+        selected.append(winner)
+    return selected
 
 
 def _convert_single_file(
@@ -223,6 +324,8 @@ def _convert_single_file(
     model: str,
     agent_version: str,
     skip_empty: bool = False,
+    announce_detected: bool = False,
+    protected_inputs: frozenset[Path] = frozenset(),
 ) -> list[Path]:
     stem = _strip_atif_stem(src)
     base_dir = out_dir if out_dir is not None else src.parent
@@ -243,9 +346,10 @@ def _convert_single_file(
                     if write_events:
                         _warn_events_ignored(detected.kind, src)
                     dest = (
-                        out_file if out_file is not None else base_dir / f"{stem}.trajectory.json"
+                        out_file if out_file is not None else base_dir / _v1_default_filename(stem)
                     )
                     if dest.resolve() != src.resolve():
+                        _check_not_protected(dest, src, protected_inputs)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         atif.dump(loaded, dest)
                     return [dest]
@@ -255,13 +359,21 @@ def _convert_single_file(
                     raise ValueError(f"No trajectories found in {src}")
                 if write_events:
                     _warn_events_ignored(detected.kind, src)
-                return _write_v1_outputs(v1_list, stem=stem, base_dir=base_dir, out_file=out_file)
+                return _write_v1_outputs(
+                    v1_list,
+                    stem=stem,
+                    base_dir=base_dir,
+                    out_file=out_file,
+                    src=src,
+                    protected_inputs=protected_inputs,
+                )
             if detected.kind == "v1_trajectory":
                 loaded = atif.load(src)
                 doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
                 if write_events:
                     _warn_events_ignored(detected.kind, src)
                 dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
+                _check_not_protected(dest, src, protected_inputs)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 atif.dump(doc, dest)
                 return [dest]
@@ -270,12 +382,14 @@ def _convert_single_file(
                 if write_events:
                     _warn_events_ignored(detected.kind, src)
                 dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
+                _check_not_protected(dest, src, protected_inputs)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 atif.dump(doc, dest)
                 return [dest]
             if detected.kind == "v2_trajectories":
                 dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
                 if dest.resolve() != src.resolve():
+                    _check_not_protected(dest, src, protected_inputs)
                     doc = atif.load_trajectories(src)
                     if write_events:
                         _warn_events_ignored(detected.kind, src)
@@ -288,6 +402,7 @@ def _convert_single_file(
             if detected.schema_version is not None:
                 raise
 
+    auto_detected = agent is None
     resolved_agent = agent or adapters.detect_adapter(src)
     events = adapters.convert_to_events(
         src,
@@ -297,6 +412,8 @@ def _convert_single_file(
     )
     if skip_empty and not _has_trajectory_content(events):
         return []
+    if auto_detected and announce_detected and resolved_agent:
+        print(f"detected adapter: {resolved_agent} ({src.name})", file=sys.stderr)
 
     meta_ext = adapters.adapter_meta_extensions(resolved_agent) if resolved_agent else None
     from atif.adapters._common.events import consolidate_events
@@ -309,6 +426,7 @@ def _convert_single_file(
             if out_file is not None
             else base_dir / f"{stem}.atif-e.jsonl"
         )
+        _check_not_protected(ev_dest, src, protected_inputs)
 
     if target_version == "v1":
         v1_list = atif.downgrade_to_v1(doc)
@@ -322,19 +440,26 @@ def _convert_single_file(
             and ev_dest.resolve() == eff_out_file.resolve()
         ):
             eff_out_file = eff_out_file.with_name(
-                f"{_strip_atif_stem(eff_out_file)}.trajectory.json"
+                _v1_default_filename(_strip_atif_stem(eff_out_file))
             )
+        written_v1 = _write_v1_outputs(
+            v1_list,
+            stem=stem,
+            base_dir=base_dir,
+            out_file=eff_out_file,
+            src=src,
+            protected_inputs=protected_inputs,
+        )
         if ev_dest is not None:
             _write_events(events, ev_dest, extensions=meta_ext)
             written.append(ev_dest)
-        written.extend(
-            _write_v1_outputs(v1_list, stem=stem, base_dir=base_dir, out_file=eff_out_file)
-        )
+        written.extend(written_v1)
         return written
 
     dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
     if ev_dest is not None and ev_dest.resolve() == dest.resolve():
         dest = dest.with_name(f"{_strip_atif_stem(dest)}.atif.jsonl")
+    _check_not_protected(dest, src, protected_inputs)
     if ev_dest is not None:
         _write_events(events, ev_dest, extensions=meta_ext)
         written.append(ev_dest)
@@ -342,6 +467,11 @@ def _convert_single_file(
     atif.dump(doc, dest)
     written.append(dest)
     return written
+
+
+def _format_file_error(src: Path, exc: BaseException) -> str:
+    msg = str(exc)
+    return msg if str(src) in msg else f"{src}: {msg}"
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
@@ -353,6 +483,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     sources: list[Path] = []
     batch_root: Path | None = None
     resolved_agent: str | None = args.agent
+    latest_auto_detected = False
     if args.latest:
         if args.input:
             print("error: cannot pass both an input path and --latest", file=sys.stderr)
@@ -366,6 +497,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             return 2
         sources.append(found[0].path)
         resolved_agent = agent or found[0].agent
+        latest_auto_detected = agent is None
     else:
         if not args.input:
             print("error: provide an input path or --latest", file=sys.stderr)
@@ -404,17 +536,34 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         return 2
     if batch_root is not None and not sources:
         print(f"No matching input files found in {batch_root}.", file=sys.stderr)
-        return 0
+        return 1
     out_dir = (
         out_arg
         if is_batch or (out_arg is not None and (out_arg.is_dir() or out_has_trailing_sep))
-        else None
+        else (Path.cwd() if args.latest and out_arg is None else None)
     )
     out_file = out_arg if out_arg is not None and out_dir is None else None
 
+    protected_inputs = frozenset(p.resolve() for p in sources) if is_batch else frozenset()
+    planned_sources = (
+        _dedup_batch_sources(
+            sources,
+            batch_root=batch_root,
+            out_dir=out_dir,
+            target_version=args.to,
+            agent=resolved_agent,
+        )
+        if is_batch
+        else sources
+    )
+
+    if latest_auto_detected and resolved_agent:
+        print(f"detected adapter: {resolved_agent} ({planned_sources[0].name})", file=sys.stderr)
+
     written_paths: set[Path] = set()
-    skipped = 0
-    for src in sources:
+    skipped_files: list[Path] = []
+    failed_count = 0
+    for src in planned_sources:
         if src.resolve() in written_paths:
             continue
         file_out_dir = (
@@ -433,25 +582,54 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 model=args.model,
                 agent_version=args.agent_version,
                 skip_empty=is_batch,
+                announce_detected=(not is_batch),
+                protected_inputs=protected_inputs,
             )
-        except UnsupportedFormatError as exc:
+        except MissingExtraError:
+            raise
+        except UnsupportedFormatError:
             if not is_batch:
                 raise
-            skipped += 1
-            msg = str(exc)
-            detail = msg if str(src) in msg else f"{src}: {msg}"
-            print(f"warning: skipped {detail}", file=sys.stderr)
+            skipped_files.append(src)
+            continue
+        except (AtifError, ValueError, OSError) as exc:
+            detail = _format_file_error(src, exc)
+            print(f"error: {detail}", file=sys.stderr)
+            if not is_batch:
+                return 2
+            failed_count += 1
             continue
         if not written:
-            skipped += 1
-            print(f"warning: skipped {src}: no trajectory events found", file=sys.stderr)
+            skipped_files.append(src)
             continue
         for p in written:
             written_paths.add(p.resolve())
             print(p)
+
+    if is_batch and skipped_files:
+        if len(skipped_files) <= 3:
+            names = ", ".join(p.name for p in skipped_files)
+            print(
+                f"note: skipped {len(skipped_files)} unrecognized or empty file(s): {names}",
+                file=sys.stderr,
+            )
+        else:
+            sample = ", ".join(p.name for p in skipped_files[:3])
+            print(
+                f"note: skipped {len(skipped_files)} unrecognized or empty file(s) "
+                f"(e.g. {sample}, ...)",
+                file=sys.stderr,
+            )
+    if failed_count:
+        print(f"error: {failed_count} file(s) failed to convert.", file=sys.stderr)
+        return 1
     if is_batch and not written_paths:
         target = f" in {batch_root}" if batch_root is not None else ""
-        print(f"No convertible sessions found{target} ({skipped} skipped).", file=sys.stderr)
+        print(
+            f"No convertible sessions found{target} ({len(skipped_files)} skipped).",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -479,51 +657,70 @@ def _cmd_consolidate(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    src = Path(args.input).expanduser()
-    if not src.exists():
-        print(f"error: input file does not exist: {src}", file=sys.stderr)
+    raw_inputs: Sequence[str] = args.inputs
+    multi = len(raw_inputs) > 1
+    missing = False
+    failed = False
+    json_results: list[dict[str, Any]] = []
+    single_findings: list[Finding] = []
+
+    for raw in raw_inputs:
+        src = Path(raw).expanduser()
+        if not src.exists():
+            print(f"error: input file does not exist: {src}", file=sys.stderr)
+            missing = True
+            continue
+        findings: list[Finding] = atif.validate(src)
+        if multi:
+            json_results.append({"path": str(src), "findings": [f.to_dict() for f in findings]})
+        else:
+            single_findings = findings
+        if not args.json:
+            if not findings:
+                print(f"OK: {src}")
+            else:
+                for f in findings:
+                    loc = f":{f.line}" if f.line is not None else ""
+                    print(f"{f.severity.value} [{f.rule_id}] {src}{loc}: {f.message}")
+        if has_errors(findings) or (
+            args.strict and any(f.severity == Severity.WARNING for f in findings)
+        ):
+            failed = True
+
+    if missing:
         return 2
-    findings: list[Finding] = atif.validate(src)
     if args.json:
-        print(json.dumps([f.to_dict() for f in findings], indent=2))
-    elif not findings:
-        print(f"OK: {src}")
-    else:
-        for f in findings:
-            loc = f":{f.line}" if f.line is not None else ""
-            print(f"{f.severity.value} [{f.rule_id}] {src}{loc}: {f.message}")
-    if has_errors(findings):
-        return 1
-    if any(f.severity == Severity.WARNING for f in findings) and args.strict:
-        return 1
-    return 0
+        if multi:
+            print(json.dumps(json_results, indent=2))
+        else:
+            print(json.dumps([f.to_dict() for f in single_findings], indent=2))
+    return 1 if failed else 0
+
+
+def _summarize_entry(entry: Any) -> dict[str, Any]:
+    t = entry.trajectory
+    agent_name = t.agent.name if t.agent else None
+    model_name = t.agent.model.name if (t.agent and t.agent.model) else None
+    fm = t.final_metrics
+    return {
+        "trajectory_id": entry.trajectory_id,
+        "status": t.status,
+        "agent": agent_name,
+        "model": model_name,
+        "steps": len(entry.steps),
+        "actions": sum(len(s.actions) for s in entry.steps),
+        "input_tokens": fm.total_input_tokens if fm else None,
+        "output_tokens": fm.total_output_tokens if fm else None,
+        "cost_usd": fm.total_cost_usd if fm else None,
+    }
 
 
 def _summarize_doc(path: Path) -> dict[str, Any]:
     doc = atif.load_trajectories(path)
-    trajs = []
-    for entry in doc.trajectories:
-        t = entry.trajectory
-        agent_name = t.agent.name if t.agent else None
-        model_name = t.agent.model.name if (t.agent and t.agent.model) else None
-        fm = t.final_metrics
-        trajs.append(
-            {
-                "trajectory_id": entry.trajectory_id,
-                "status": t.status,
-                "agent": agent_name,
-                "model": model_name,
-                "steps": len(entry.steps),
-                "actions": sum(len(s.actions) for s in entry.steps),
-                "input_tokens": fm.total_input_tokens if fm else None,
-                "output_tokens": fm.total_output_tokens if fm else None,
-                "cost_usd": fm.total_cost_usd if fm else None,
-            }
-        )
     return {
         "path": str(path),
         "schema_version": doc.meta.schema_version,
-        "trajectories": trajs,
+        "trajectories": [_summarize_entry(entry) for entry in doc.trajectories],
     }
 
 
@@ -548,6 +745,32 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _diff_step_details(left_entry: Any, right_entry: Any) -> dict[str, Any]:
+    left_steps = {s.step_id: s.model_dump(mode="json", exclude_none=True) for s in left_entry.steps}
+    right_steps = {
+        s.step_id: s.model_dump(mode="json", exclude_none=True) for s in right_entry.steps
+    }
+    added_steps = sorted(set(right_steps) - set(left_steps))
+    removed_steps = sorted(set(left_steps) - set(right_steps))
+    changed_steps: list[dict[str, Any]] = []
+    for sid in sorted(set(left_steps) & set(right_steps)):
+        if left_steps[sid] != right_steps[sid]:
+            keys = sorted(
+                k
+                for k in (set(left_steps[sid]) | set(right_steps[sid]))
+                if left_steps[sid].get(k) != right_steps[sid].get(k)
+            )
+            changed_steps.append({"step_id": sid, "fields": keys})
+    out: dict[str, Any] = {}
+    if changed_steps:
+        out["changed_steps"] = changed_steps
+    if added_steps:
+        out["added_steps"] = added_steps
+    if removed_steps:
+        out["removed_steps"] = removed_steps
+    return out
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
     left = Path(args.left).expanduser()
     right = Path(args.right).expanduser()
@@ -555,38 +778,61 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         if not p.exists():
             print(f"error: file does not exist: {p}", file=sys.stderr)
             return 2
-    s_left = _summarize_doc(left)
-    s_right = _summarize_doc(right)
-    left_map = {t["trajectory_id"]: t for t in s_left["trajectories"]}
-    right_map = {t["trajectory_id"]: t for t in s_right["trajectories"]}
+    left_doc = atif.load_trajectories(left)
+    right_doc = atif.load_trajectories(right)
+    left_map = {e.trajectory_id: e for e in left_doc.trajectories}
+    right_map = {e.trajectory_id: e for e in right_doc.trajectories}
     changes: list[dict[str, Any]] = []
     for tid in sorted(set(left_map) | set(right_map)):
         a = left_map.get(tid)
         b = right_map.get(tid)
         if a is None:
-            changes.append({"trajectory_id": tid, "change": "added", "right": b})
+            changes.append({"trajectory_id": tid, "change": "added", "right": _summarize_entry(b)})
         elif b is None:
-            changes.append({"trajectory_id": tid, "change": "removed", "left": a})
-        elif a != b:
+            changes.append({"trajectory_id": tid, "change": "removed", "left": _summarize_entry(a)})
+        else:
+            sa = _summarize_entry(a)
+            sb = _summarize_entry(b)
             field_diffs = {
-                k: {"left": a[k], "right": b[k]} for k in a if k != "trajectory_id" and a[k] != b[k]
+                k: {"left": sa[k], "right": sb[k]}
+                for k in sa
+                if k != "trajectory_id" and sa[k] != sb[k]
             }
-            changes.append({"trajectory_id": tid, "change": "modified", "fields": field_diffs})
+            step_diffs = _diff_step_details(a, b)
+            if field_diffs or step_diffs:
+                rec: dict[str, Any] = {"trajectory_id": tid, "change": "modified"}
+                if field_diffs:
+                    rec["fields"] = field_diffs
+                rec.update(step_diffs)
+                changes.append(rec)
     if args.json:
         print(json.dumps({"left": str(left), "right": str(right), "changes": changes}, indent=2))
-        return 0
+        return 1 if changes else 0
     if not changes:
-        print("No summary differences.")
+        print("No differences.")
         return 0
     for ch in changes:
         kind = ch["change"]
         tid = ch["trajectory_id"]
         if kind == "modified":
-            parts = ", ".join(f"{k}: {v['left']} -> {v['right']}" for k, v in ch["fields"].items())
-            print(f"~ {tid}: {parts}")
+            parts: list[str] = []
+            if "fields" in ch:
+                parts.append(
+                    ", ".join(f"{k}: {v['left']} -> {v['right']}" for k, v in ch["fields"].items())
+                )
+            if "changed_steps" in ch:
+                step_parts = [
+                    f"step {s['step_id']} ({', '.join(s['fields'])})" for s in ch["changed_steps"]
+                ]
+                parts.append("changed " + ", ".join(step_parts))
+            if "added_steps" in ch:
+                parts.append(f"added steps {ch['added_steps']}")
+            if "removed_steps" in ch:
+                parts.append(f"removed steps {ch['removed_steps']}")
+            print(f"~ {tid}: {'; '.join(parts)}")
         else:
             print(f"{'+' if kind == 'added' else '-'} {tid}: {kind}")
-    return 0
+    return 1
 
 
 def _cmd_schema(args: argparse.Namespace) -> int:
@@ -596,16 +842,24 @@ def _cmd_schema(args: argparse.Namespace) -> int:
         raise ValueError(f"Invalid ATIF schema version {args.version!r}; expected e.g. '2.0'.")
     # Locate repo spec directory when running from a checkout.
     here = Path(__file__).resolve()
-    spec_root = next(
-        (p / "spec" for p in here.parents if (p / "spec" / f"v{version}").is_dir()), None
-    )
+    spec_root = next((p / "spec" for p in here.parents if (p / "spec" / "v2.0").is_dir()), None)
+    known_versions = set(_KNOWN_SCHEMA_VERSIONS)
+    if spec_root is not None:
+        for child in spec_root.iterdir():
+            if child.is_dir() and child.name.startswith("v"):
+                cand = child.name[1:]
+                if _SCHEMA_VERSION_RE.fullmatch(cand):
+                    known_versions.add(cand)
+    if version not in known_versions:
+        avail = ", ".join(f"v{v}" for v in sorted(known_versions))
+        raise ValueError(f"Unknown ATIF schema version {args.version!r}. Known versions: {avail}.")
     info: dict[str, Any] = {
         "sdk_version": atif.__version__,
         "schema_version": atif.SCHEMA_VERSION,
         "requested": f"v{version}",
         "spec_url": f"https://github.com/harbor-framework/atif/tree/main/spec/v{version}",
     }
-    if spec_root is not None:
+    if spec_root is not None and (spec_root / f"v{version}").is_dir():
         vdir = spec_root / f"v{version}"
         info["spec_dir"] = str(vdir)
         schema_dir = vdir / "schema"
@@ -660,8 +914,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cons.set_defaults(func=_cmd_consolidate)
 
-    p_val = sub.add_parser("validate", help="Validate an ATIF file (non-zero exit on errors).")
-    p_val.add_argument("input", help="Input ATIF file.")
+    p_val = sub.add_parser(
+        "validate", help="Validate one or more ATIF files (non-zero exit on errors)."
+    )
+    p_val.add_argument("inputs", nargs="+", help="Input ATIF file(s).")
     p_val.add_argument("--json", action="store_true", help="Output findings as JSON.")
     p_val.add_argument("--strict", action="store_true", help="Fail on warnings as well as errors.")
     p_val.set_defaults(func=_cmd_validate)
@@ -671,7 +927,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--json", action="store_true", help="Output JSON.")
     p_insp.set_defaults(func=_cmd_inspect)
 
-    p_diff = sub.add_parser("diff", help="Compare two ATIF files.")
+    p_diff = sub.add_parser("diff", help="Compare two ATIF files (exits 1 when differences exist).")
     p_diff.add_argument("left", help="Left ATIF file.")
     p_diff.add_argument("right", help="Right ATIF file.")
     p_diff.add_argument("--json", action="store_true", help="Output JSON.")
