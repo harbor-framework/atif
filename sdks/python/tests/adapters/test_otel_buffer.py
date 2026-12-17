@@ -160,7 +160,7 @@ def test_otel_registry_jsonl_and_cli_convert(tmp_path: Path) -> None:
     inp = tmp_path / "split.jsonl"
     inp.write_text(jsonl, encoding="utf-8")
 
-    assert adapters.detect_mapper(inp) == "otel"
+    assert adapters.detect_adapter(inp) == "otel"
     events = translate_otel_to_atif_events(jsonl)
     validate_events_strict(events)
     doc = adapters.convert(inp)

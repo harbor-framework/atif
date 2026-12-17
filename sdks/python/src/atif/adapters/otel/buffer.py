@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""In-memory multi-batch OTLP buffer, format detection, and Mapper entry point.
+"""In-memory multi-batch OTLP buffer, format detection, and Adapter entry point.
 
 Because OpenTelemetry exporters routinely split a single trace across multiple
 ``BatchSpanProcessor`` requests, finish child spans before their parent, and
@@ -341,7 +341,7 @@ def translate_otel_to_atif_events(
     logs_content_type: str | None = None,
     limits: OtlpLimits | None = None,
 ) -> list[dict[str, Any]]:
-    """Mapper entry point converting OTLP traces/logs (single or JSONL) to ATIF-E events."""
+    """Adapter entry point converting OTLP traces/logs (single or JSONL) to ATIF-E events."""
     del trajectory_id, filename, model, agent_version
     buf = OtlpBuffer(limits=limits)
     buf.add(raw_data, content_type=content_type, limits=limits)

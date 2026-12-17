@@ -780,7 +780,12 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
     """``atif.adapters`` emits ATIF-E events without importing ``pydantic``."""
     import atif.adapters
 
-    assert {a.name for a in atif.adapters.list_adapters()} >= {"claude-code", "codex", "cursor"}
+    assert {a.name for a in atif.adapters.list_adapters()} >= {
+        "claude-code",
+        "codex",
+        "cursor",
+        "otel",
+    }
 
     cc_line = (
         '{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-10-30T10:00:00Z",'

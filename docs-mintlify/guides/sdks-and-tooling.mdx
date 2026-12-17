@@ -1,6 +1,6 @@
 ---
 title: "SDKs & Tooling"
-description: "Current status of the atif Python SDK (2.0.0rc1), harness mappers, the atif CLI, planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
+description: "Current status of the atif Python SDK (2.0.0rc1), harness adapters, the atif CLI, planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
 ---
 
 ATIF is designed as a language-agnostic specification backed by machine-readable schemas and a shared conformance suite. This page documents what is shipping today in `harbor-framework/atif` and what is on the SDK and CLI roadmap.
@@ -14,7 +14,7 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Warehouse SQL DDL** | `spec/v2.0/schema/warehouse.sql` | **Available** | Normalized 6-table BigQuery / DuckDB DDL validated via `sqlglot`. |
 | **Conformance Suite** | `conformance/` | **Available** | Language-agnostic valid/invalid fixtures for v1.x and v2.0 plus deterministic consolidation golden pairs. |
 | **Python SDK (`atif`)** | `sdks/python/` | **Available (`2.0.0rc1` on PyPI)** | Zero-dependency core (`atif`) plus `atif[pydantic]` extra with v1/v2 models, rule-engine validation, consolidation, hydration, and lossless v1/v2 migration. |
-| **Harness Mappers (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (after `2.0.0rc1`)** | Zero-dependency mappers for Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.mappers` entry-point plugins. |
+| **Harness Adapters (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (after `2.0.0rc1`)** | Zero-dependency adapters for Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.adapters` entry-point plugins. |
 | **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (after `2.0.0rc1`)** | `agents`, `sessions`, `convert`, `consolidate`, `validate`, `inspect`, `diff`, and `schema`. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
@@ -27,7 +27,7 @@ The official Python package **`atif`** (`2.0.0rc1` on [PyPI](https://pypi.org/pr
 
 - **`atif` (zero dependencies):** Format detection (`detect_format`), streaming raw NDJSON/gzip I/O (`iter_raw_records`, `write_raw_records`), `EventWriter` accepting plain dicts, `BlobStore`, `Finding`, and `atif.errors`.
 - **`atif[pydantic]` (`pydantic >= 2.14.0`):** Typed `atif.v1` and `atif.v2` Pydantic models, typed codec helpers (`load`, `load_trajectories`, `dump`), wire-level rule-engine validation (`validate`, `validate_document`), pure-fold stream consolidation (`consolidate`), hydration (`hydrate`), lossless `upgrade_v1()` / `downgrade_to_v1()`, and pluggable `ActionNormalizer` chains.
-- **`atif[adapters]`:** Harness mappers in `atif.adapters` that turn native agent logs into ATIF v2.0 events. They add no dependencies; consolidating their output into `.atif.jsonl` uses `atif[pydantic]`.
+- **`atif[adapters]`:** Harness adapters in `atif.adapters` that turn native agent logs into ATIF v2.0 events. They add no dependencies; consolidating their output into `.atif.jsonl` uses `atif[pydantic]`.
 - **`atif[cli]` and `atif[all]`:** The `atif` command line tool, with Pydantic for consolidation and validation.
 
 ```bash
@@ -36,15 +36,15 @@ pip install 'atif[pydantic]==2.0.0rc1'   # full SDK with Pydantic models
 ```
 
 <Note>
-  The mappers and the `atif` CLI landed after `2.0.0rc1` and ship in the next release. Until then, install from source: `pip install 'atif[all] @ git+https://github.com/harbor-framework/atif#subdirectory=sdks/python'`.
+  The adapters and the `atif` CLI landed after `2.0.0rc1` and ship in the next release. Until then, install from source: `pip install 'atif[all] @ git+https://github.com/harbor-framework/atif#subdirectory=sdks/python'`.
 </Note>
 
-See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/README.md) for full API examples, [Write a Mapper](/guides/writing-a-mapper) for adding a harness, and [`sdks/python/ROADMAP.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/ROADMAP.md) for remaining Wave 2 work.
+See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/README.md) for full API examples, [Write an Adapter](/guides/writing-an-adapter) for adding a harness, and [`sdks/python/ROADMAP.md`](https://github.com/harbor-framework/atif/blob/main/sdks/python/ROADMAP.md) for remaining Wave 2 work.
 
 ### The `atif` CLI
 
 ```bash
-atif agents                                # supported mappers and their log roots
+atif agents                                # supported adapters and their log roots
 atif sessions claude-code                  # recent native sessions on this machine
 atif convert session.jsonl                 # harness auto-detected, writes session.atif.jsonl
 atif convert --agent codex --latest        # newest local Codex session

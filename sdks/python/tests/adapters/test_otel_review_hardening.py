@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests covering all PR #27 OTel mapper review findings."""
+"""Regression tests covering all PR #27 OTel adapter review findings."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 import atif
-from atif.adapters import detect_mapper
+from atif.adapters import detect_adapter
 from atif.adapters.otel import (
     OtlpAtifTranslator,
     OtlpBuffer,
@@ -240,7 +240,7 @@ def test_pb_logs_routing_and_looks_like_otel(tmp_path: Path) -> None:
     assert looks_like_otel(pretty[:32_768]) is True
     p = tmp_path / "pretty_otlp.json"
     p.write_text(pretty, encoding="utf-8")
-    assert detect_mapper(p) == "otel"
+    assert detect_adapter(p) == "otel"
 
 
 def test_utf8_bom_in_wire_decoders() -> None:
@@ -1402,5 +1402,6 @@ def test_readme_quickstart_uses_path() -> None:
     readme = Path(__file__).resolve().parents[2] / "README.md"
     text = readme.read_text(encoding="utf-8")
     assert 'Path("session.jsonl")' in text
+    assert 'adapters.detect_adapter("session.jsonl")' not in text
     assert 'adapters.detect_mapper("session.jsonl")' not in text
     assert 'adapters.convert("session.jsonl")' not in text
