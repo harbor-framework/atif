@@ -8,7 +8,7 @@ A mapper turns native agent harness logs into ATIF v2.0 event records (`.atif-e.
 
 ## Built-in Mappers
 
-Install `atif[adapters]` (or `atif[all]` to include the `atif` CLI and Pydantic models). Today the Python SDK ships three zero-dependency mappers under `sdks/python/src/atif/adapters/`:
+Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Today the Python SDK ships three zero-dependency mappers under `sdks/python/src/atif/adapters/`:
 
 | Name | Harness | Default local log roots |
 | :--- | :--- | :--- |
@@ -34,6 +34,7 @@ terminus-2 = "my_pkg.atif_mapper:convert"
 # my_pkg/atif_mapper.py
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from typing import Any
 
@@ -50,13 +51,21 @@ def convert(
     text = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, bytes) else raw_data
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
     tid = trajectory_id or session_id or "traj-1"
+    init_ts = (
+        records[0]["timestamp"]
+        if records
+        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    routing: dict[str, Any] = {"trajectory_id": tid}
+    if session_id:
+        routing["session_id"] = session_id
     events: list[dict[str, Any]] = [
         {
             "type": "event",
-            "trajectory_id": tid,
+            **routing,
             "event": {
                 "event_id": "e1",
-                "timestamp": "2026-10-30T12:00:00Z",
+                "timestamp": init_ts,
                 "trajectory": {"agent": {"name": "terminus-2"}},
             },
         }
@@ -65,7 +74,7 @@ def convert(
         events.append(
             {
                 "type": "event",
-                "trajectory_id": tid,
+                **routing,
                 "event": {
                     "event_id": f"e{idx}",
                     "timestamp": rec["timestamp"],
@@ -85,9 +94,16 @@ All keyword arguments are optional: `atif.adapters` inspects the function signat
 
 ### Option B: Full `Mapper` protocol
 
-Implement `atif.adapters.Mapper` (and expose an instance or zero-arg class in the entry point) when you want automatic format detection, custom `log_roots`, and descriptive metadata in `atif agents`:
+Implement `atif.adapters.Mapper` (and expose an instance or zero-arg class in the entry point whose key matches `info.name`) when you want automatic format detection, custom `log_roots`, and descriptive metadata in `atif agents <name>`:
+
+```toml
+# pyproject.toml
+[project.entry-points."atif.mappers"]
+my-agent = "my_pkg.atif_mapper:MyAgentMapper"
+```
 
 ```python
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from atif.adapters import MapperInfo
@@ -100,15 +116,29 @@ class MyAgentMapper:
         version="0.1.0",
         log_roots=("~/.my-agent/sessions",),
         description="My Agent JSONL session logs.",
+        source="plugin",
     )
 
     def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
         text = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, bytes) else raw_data
         return '"my_agent_version"' in text[:2048]
 
-    def convert(self, raw_data: str | bytes, **kwargs) -> list[dict[str, Any]]:
+    def convert(
+        self,
+        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
+        *,
+        session_id: str = "",
+        trajectory_id: str = "",
+        filename: str = "",
+        model: str = "",
+        agent_version: str = "",
+    ) -> list[dict[str, Any]]:
         ...
 ```
+
+Unlike Option A (which inspects the callable's signature), `convert_to_events()` invokes `Mapper.convert()` directly with all five keyword arguments (and may pass a `Mapping` or `Sequence` `raw_data` in addition to `str | bytes`). Caller-supplied `model` and `agent_version` hints are also backfilled onto the first trajectory `agent` patch when omitted.
+
+Note that `atif agents` (list view, via `list_mappers()`) reads entry-point metadata without importing plugin modules, so `Mapper.info`'s `label`, `description`, and `log_roots` appear when inspecting a specific mapper (`atif agents <name>`, which also reports existing `info.log_roots` directories). Local session discovery (`atif sessions` / `discover_sessions()`) and `existing_log_roots()` currently scan built-in `DEFAULT_LOG_ROOTS` only.
 
 Agent names are normalized to lowercase hyphen-separated form (`my_agent` resolves to `my-agent`).
 
@@ -139,7 +169,7 @@ fixture = Path("tests/fixtures/minimal.jsonl")
 events = adapters.convert_to_events(fixture, agent="terminus-2")
 
 ev_path = Path("/tmp/run.atif-e.jsonl")
-with atif.EventWriter(ev_path, auto_seq=False) as writer:
+with atif.EventWriter(ev_path, mode="w", auto_seq=False) as writer:
     for rec in events:
         writer.write(rec)
 assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
