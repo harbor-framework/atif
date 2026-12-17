@@ -1,14 +1,14 @@
 ---
-title: "Write a Mapper"
-sidebarTitle: "Write a Mapper"
+title: "Write an Adapter"
+sidebarTitle: "Write an Adapter"
 description: "Convert native agent harness logs into streaming ATIF v2.0 events using a plugin entry point or an in-repo Python adapter."
 ---
 
-A mapper turns native agent harness logs into ATIF v2.0 event records (`.atif-e.jsonl`). The `atif` SDK handles consolidation into `.atif.jsonl`, hydration of derived fields, validation, and optional downgrade to v1.x, so mappers only target ATIF v2.0 events.
+An adapter turns native agent harness logs into ATIF v2.0 event records (`.atif-e.jsonl`). The `atif` SDK handles consolidation into `.atif.jsonl`, hydration of derived fields, validation, and optional downgrade to v1.x, so adapters only target ATIF v2.0 events.
 
-## Built-in Mappers
+## Built-in Adapters
 
-Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Today the Python SDK ships three zero-dependency mappers under `sdks/python/src/atif/adapters/`:
+Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Today the Python SDK ships three zero-dependency adapters under `sdks/python/src/atif/adapters/`:
 
 | Name | Harness | Default local log roots |
 | :--- | :--- | :--- |
@@ -16,27 +16,28 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `codex` | Codex CLI | `~/.codex` |
 | `cursor` | Cursor | `~/.cursor` |
 
-Because mappers return plain Python `dict`s, `atif.adapters.convert_to_events()` runs with zero third-party dependencies. Calling `atif.adapters.convert()` or the `atif convert` CLI consolidates events lazily through `atif[pydantic]`.
+Because adapters return plain Python `dict`s, `atif.adapters.convert_to_events()` runs with zero third-party dependencies. Calling `atif.adapters.convert()` or the `atif convert` CLI consolidates events lazily through `atif[pydantic]` and records adapter provenance (`name` and `version`) in `meta.extensions["com.harborframework.adapter"]`.
 
 ## Ship as a Plugin (Recommended)
 
-You do not need to add your harness to `harbor-framework/atif`. Register an entry point in the `atif.mappers` group and both `atif.adapters` and the `atif` CLI discover it automatically once your package is installed.
+You do not need to add your harness to `harbor-framework/atif`. Register an entry point in the `atif.adapters` group and both `atif.adapters` and the `atif` CLI discover it automatically once your package is installed.
 
 ### Option A: Minimal `convert` callable
 
 ```toml
 # pyproject.toml
-[project.entry-points."atif.mappers"]
-terminus-2 = "my_pkg.atif_mapper:convert"
+[project.entry-points."atif.adapters"]
+terminus-2 = "my_pkg.atif_adapter:convert"
 ```
 
 ```python
-# my_pkg/atif_mapper.py
+# my_pkg/atif_adapter.py
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 from typing import Any
+
+EPOCH_ISO = "1970-01-01T00:00:00Z"
 
 
 def convert(
@@ -50,12 +51,10 @@ def convert(
 ) -> list[dict[str, Any]]:
     text = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, bytes) else raw_data
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if not records:
+        return []
     tid = trajectory_id or session_id or "traj-1"
-    init_ts = (
-        records[0]["timestamp"]
-        if records
-        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    )
+    last_ts = records[0].get("timestamp") or EPOCH_ISO
     routing: dict[str, Any] = {"trajectory_id": tid}
     if session_id:
         routing["session_id"] = session_id
@@ -65,24 +64,26 @@ def convert(
             **routing,
             "event": {
                 "event_id": "e1",
-                "timestamp": init_ts,
+                "timestamp": last_ts,
                 "trajectory": {"agent": {"name": "terminus-2"}},
             },
         }
     ]
     for idx, rec in enumerate(records, start=2):
+        ts = rec.get("timestamp") or last_ts
+        last_ts = ts
         events.append(
             {
                 "type": "event",
                 **routing,
                 "event": {
                     "event_id": f"e{idx}",
-                    "timestamp": rec["timestamp"],
+                    "timestamp": ts,
                     "step": {
                         "source": rec["role"],
                         "content": [{"text": rec["text"]}],
-                        "start_time": rec["timestamp"],
-                        "end_time": rec["timestamp"],
+                        "start_time": ts,
+                        "end_time": ts,
                     },
                 },
             }
@@ -90,27 +91,29 @@ def convert(
     return events
 ```
 
-All keyword arguments are optional: `atif.adapters` inspects the function signature, passes only the parameters it accepts, and applies caller-supplied `model` and `agent_version` hints to the first trajectory event when omitted.
+All keyword arguments are optional: `atif.adapters` inspects the function signature, passes only the parameters it accepts, and applies caller-supplied `model` and `agent_version` hints to the first trajectory event when omitted. If a plain function registers under a built-in harness name, it inherits the built-in detector and discovery hooks so auto-detection keeps working.
 
-### Option B: Full `Mapper` protocol
+### Option B: Full `Adapter` protocol
 
-Implement `atif.adapters.Mapper` (and expose an instance or zero-arg class in the entry point whose key matches `info.name`) when you want automatic format detection, custom `log_roots`, and descriptive metadata in `atif agents <name>`:
+Implement `atif.adapters.Adapter` (and expose an instance or zero-arg class in the entry point whose key matches `info.name`) when you want automatic format detection, custom `log_roots`, session discovery, and descriptive metadata in `atif agents`:
 
 ```toml
 # pyproject.toml
-[project.entry-points."atif.mappers"]
-my-agent = "my_pkg.atif_mapper:MyAgentMapper"
+[project.entry-points."atif.adapters"]
+my-agent = "my_pkg.atif_adapter:MyAgentAdapter"
 ```
 
 ```python
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
-from atif.adapters import MapperInfo
+from atif.adapters import AdapterInfo, DiscoveredSession
+from atif.adapters.discovery import discover_in_roots
 
 
-class MyAgentMapper:
-    info = MapperInfo(
+class MyAgentAdapter:
+    info = AdapterInfo(
         name="my-agent",
         label="My Agent",
         version="0.1.0",
@@ -134,11 +137,15 @@ class MyAgentMapper:
         agent_version: str = "",
     ) -> list[dict[str, Any]]:
         ...
+
+    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
+        """Optional hook for custom folder layouts or file filters."""
+        return discover_in_roots(self.info.name, roots, self.info.log_roots, subdirs=("sessions",))
 ```
 
-Unlike Option A (which inspects the callable's signature), `convert_to_events()` invokes `Mapper.convert()` directly with all five keyword arguments (and may pass a `Mapping` or `Sequence` `raw_data` in addition to `str | bytes`). Caller-supplied `model` and `agent_version` hints are also backfilled onto the first trajectory `agent` patch when omitted.
+Unlike Option A (which inspects the callable's signature), `convert_to_events()` invokes `Adapter.convert()` directly with all five keyword arguments (and may pass a `Mapping` or `Sequence` `raw_data` in addition to `str | bytes`). Caller-supplied `model` and `agent_version` hints are also backfilled onto the first trajectory `agent` patch when omitted.
 
-Note that `atif agents` (list view, via `list_mappers()`) reads entry-point metadata without importing plugin modules, so `Mapper.info`'s `label`, `description`, and `log_roots` appear when inspecting a specific mapper (`atif agents <name>`, which also reports existing `info.log_roots` directories). Local session discovery (`atif sessions` / `discover_sessions()`) and `existing_log_roots()` currently scan built-in `DEFAULT_LOG_ROOTS` only.
+Third-party adapters automatically report `source="plugin"` in `list_adapters()`, `get_adapter()`, and `atif agents`, even if `AdapterInfo.source` is left at its default. Implementing `discover()` is optional: any adapter that sets `AdapterInfo.log_roots` automatically participates in `discover_sessions()`, `existing_log_roots()`, and `atif sessions`, with `discover_in_roots()` walking its JSONL log roots by default.
 
 Agent names are normalized to lowercase hyphen-separated form (`my_agent` resolves to `my-agent`).
 
@@ -148,7 +155,10 @@ Agent names are normalized to lowercase hyphen-separated form (`my_agent` resolv
   - **`"session"` events** MUST carry `"session_id"` and MUST omit `"trajectory_id"`.
   - **`"trajectory"`, `"step"`, and `"action"` events** MUST carry `"trajectory_id"` (and MAY also include `"session_id"` to correlate runs in a session).
   - Do not emit a `"meta"` row (`atif.EventWriter` writes it) and do not hardcode `schema_version`.
-- **Keep base runtime dependency-free:** Return plain dicts and avoid importing `pydantic` at module import time (required for in-repo mappers).
+- **Keep timestamps deterministic:** Never stamp wall-clock conversion time (`datetime.now()`) onto untimestamped records. Reuse the last timestamp seen in the stream, or fall back to `"1970-01-01T00:00:00Z"` when no timestamp has appeared yet, so repeated runs and live-log prefix conversions stay identical.
+- **Fail loudly on unreadable non-empty input:** `convert_to_events()` and `convert()` raise `UnsupportedFormatError` when non-empty input produces no `step` or `action` events. Always pass a `Path` object (not a path `str`) when converting a file from disk.
+- **Record adapter provenance on output headers:** `adapters.convert()` and `atif convert` stamp `meta.extensions["com.harborframework.adapter"] = {"name": info.name, "version": info.version}` automatically. When writing `.atif-e.jsonl` streams directly with `atif.EventWriter`, pass `extensions=adapters.adapter_meta_extensions(agent)`.
+- **Keep base runtime dependency-free:** Return plain dicts and avoid importing `pydantic` at module import time (required for in-repo adapters).
 - **Use inclusive token counts:** `input_tokens` includes `cache_read_tokens` and `cache_write_tokens`; `output_tokens` includes `reasoning_tokens`. If a native log emits exclusive counts, sum them when building `StepMetrics`.
 - **Keep late `metrics` and `stop_reason` patches minimal (R9):** When token usage or completion arrives after a tool result, emit a step patch containing **only** `"source": "agent"` plus `"metrics"` and/or `"stop_reason"`. Adding `"model"`, `"start_time"`, or `"end_time"` prevents consolidation rule R9 from attaching the patch to the preceding agent step and opens a new step instead.
 - **Pair tool outputs to the original `action_id`:** Emit the same `action_id` on the tool invocation and its completion patch (even for legacy formats where the adapter generates synthetic IDs like `call-1`). Preserve failures with `"errored": true` and `"error": {"message": "..."}` rather than synthesizing `"ok"`.
@@ -169,7 +179,12 @@ fixture = Path("tests/fixtures/minimal.jsonl")
 events = adapters.convert_to_events(fixture, agent="terminus-2")
 
 ev_path = Path("/tmp/run.atif-e.jsonl")
-with atif.EventWriter(ev_path, mode="w", auto_seq=False) as writer:
+with atif.EventWriter(
+    ev_path,
+    mode="w",
+    auto_seq=False,
+    extensions=adapters.adapter_meta_extensions("terminus-2"),
+) as writer:
     for rec in events:
         writer.write(rec)
 assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
@@ -189,14 +204,14 @@ atif validate --strict out.atif.jsonl
 atif inspect out.atif.jsonl
 ```
 
-## Contributing an In-Repo Mapper
+## Contributing an In-Repo Adapter
 
 For widely used harnesses that should ship inside `atif[adapters]`:
 
-1. Add a stdlib-only package under `sdks/python/src/atif/adapters/<name>/` (exporting `looks_like_<name>`, `translate_<name>_to_atif_events`, and an incremental `<Name>Translator` where applicable). Reuse shared canonical action helpers in `atif.adapters._common` instead of duplicating normalization logic.
-2. Add default log roots and symlink-safe scanning in `sdks/python/src/atif/adapters/discovery.py`.
-3. Register the lazy loader in `sdks/python/src/atif/adapters/__init__.py` and the entry point in `sdks/python/pyproject.toml` without adding dependencies to base `atif`.
-4. Add a minimal fixture under `sdks/python/tests/adapters/fixtures/<name>/minimal.jsonl` and add it to the parametrized round-trip, entry-point, and zero-dependency checks (`tests/adapters/test_mappers.py`, `tests/test_no_pydantic.py`, `tests/test_cli.py`).
+1. Add a stdlib-only package under `sdks/python/src/atif/adapters/<name>/` exporting a concrete `<Name>Adapter` class implementing `Adapter` (with `info`, `detect()`, `convert()`, and `discover()`). Reuse shared canonical action helpers in `atif.adapters._common` instead of duplicating normalization logic.
+2. Add default log roots in `sdks/python/src/atif/adapters/discovery.py` and keep any harness-specific directory filtering inside `<Name>Adapter.discover()`.
+3. Register the lazy loader and public export in `sdks/python/src/atif/adapters/__init__.py` and the `[project.entry-points."atif.adapters"]` entry in `sdks/python/pyproject.toml` without adding dependencies to base `atif`.
+4. Add a minimal fixture and golden under `sdks/python/tests/adapters/fixtures/<name>/` and add it to the parametrized round-trip, entry-point, and zero-dependency checks (`tests/adapters/test_adapter_registry.py`, `tests/adapters/test_goldens.py`, `tests/test_no_pydantic.py`, `tests/test_cli.py`).
 5. Run the Python SDK checks from `sdks/python/`:
 
 ```bash
