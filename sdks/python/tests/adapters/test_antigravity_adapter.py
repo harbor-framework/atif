@@ -321,7 +321,7 @@ def test_antigravity_detection_exclusions_and_discovery_dedup(tmp_path: Path) ->
     cursor_with_thinking = json.dumps(
         {"role": "assistant", "thinking": "x", "message": {"content": "hi"}}
     )
-    assert adapters.detect_adapter(cursor_with_thinking) == "cursor"
+    assert adapters.detect_adapter_bytes(cursor_with_thinking) == "cursor"
     claude_with_thinking = json.dumps(
         {
             "sessionId": "cc-1",
@@ -330,7 +330,7 @@ def test_antigravity_detection_exclusions_and_discovery_dedup(tmp_path: Path) ->
             "message": {"role": "assistant", "content": "hi"},
         }
     )
-    assert adapters.detect_adapter(claude_with_thinking) == "claude-code"
+    assert adapters.detect_adapter_bytes(claude_with_thinking) == "claude-code"
 
     # discover_sessions deduplicates transcript_full vs transcript for root=brain/ and agent=None.
     uid = "11111111-2222-4333-8444-555555555555"

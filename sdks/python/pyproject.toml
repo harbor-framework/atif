@@ -48,6 +48,7 @@ codex = "atif.adapters.codex:CodexAdapter"
 cursor = "atif.adapters.cursor:CursorAdapter"
 
 [project.entry-points."atif.session_stores"]
+antigravity = "atif.adapters.antigravity:AntigravityStore"
 claude-code = "atif.adapters.claude_code:ClaudeCodeStore"
 codex = "atif.adapters.codex:CodexStore"
 cursor = "atif.adapters.cursor:CursorStore"

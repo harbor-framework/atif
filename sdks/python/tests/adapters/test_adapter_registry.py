@@ -62,6 +62,7 @@ def _reset_adapter_registry() -> Generator[None, None, None]:
         ("claude-code", "claude_code/minimal.jsonl"),
         ("codex", "codex/minimal.jsonl"),
         ("cursor", "cursor/minimal.jsonl"),
+        ("antigravity", "antigravity/minimal.jsonl"),
     ],
 )
 def test_fixture_roundtrip_and_strict_validation(
@@ -177,10 +178,14 @@ def test_unknown_adapter_and_undetectable_input_raise() -> None:
 def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
-    assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.ENTRY_POINT_GROUP])
-    assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.STORE_ENTRY_POINT_GROUP])
+    assert {"antigravity", "claude-code", "codex", "cursor"} <= set(
+        ep_groups[adapters.ENTRY_POINT_GROUP]
+    )
+    assert {"antigravity", "claude-code", "codex", "cursor"} <= set(
+        ep_groups[adapters.STORE_ENTRY_POINT_GROUP]
+    )
 
-    for name in ("claude-code", "codex", "cursor"):
+    for name in ("antigravity", "claude-code", "codex", "cursor"):
         adapter = adapters.get_adapter(name)
         assert isinstance(adapter, adapters.StreamAdapter)
         assert adapter.info.name == name
@@ -193,9 +198,12 @@ def test_entry_points_registered_in_package_metadata() -> None:
         assert store.default_locations
 
     listed = {a.name: a for a in adapters.list_adapters()}
+    assert adapters.AntigravityAdapter.info == listed["antigravity"]
     assert adapters.ClaudeCodeAdapter.info == listed["claude-code"]
     assert adapters.CodexAdapter.info == listed["codex"]
     assert {
+        "AntigravityAdapter",
+        "AntigravityStore",
         "ClaudeCodeAdapter",
         "ClaudeCodeStore",
         "CodexAdapter",
@@ -781,6 +789,7 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
             else (store_eps if group == adapters.STORE_ENTRY_POINT_GROUP else ())
         ),
     )
+    monkeypatch.setattr(adapters.AntigravityStore, "default_locations", ())
     monkeypatch.setattr(adapters.ClaudeCodeStore, "default_locations", ())
     monkeypatch.setattr(adapters.CodexStore, "default_locations", ())
     monkeypatch.setattr(adapters.CursorStore, "default_locations", ())
@@ -928,3 +937,128 @@ def test_ambiguous_detection_normalization_and_dict_consolidation(
     assert renorm is not None and renorm.shell_command is not None
     assert renorm.shell_command.cwd == "/repo"
     assert renorm.shell_command.exit_code == 0
+
+
+def test_antigravity_brain_discovery_and_adapter_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Antigravity discovery prefers ``transcript_full.jsonl`` and plumbs ``adapter_options``."""
+    cid = "11111111-2222-3333-4444-555555555555"
+    logs_dir = tmp_path / "brain" / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    full = logs_dir / "transcript_full.jsonl"
+    compact = logs_dir / "transcript.jsonl"
+    full.write_text('{"type":"USER_INPUT","content":"hi"}\n', encoding="utf-8")
+    compact.write_text('{"type":"USER_INPUT","content":"hi"}\n', encoding="utf-8")
+    found = adapters.discover_sessions("antigravity", location=tmp_path)
+    assert [s.path for s in found] == [full]
+    assert found[0].session_id == cid
+
+    from atif.adapters.antigravity import companion as ag_companion
+
+    seen_lookup: list[tuple[str, str]] = []
+
+    def _fake_load(filename: str, conv_id: str) -> list[dict[str, Any]]:
+        seen_lookup.append((filename, conv_id))
+        return []
+
+    monkeypatch.setattr(ag_companion, "load_companion_generator_calls", _fake_load)
+    opts = adapters.ConvertOptions(adapter_options={"lookup_companion_db": True})
+    adapters.convert_session("antigravity", cid, location=tmp_path, options=opts)
+    assert seen_lookup == [(str(full), cid)]
+
+
+def test_antigravity_companion_usage_not_double_counted() -> None:
+    """Entry-level metrics mark the shared companion call credited to avoid double-counting."""
+    from atif.adapters.antigravity.runner import translate_antigravity_to_atif_events
+
+    records = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-10-30T13:00:00Z",
+            "content": "hi",
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-30T13:00:01Z",
+            "content": "first",
+            "usage": {"promptTokenCount": 100, "candidatesTokenCount": 10},
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-30T13:00:02Z",
+            "content": "second",
+        },
+    ]
+    calls = [{"step_indices": [1, 2], "token_usage": {"input_tokens": 100, "output_tokens": 10}}]
+    events = translate_antigravity_to_atif_events(records, generator_calls=calls, session_id="s-cc")
+    step_metrics = [
+        ev["event"]["step"].get("metrics")
+        for ev in events
+        if ev.get("type") == "event" and ev["event"].get("step", {}).get("source") == "agent"
+    ]
+    assert len(step_metrics) == 2
+    assert step_metrics[0] is not None and step_metrics[0]["input_tokens"] == 100
+    assert step_metrics[1] is None
+
+
+def test_antigravity_detached_task_completion_is_separate_action(tmp_path: Path) -> None:
+    """Detached background-task completion emits a separate action correlated by ``task_id``."""
+    from atif.adapters.antigravity.runner import translate_antigravity_to_atif_events
+
+    records = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-10-30T13:00:00Z",
+            "content": "go",
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-30T13:00:01Z",
+            "tool_calls": [
+                {"id": "tc-bg", "name": "run_command", "arguments": {"command": "sleep 5"}}
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "TOOL_RESPONSE",
+            "created_at": "2026-10-30T13:00:02Z",
+            "tool_call_id": "tc-bg",
+            "content": "Tool is running as a background task with task id: bg-1",
+        },
+        {
+            "step_index": 3,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-10-30T13:00:07Z",
+            "content": 'Task id "bg-1" finished with result:\nCommand exited with code 1\nboom',
+        },
+    ]
+    events = translate_antigravity_to_atif_events(records, session_id="s-bg")
+    ev_path = tmp_path / "bg.atif-e.jsonl"
+    with atif.EventWriter(ev_path, auto_seq=False) as writer:
+        for rec in events:
+            writer.write(rec)
+    assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
+
+    doc = atif.hydrate(atif.consolidate(atif.load(ev_path)), recompute=False)  # ty: ignore[invalid-argument-type]
+    traj_path = tmp_path / "bg.atif.jsonl"
+    atif.dump(doc, traj_path)
+    assert [f for f in atif.validate(traj_path) if f.severity == Severity.ERROR] == []
+
+    actions = [a for s in doc.trajectories[0].steps for a in s.actions]
+    assert len(actions) == 2
+    launch, done = actions
+    assert launch.action_id == "tc-bg"
+    assert launch.task_id == "bg-1"
+    assert launch.task_detached is True
+    assert launch.errored is False
+    assert launch.end_time == "2026-10-30T13:00:02Z"
+    assert done.action_id != "tc-bg"
+    assert done.task_id == "bg-1"
+    assert done.errored is True
+    assert done.canonical is not None and done.canonical.type == "task_status"

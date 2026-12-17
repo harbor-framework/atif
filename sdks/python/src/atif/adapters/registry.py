@@ -50,11 +50,13 @@ if TYPE_CHECKING:
 _DETECT_PREFIX_BYTES = 65_536
 _DETECT_MAX_BYTES = 16 * 1024 * 1024
 _BUILTIN_ADAPTERS: dict[str, tuple[str, str]] = {
+    "antigravity": ("atif.adapters.antigravity", "AntigravityAdapter"),
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeAdapter"),
     "codex": ("atif.adapters.codex", "CodexAdapter"),
     "cursor": ("atif.adapters.cursor", "CursorAdapter"),
 }
 _BUILTIN_STORES: dict[str, tuple[str, str]] = {
+    "antigravity": ("atif.adapters.antigravity", "AntigravityStore"),
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeStore"),
     "codex": ("atif.adapters.codex", "CodexStore"),
     "cursor": ("atif.adapters.cursor", "CursorStore"),

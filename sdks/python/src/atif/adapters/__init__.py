@@ -88,11 +88,14 @@ from atif.adapters.registry import (
 from atif.errors import AmbiguousAdapterError
 
 if TYPE_CHECKING:
+    from .antigravity import AntigravityAdapter, AntigravityStore
     from .claude_code import ClaudeCodeAdapter, ClaudeCodeStore
     from .codex import CodexAdapter, CodexStore
     from .cursor import CursorAdapter, CursorStore
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AntigravityAdapter": ("antigravity", "AntigravityAdapter"),
+    "AntigravityStore": ("antigravity", "AntigravityStore"),
     "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
     "ClaudeCodeStore": ("claude_code", "ClaudeCodeStore"),
     "CodexAdapter": ("codex", "CodexAdapter"),
@@ -108,6 +111,8 @@ __all__ = [
     "AdapterInfo",
     "AdapterSource",
     "AmbiguousAdapterError",
+    "AntigravityAdapter",
+    "AntigravityStore",
     "BytesSource",
     "ClaudeCodeAdapter",
     "ClaudeCodeStore",

@@ -12,26 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Antigravity harness adapter converting native brain/transcript logs to ATIF v2.0."""
+"""Antigravity harness adapter and session store for ATIF v2.0."""
 
 from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters import AdapterInfo
-from atif.adapters._common import apply_hints
 from atif.adapters._common._helpers import UUID_FULL_RE
 from atif.adapters.discovery import (
-    DEFAULT_LOG_ROOTS,
-    DiscoveredSession,
-    _dedup_roots,
-    _is_dir_no_symlink,
-    _walk_jsonl,
+    dedup_roots,
+    is_dir_no_symlink,
+    make_file_session_ref,
+    walk_session_files,
+)
+from atif.adapters.protocol import (
+    AdapterInfo,
+    ConvertOptions,
+    PathLike,
+    SessionRef,
+    StoreSession,
 )
 
 from .parser import looks_like_antigravity
@@ -41,7 +47,7 @@ from .runner import translate_antigravity_to_atif_events
 def _scan_antigravity_brain(
     brain_dir: Path,
     agent: str,
-    out: list[DiscoveredSession],
+    out: list[SessionRef],
     *,
     seen_files: set[str] | None = None,
 ) -> None:
@@ -59,7 +65,7 @@ def _scan_antigravity_brain(
         candidates: list[Path] = []
         sys_gen = conv_dir / ".system_generated"
         logs_dir = sys_gen / "logs"
-        if _is_dir_no_symlink(sys_gen) and _is_dir_no_symlink(logs_dir):
+        if is_dir_no_symlink(sys_gen) and is_dir_no_symlink(logs_dir):
             candidates.extend([logs_dir / "transcript_full.jsonl", logs_dir / "transcript.jsonl"])
         candidates.extend([conv_dir / "transcript_full.jsonl", conv_dir / "transcript.jsonl"])
         for fp in candidates:
@@ -73,69 +79,120 @@ def _scan_antigravity_brain(
                     if rp in seen_files:
                         break
                     seen_files.add(rp)
-                out.append(
-                    DiscoveredSession(agent=agent, path=fp, mtime=st.st_mtime, size=st.st_size)
-                )
+                out.append(make_file_session_ref(agent, fp, st, session_id=entry.name))
                 break
 
 
 class AntigravityAdapter:
-    """Built-in ATIF v2.0 adapter for Antigravity agent transcript JSONL logs."""
+    """Built-in ATIF v2.0 stream adapter for Antigravity agent transcript JSONL logs.
 
-    _applies_hints = True
+    Supported ``ConvertOptions.adapter_options`` keys:
 
-    @property
-    def info(self) -> AdapterInfo:
-        return AdapterInfo(
-            name="antigravity",
-            label="Antigravity",
-            version=__version__,
-            log_roots=DEFAULT_LOG_ROOTS["antigravity"],
-            description="Antigravity agent transcript JSONL logs.",
-            source="builtin",
-        )
+    - ``lookup_companion_db`` (``bool``, default ``False``): read sibling
+      ``conversations/<id>.db`` generator call metadata (requires ``options.filename``).
+    - ``generator_calls`` (``Sequence[Mapping[str, Any]]``): pre-loaded companion calls.
+    - ``agent_name`` (``str``): override emitted trajectory agent name.
+    """
 
-    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+    info: ClassVar[AdapterInfo] = AdapterInfo(
+        name="antigravity",
+        label="Antigravity",
+        version=__version__,
+        description="Antigravity agent transcript JSONL logs.",
+        source="builtin",
+    )
+
+    def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         del filename
-        return bool(looks_like_antigravity(raw_data))
+        return bool(looks_like_antigravity(sample))
 
-    def convert(
-        self,
-        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
-        *,
-        session_id: str = "",
-        trajectory_id: str = "",
-        filename: str = "",
-        model: str = "",
-        agent_version: str = "",
-    ) -> list[dict[str, Any]]:
-        events = translate_antigravity_to_atif_events(
-            raw_data,
-            session_id=session_id,
-            trajectory_id=trajectory_id,
-            filename=filename,
+    def iter_events(
+        self, stream: BinaryIO, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        opts = options or ConvertOptions()
+        extra = opts.adapter_options
+        raw = stream.read()
+        yield from translate_antigravity_to_atif_events(
+            raw,
+            session_id=opts.session_id or "",
+            trajectory_id=opts.trajectory_id or "",
+            filename=opts.filename or "",
+            agent_name=str(extra.get("agent_name") or ""),
+            generator_calls=extra.get("generator_calls"),
+            lookup_companion_db=bool(extra.get("lookup_companion_db", False)),
         )
-        return apply_hints(events, model=model, agent_version=agent_version)
 
-    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
-        """Discover Antigravity logs, preferring ``transcript_full.jsonl`` in ``brain/<uuid>``."""
-        scan_roots = (
-            _dedup_roots(roots)
-            if roots is not None
-            else _dedup_roots(Path(raw).expanduser() for raw in self.info.log_roots)
-        )
-        out: list[DiscoveredSession] = []
+
+class _AntigravityStoreSession:
+    """Open :class:`StoreSession` scanning Antigravity ``brain/<uuid>`` directories."""
+
+    def __init__(self, adapter: AntigravityAdapter, roots: list[Path]) -> None:
+        self._adapter = adapter
+        self._roots = roots
+
+    def discover(self) -> list[SessionRef]:
+        out: list[SessionRef] = []
         seen: set[str] = set()
-        for root in scan_roots:
+        agent = self._adapter.info.name
+        for root in self._roots:
             brain = root / "brain"
-            if _is_dir_no_symlink(brain):
-                _scan_antigravity_brain(brain, self.info.name, out, seen_files=seen)
+            if is_dir_no_symlink(brain):
+                _scan_antigravity_brain(brain, agent, out, seen_files=seen)
             elif root.name == "brain":
-                _scan_antigravity_brain(root, self.info.name, out, seen_files=seen)
+                _scan_antigravity_brain(root, agent, out, seen_files=seen)
             else:
-                _walk_jsonl(root, self.info.name, out, seen_files=seen)
-        out.sort(key=lambda s: (s.mtime, str(s.path)), reverse=True)
+                out.extend(walk_session_files(root, agent, seen_files=seen))
+        out.sort(key=lambda r: (r.modified_at or 0.0, str(r.path or r.session_id)), reverse=True)
         return out
 
+    def iter_events(
+        self, ref: SessionRef, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        if ref.path is None:
+            raise ValueError(f"SessionRef {ref.session_id!r} is missing a filesystem path.")
+        opts = options or ConvertOptions()
+        eff_opts = opts if opts.filename is not None else replace(opts, filename=str(ref.path))
 
-__all__ = ["AntigravityAdapter"]
+        def _gen() -> Iterator[dict[str, Any]]:
+            assert ref.path is not None
+            with ref.path.open("rb") as fh:
+                yield from self._adapter.iter_events(fh, options=eff_opts)
+
+        return _gen()
+
+    def close(self) -> None:
+        return None
+
+
+class AntigravityStore:
+    """Built-in session store for Antigravity, preferring ``transcript_full.jsonl``."""
+
+    info: ClassVar[AdapterInfo] = AntigravityAdapter.info
+    default_locations: ClassVar[tuple[str, ...]] = (
+        "~/.gemini/antigravity",
+        "~/.gemini/antigravity-cli",
+    )
+
+    def __init__(self, adapter: AntigravityAdapter | None = None) -> None:
+        self._adapter = adapter or AntigravityAdapter()
+
+    def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
+        """Open a :class:`StoreSession` over ``location`` or :attr:`default_locations`."""
+        roots = (
+            dedup_roots([Path(location).expanduser()])
+            if location is not None
+            else dedup_roots(Path(raw).expanduser() for raw in type(self).default_locations)
+        )
+        session = _AntigravityStoreSession(self._adapter, roots)
+
+        @contextmanager
+        def _ctx() -> Generator[StoreSession, None, None]:
+            try:
+                yield session
+            finally:
+                session.close()
+
+        return _ctx()
+
+
+__all__ = ["AntigravityAdapter", "AntigravityStore"]
