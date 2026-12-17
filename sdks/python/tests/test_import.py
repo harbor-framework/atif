@@ -114,6 +114,7 @@ def test_top_level_exports_and_dir_exclude_models() -> None:
         "__doc__",
         "__file__",
         "__path__",
+        "adapters",
         "v1",
         "v2",
         *_EXPECTED_LAZY_EXPORTS,
@@ -157,7 +158,7 @@ def test_lazy_subpackages_and_exports_resolve_in_fresh_subprocess() -> None:
         f"for n in {names!r}:\n"
         "    assert getattr(atif, n) is not None and n in atif.__dict__\n"
         "visible = set(dir(atif))\n"
-        "assert {'v1', 'v2'} <= visible\n"
+        "assert {'adapters', 'v1', 'v2'} <= visible\n"
         "assert {'blobs', 'codec', 'consolidation', 'errors', 'findings', 'hydration', "
         "'migration', 'normalization', 'validation'}.isdisjoint(visible), visible\n"
     )

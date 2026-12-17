@@ -774,3 +774,42 @@ def test_mixed_writer_validation_and_lazy_no_import_when_pydantic_installed(tmp_
         "assert 'atif.v2' not in sys.modules, 'atif.v2 was eagerly imported'\n"
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
+    """``atif.adapters`` emits ATIF-E events without importing ``pydantic``."""
+    import atif.adapters
+
+    assert {m.name for m in atif.adapters.list_mappers()} >= {"claude-code", "codex"}
+
+    cc_line = (
+        '{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-10-30T10:00:00Z",'
+        '"message":{"role":"user","content":"hi"}}\n'
+    )
+    assert atif.adapters.detect_mapper(cc_line) == "claude-code"
+    cc_events = atif.adapters.convert_to_events(cc_line, model="gemini-4-neon", agent_version="1.0")
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cc_events)
+
+    cx_line = (
+        '{"timestamp":"2026-10-30T10:00:00Z","type":"session_meta",'
+        '"payload":{"id":"cx1","cwd":"/repo","cli_version":"0.1.0"}}\n'
+        '{"timestamp":"2026-10-30T10:00:01Z","type":"response_item",'
+        '"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}\n'
+    )
+    assert atif.adapters.detect_mapper(cx_line) == "codex"
+    cx_events = atif.adapters.convert_to_events(cx_line)
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cx_events)
+
+    proc = _run_python(
+        "import sys, atif.adapters\n"
+        f"evs = atif.adapters.convert_to_events({cc_line!r})\n"
+        "assert evs\n"
+        "assert 'pydantic' not in sys.modules\n"
+        "assert 'pydantic_core' not in sys.modules\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    if not HAS_PYDANTIC:
+        with pytest.raises(MissingExtraError) as exc_info:
+            atif.adapters.convert(cc_line)
+        _assert_missing_pydantic(exc_info.value)
