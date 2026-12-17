@@ -94,7 +94,11 @@ jobs:
               for line in meta_lines
               if line.startswith("Requires-Dist:")
           ]
-          assert req_lines == ["Requires-Dist: pydantic>=2.14.0; extra == 'pydantic'"], req_lines
+          assert sorted(req_lines) == [
+              "Requires-Dist: pydantic>=2.14.0; extra == 'all'",
+              "Requires-Dist: pydantic>=2.14.0; extra == 'cli'",
+              "Requires-Dist: pydantic>=2.14.0; extra == 'pydantic'",
+          ], req_lines
           assert "Provides-Extra: pydantic" in meta_lines, meta_lines
 
           with atif.EventWriter(sys.argv[2], create_time="2026-10-30T10:00:00Z", auto_seq=True) as w:

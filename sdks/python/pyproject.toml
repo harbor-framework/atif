@@ -35,6 +35,11 @@ pydantic = [
 # Pure-Python harness adapters ship with zero extra dependencies today;
 # this extra reserves the hook for future compiled Rust adapter wheels.
 adapters = []
+cli = ["pydantic>=2.14.0"]
+all = ["pydantic>=2.14.0"]
+
+[project.scripts]
+atif = "atif.cli:main"
 
 [project.entry-points."atif.adapters"]
 claude-code = "atif.adapters.claude_code:ClaudeCodeAdapter"
