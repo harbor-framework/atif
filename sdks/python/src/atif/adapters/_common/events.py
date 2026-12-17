@@ -94,7 +94,8 @@ def consolidate_events(
     from atif.hydration import hydrate
 
     parsed = [
-        parse_record(json.dumps(ev, separators=(",", ":"), ensure_ascii=False)) for ev in events
+        parse_record(json.dumps(ev, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
+        for ev in events
     ]
     doc = hydrate(consolidate(parsed, self_contained=self_contained), recompute=False)
     if bundle:

@@ -128,12 +128,40 @@ def coerce_claude_entries(
     return lines, {}
 
 
+_NON_CLAUDE_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "steps",
+        "record_type",
+        "providerIdentifier",
+        "resourceSpans",
+        "resourceLogs",
+        "resource_spans",
+        "resource_logs",
+    }
+)
+
+
+def _is_openai_chat_entry(obj: Mapping[str, Any]) -> bool:
+    role = str(obj.get("role") or "").lower()
+    return role == "tool" or isinstance(obj.get("tool_calls"), list)
+
+
 def looks_like_claude_code(
     raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
 ) -> bool:
     """Returns True if `raw_data` matches Claude Code JSONL/JSON shape."""
     entries, top_meta = coerce_claude_entries(raw_data)
-    if top_meta and "claude" in str(top_meta.get("model") or "").lower():
+    if top_meta:
+        if any(k in top_meta for k in _NON_CLAUDE_TOP_KEYS):
+            return False
+        if top_meta.get("agent") == "cursor":
+            return False
+        if "session" in top_meta and "items" in top_meta:
+            return False
+    if any(_is_openai_chat_entry(obj) for obj in entries[:64]):
+        return False
+    if entries and top_meta and "claude" in str(top_meta.get("model") or "").lower():
         return True
     for obj in entries[:64]:
         if "record_type" in obj or obj.get("agent") == "cursor" or "providerIdentifier" in obj:

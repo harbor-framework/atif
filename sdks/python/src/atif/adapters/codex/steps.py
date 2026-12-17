@@ -141,14 +141,35 @@ def build_tool_call_action(
     action_canonical_types: dict[str, str],
     *,
     unpaired_call_ids: deque[str] | None = None,
+    unpaired_web_search_ids: deque[str] | None = None,
+    known_call_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Builds an ATIF tool action start payload from a Codex tool call item."""
     cid, tname, args = extract_tool_call_spec(rtype, data)
+    is_ws_done = rtype == "web_search_call" and str(data.get("status") or "").lower() == "completed"
     if not cid:
-        cid = next_call_id()
-        if unpaired_call_ids is not None and rtype != "web_search_call":
-            unpaired_call_ids.append(cid)
+        if is_ws_done and unpaired_web_search_ids:
+            cid = unpaired_web_search_ids.popleft()
+        else:
+            cid = next_call_id()
+            if rtype == "web_search_call":
+                if not is_ws_done and unpaired_web_search_ids is not None:
+                    unpaired_web_search_ids.append(cid)
+            elif unpaired_call_ids is not None:
+                unpaired_call_ids.append(cid)
     canon = canonicalize_action(tname, args, cwd=cwd)
+    if is_ws_done and known_call_ids is not None and cid in known_call_ids:
+        act_update: dict[str, Any] = {
+            "action_id": cid,
+            "end_time": ts,
+            "output": [{"data": args}],
+        }
+        if args:
+            act_update["arguments"] = args
+        if canon is not None:
+            act_update["canonical"] = canon
+            _record_canonical_variant(action_canonical_types, cid, canon)
+        return act_update
     act_obj: dict[str, Any] = {
         "action_id": cid,
         "type": "tool",
@@ -159,7 +180,7 @@ def build_tool_call_action(
     if canon is not None:
         act_obj["canonical"] = canon
         _record_canonical_variant(action_canonical_types, cid, canon)
-    if rtype == "web_search_call" and str(data.get("status") or "").lower() == "completed":
+    if is_ws_done:
         act_obj["end_time"] = ts
         act_obj["output"] = [{"data": args}]
     return act_obj
@@ -312,9 +333,10 @@ def build_chat_tool_action(
     act_update: dict[str, Any] = {
         "action_id": cid,
         "errored": errored,
-        "output": [{"text": out_str}] if out_str else [],
         "end_time": ts,
     }
+    if out_str:
+        act_update["output"] = [{"text": out_str}]
     if known_call_ids is not None and cid not in known_call_ids:
         act_update["type"] = "tool"
         act_update["name"] = fname or str(data.get("tool_name") or "tool_output")

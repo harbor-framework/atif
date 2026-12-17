@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 from atif.adapters._common import consolidate_events, make_atif_event
 from atif.adapters._common._helpers import normalize_timestamp, utc_now_iso
@@ -336,8 +339,8 @@ def translate_claude_code(
     filename: str = "",
     bundle: bool = True,
     self_contained: bool = False,
-) -> dict[str, Any]:
-    """Translates Claude Code logs into a consolidated ATIF `TrajectoryBundle` or `Trajectory`."""
+) -> AtifTrajectoriesDocument | TrajectoryWithSteps:
+    """Translate Claude Code logs into an `AtifTrajectoriesDocument` or `TrajectoryWithSteps`."""
     events = translate_claude_code_to_atif_events(
         raw_data,
         session_id=session_id,

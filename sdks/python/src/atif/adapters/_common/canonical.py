@@ -41,6 +41,7 @@ from atif.adapters._common.canonical_mcp import (
 )
 from atif.adapters._common.canonical_rules import (
     MANAGE_TASK_ALIAS,
+    REQUIRED_SPEC_FIELDS,
     SCRIPT_TOOLS,
     SHELL_INPUT_TOOLS,
     SHELL_LANGS,
@@ -142,24 +143,36 @@ def _fallback_canonical_action(
     if t_lower in SHELL_TOOLS or (has_script_arg and lang_val in SHELL_LANGS):
         out["shell_command"] = canon_shell(args, cwd, exit_code)
     elif t_lower in SHELL_INPUT_TOOLS or manage_op == "send_input":
-        out["shell_send_input"] = canon_shell_send_input(args)
+        val = canon_shell_send_input(args)
+        if val is not None:
+            out["shell_send_input"] = val
     elif manage_op in MANAGE_TASK_ALIAS:
         field, specs = SIMPLE_SPEC_DISPATCH[MANAGE_TASK_ALIAS[manage_op]]
-        out[field] = eval_spec(specs, args)
+        val = eval_spec(specs, args, required_keys=REQUIRED_SPEC_FIELDS.get(field, ()))
+        if val is not None:
+            out[field] = val
     elif t_lower in SCRIPT_TOOLS:
         out["script_exec"] = canon_script_exec(args, exit_code)
     elif t_lower in COMPLEX_DISPATCH:
         field, fn = COMPLEX_DISPATCH[t_lower]
-        out[field] = fn(args)
+        val = fn(args)
+        if val is not None:
+            out[field] = val
     elif t_lower.endswith(".message_send"):
         _, fn = COMPLEX_DISPATCH["send_message"]
-        out["message_send"] = fn(args)
+        val = fn(args)
+        if val is not None:
+            out["message_send"] = val
     elif has_script_arg and lang_val:
         out["script_exec"] = canon_script_exec(args, exit_code)
     elif t_lower in SIMPLE_SPEC_DISPATCH:
         field, specs = SIMPLE_SPEC_DISPATCH[t_lower]
-        out[field] = eval_spec(specs, args)
+        val = eval_spec(specs, args, required_keys=REQUIRED_SPEC_FIELDS.get(field, ()))
+        if val is not None:
+            out[field] = val
     elif mcp_prov is None:
+        return None
+    if not out:
         return None
     return infer_canonical_type(out)
 

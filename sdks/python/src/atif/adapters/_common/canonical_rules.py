@@ -302,6 +302,12 @@ _WEB_FETCH_SPEC: tuple[str, tuple[KeySpec, ...]] = (
     (("url", ("url", "Url", "uri"), ""),),
 )
 
+REQUIRED_SPEC_FIELDS: dict[str, tuple[str, ...]] = {
+    "task_status": ("task_id",),
+    "task_stop": ("task_id",),
+    "web_fetch": ("url",),
+}
+
 SIMPLE_SPEC_DISPATCH: dict[str, tuple[str, tuple[KeySpec, ...]]] = {
     **dict.fromkeys(
         ("taskoutput", "await", "awaitshell", "wait_shell_command", "task_status", "check_status"),

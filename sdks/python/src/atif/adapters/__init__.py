@@ -42,6 +42,7 @@ from atif.adapters.discovery import (
     DiscoveredSession,
     discover_sessions,
     existing_log_roots,
+    normalize_agent_name,
 )
 from atif.errors import UnsupportedFormatError
 
@@ -98,11 +99,6 @@ class Mapper(Protocol):
         ...
 
 
-def normalize_agent_name(name: str) -> str:
-    """Normalize a harness identifier to lowercase hyphen-separated form."""
-    return name.strip().lower().replace("_", "-")
-
-
 def _apply_hints(
     events: list[dict[str, Any]],
     *,
@@ -111,24 +107,37 @@ def _apply_hints(
 ) -> list[dict[str, Any]]:
     if not model and not agent_version:
         return events
-    for rec in events:
+    for idx, rec in enumerate(events):
         if rec.get("type") != "event":
             continue
         ev = rec.get("event")
-        if not isinstance(ev, dict):
+        if not isinstance(ev, Mapping):
             continue
         traj = ev.get("trajectory")
-        if not isinstance(traj, dict):
+        if not isinstance(traj, Mapping):
             continue
-        agent = traj.setdefault("agent", {})
-        if not isinstance(agent, dict):
+        agent = traj.get("agent")
+        if not isinstance(agent, Mapping):
             continue
-        if agent_version and not agent.get("version"):
-            agent["version"] = agent_version
-        if model and not agent.get("model"):
-            agent["model"] = {"name": model}
-        elif model and isinstance(agent.get("model"), dict) and not agent["model"].get("name"):
-            agent["model"]["name"] = model
+        new_agent = dict(agent)
+        changed = False
+        if agent_version and not new_agent.get("version"):
+            new_agent["version"] = agent_version
+            changed = True
+        if model and not new_agent.get("model"):
+            new_agent["model"] = {"name": model}
+            changed = True
+        elif (
+            model
+            and isinstance(new_agent.get("model"), Mapping)
+            and not new_agent["model"].get("name")
+        ):
+            new_agent["model"] = {**new_agent["model"], "name": model}
+            changed = True
+        if changed:
+            out = list(events)
+            out[idx] = {**rec, "event": {**ev, "trajectory": {**traj, "agent": new_agent}}}
+            return out
         break
     return events
 
@@ -212,43 +221,6 @@ class _FunctionMapper:
         )
 
 
-def _load_claude_code_mapper() -> Mapper:
-    from .claude_code import looks_like_claude_code, translate_claude_code_to_atif_events
-
-    return _FunctionMapper(
-        info=MapperInfo(
-            name="claude-code",
-            label="Claude Code",
-            version=__version__,
-            log_roots=DEFAULT_LOG_ROOTS["claude-code"],
-            description="Claude Code JSONL session transcripts.",
-        ),
-        convert_fn=translate_claude_code_to_atif_events,
-        detect_fn=looks_like_claude_code,
-    )
-
-
-def _load_codex_mapper() -> Mapper:
-    from .codex import looks_like_codex, translate_codex_to_atif_events
-
-    return _FunctionMapper(
-        info=MapperInfo(
-            name="codex",
-            label="Codex CLI",
-            version=__version__,
-            log_roots=DEFAULT_LOG_ROOTS["codex"],
-            description="OpenAI Codex CLI rollout and transcript logs.",
-        ),
-        convert_fn=translate_codex_to_atif_events,
-        detect_fn=looks_like_codex,
-    )
-
-
-_BUILTIN_LOADERS: dict[str, Callable[[], Mapper]] = {
-    "claude-code": _load_claude_code_mapper,
-    "codex": _load_codex_mapper,
-}
-
 _BUILTIN_META: dict[str, MapperInfo] = {
     "claude-code": MapperInfo(
         name="claude-code",
@@ -267,7 +239,39 @@ _BUILTIN_META: dict[str, MapperInfo] = {
 }
 
 
-def _coerce_entry_point_mapper(name: str, loaded: Any, ep_value: str) -> Mapper:
+def _load_claude_code_mapper() -> Mapper:
+    from .claude_code import looks_like_claude_code, translate_claude_code_to_atif_events
+
+    return _FunctionMapper(
+        info=_BUILTIN_META["claude-code"],
+        convert_fn=translate_claude_code_to_atif_events,
+        detect_fn=looks_like_claude_code,
+    )
+
+
+def _load_codex_mapper() -> Mapper:
+    from .codex import looks_like_codex, translate_codex_to_atif_events
+
+    return _FunctionMapper(
+        info=_BUILTIN_META["codex"],
+        convert_fn=translate_codex_to_atif_events,
+        detect_fn=looks_like_codex,
+    )
+
+
+_BUILTIN_LOADERS: dict[str, Callable[[], Mapper]] = {
+    "claude-code": _load_claude_code_mapper,
+    "codex": _load_codex_mapper,
+}
+
+
+def _is_builtin_ep_value(ep_value: str) -> bool:
+    return ep_value == "atif.adapters" or ep_value.startswith(("atif.adapters.", "atif.adapters:"))
+
+
+def _coerce_entry_point_mapper(
+    name: str, loaded: Any, ep_value: str, *, version: str = "0.0.0"
+) -> Mapper:
     if isinstance(loaded, type):
         loaded = loaded()
     if isinstance(loaded, Mapper):
@@ -277,7 +281,7 @@ def _coerce_entry_point_mapper(name: str, loaded: Any, ep_value: str) -> Mapper:
             info=MapperInfo(
                 name=normalize_agent_name(name),
                 label=name,
-                version="0.0.0",
+                version=version,
                 description=f"Plugin mapper loaded from {ep_value}",
                 source="plugin",
             ),
@@ -293,18 +297,21 @@ def _iter_entry_points() -> Sequence[metadata.EntryPoint]:
     return tuple(metadata.entry_points(group=ENTRY_POINT_GROUP))
 
 
+def _ep_version(ep: metadata.EntryPoint) -> str:
+    return str(getattr(getattr(ep, "dist", None), "version", None) or "0.0.0")
+
+
 def list_mappers() -> list[MapperInfo]:
     """Return metadata for all built-in and installed plugin mappers."""
     found: dict[str, MapperInfo] = dict(_BUILTIN_META)
     for ep in _iter_entry_points():
         key = normalize_agent_name(ep.name)
-        if key in found and ep.value.startswith("atif.adapters"):
+        if key in found and _is_builtin_ep_value(ep.value):
             continue
-        dist_ver = getattr(getattr(ep, "dist", None), "version", None) or "0.0.0"
         found[key] = MapperInfo(
             name=key,
             label=ep.name,
-            version=str(dist_ver),
+            version=_ep_version(ep),
             description=f"Plugin mapper ({ep.value})",
             source="plugin",
         )
@@ -315,14 +322,14 @@ def get_mapper(name: str) -> Mapper:
     """Resolve a mapper by harness name (built-in or ``atif.mappers`` entry point)."""
     key = normalize_agent_name(name)
     for ep in _iter_entry_points():
-        if normalize_agent_name(ep.name) == key and not ep.value.startswith("atif.adapters"):
-            return _coerce_entry_point_mapper(ep.name, ep.load(), ep.value)
+        if normalize_agent_name(ep.name) == key and not _is_builtin_ep_value(ep.value):
+            return _coerce_entry_point_mapper(ep.name, ep.load(), ep.value, version=_ep_version(ep))
     loader = _BUILTIN_LOADERS.get(key)
     if loader is not None:
         return loader()
     for ep in _iter_entry_points():
         if normalize_agent_name(ep.name) == key:
-            return _coerce_entry_point_mapper(ep.name, ep.load(), ep.value)
+            return _coerce_entry_point_mapper(ep.name, ep.load(), ep.value, version=_ep_version(ep))
     available = ", ".join(m.name for m in list_mappers())
     raise UnsupportedFormatError(f"Unknown mapper {name!r}. Available mappers: {available}")
 
@@ -332,7 +339,7 @@ _DETECT_MAX_BYTES = 16 * 1024 * 1024
 
 
 def _read_detect_sample(path: Path) -> bytes:
-    """Read a complete first JSONL record or full JSON file (capped at ``_DETECT_MAX_BYTES``)."""
+    """Read a full JSON file or newline-aligned JSONL prefix up to ``_DETECT_MAX_BYTES``."""
     with path.open("rb") as fh:
         if path.suffix.lower() != ".jsonl":
             try:
@@ -342,7 +349,7 @@ def _read_detect_sample(path: Path) -> bytes:
             if size <= _DETECT_MAX_BYTES:
                 return fh.read(_DETECT_MAX_BYTES)
         chunk = fh.read(_DETECT_PREFIX_BYTES)
-        if len(chunk) == _DETECT_PREFIX_BYTES and b"\n" not in chunk.lstrip(b"\r\n\t \xef\xbb\xbf"):
+        if len(chunk) == _DETECT_PREFIX_BYTES and not chunk.endswith(b"\n"):
             chunk += fh.readline(_DETECT_MAX_BYTES - len(chunk))
         return chunk
 
@@ -352,9 +359,12 @@ def detect_mapper(sample: str | bytes | Path, *, filename: str = "") -> str | No
     raw = _read_detect_sample(sample) if isinstance(sample, Path) else sample
     eff_name = filename or (str(sample) if isinstance(sample, Path) else "")
     for info in list_mappers():
-        mapper = get_mapper(info.name)
-        if mapper.detect(raw, filename=eff_name):
-            return info.name
+        try:
+            mapper = get_mapper(info.name)
+            if mapper.detect(raw, filename=eff_name):
+                return info.name
+        except Exception:
+            continue
     return None
 
 
@@ -369,24 +379,28 @@ def convert_to_events(
     agent_version: str = "",
 ) -> list[dict[str, Any]]:
     """Convert a native agent log into ATIF v2.0 ``EventRecord`` dicts (zero-dep)."""
-    raw_data, eff_name = _read_source(source, filename)
+    eff_name = filename or (str(source) if isinstance(source, Path) else "")
     resolved_agent = agent
     if not resolved_agent:
-        if isinstance(raw_data, (str, bytes)):
-            resolved_agent = detect_mapper(raw_data, filename=eff_name)
+        if isinstance(source, (str, bytes, Path)):
+            resolved_agent = detect_mapper(source, filename=eff_name)
         if not resolved_agent:
             raise UnsupportedFormatError(
                 "Could not auto-detect agent harness format; pass agent=<name> explicitly."
             )
+    raw_data, eff_name = _read_source(source, filename)
     mapper = get_mapper(resolved_agent)
-    return mapper.convert(
-        raw_data,
-        session_id=session_id,
-        trajectory_id=trajectory_id,
-        filename=eff_name,
-        model=model,
-        agent_version=agent_version,
+    events = list(
+        mapper.convert(
+            raw_data,
+            session_id=session_id,
+            trajectory_id=trajectory_id,
+            filename=eff_name,
+            model=model,
+            agent_version=agent_version,
+        )
     )
+    return _apply_hints(events, model=model, agent_version=agent_version)
 
 
 def convert(

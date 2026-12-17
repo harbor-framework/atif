@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from atif.adapters._common import make_atif_event
-from atif.adapters._common._helpers import safe_int
+from atif.adapters._common._helpers import safe_optional_int
 
 _BEDROCK_PREFIXES = (
     "arn:aws:bedrock",
@@ -261,8 +261,9 @@ def build_compact_boundary_step(
     trigger_raw = str(meta_dict.get("trigger") or "limit").lower()
     trigger = "limit" if trigger_raw == "auto" else trigger_raw
     comp: dict[str, Any] = {"trigger": trigger, "boundary": "replace"}
-    if meta_dict.get("preTokens") is not None:
-        comp["tokens_before"] = safe_int(meta_dict["preTokens"])
+    pre_tokens = safe_optional_int(meta_dict.get("preTokens"))
+    if pre_tokens is not None and pre_tokens >= 0:
+        comp["tokens_before"] = pre_tokens
     if end_event_id:
         comp["event_id_end"] = end_event_id
     summary_txt = str(entry.get("content") or "").strip()

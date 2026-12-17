@@ -25,7 +25,7 @@ from atif.v2 import AtifTrajectoriesDocument
 from ._compat import dumps_atif_jsonl, loads_atif_jsonl, validate_trajectories_document_strict
 
 
-def _roundtrip(raw_doc: dict[str, Any]) -> AtifTrajectoriesDocument:
+def _roundtrip(raw_doc: Any) -> AtifTrajectoriesDocument:
     parsed = AtifTrajectoriesDocument.model_validate(raw_doc)
     reloaded = loads_atif_jsonl(dumps_atif_jsonl(parsed), strict=True)
     assert isinstance(reloaded, AtifTrajectoriesDocument)

@@ -24,7 +24,7 @@ from atif.adapters._common._helpers import (
     classify_file_scope,
     compute_unified_diff,
     first_present,
-    safe_int,
+    safe_optional_int,
 )
 from atif.adapters._common.canonical_rules import (
     ELICITATION_TOOLS,
@@ -73,15 +73,18 @@ def canon_shell(args: Mapping[str, Any], cwd: str, exit_code: int | None) -> dic
     return shell_obj
 
 
-def canon_shell_send_input(args: Mapping[str, Any]) -> dict[str, Any]:
-    """Builds canonical `shell_send_input` payload."""
+def canon_shell_send_input(args: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Builds canonical `shell_send_input` payload, or None if `task_id` is empty."""
+    task_id = str(first_present(args, "task_id", "TaskId", "session_id", "pid") or "").strip()
+    if not task_id:
+        return None
     return {
-        "task_id": str(first_present(args, "task_id", "TaskId", "session_id", "pid") or ""),
+        "task_id": task_id,
         "input": str(first_present(args, "input", "Input", "chars", "data") or ""),
     }
 
 
-def _canon_file_read(args: Mapping[str, Any]) -> dict[str, Any]:
+def _canon_file_read(args: Mapping[str, Any]) -> dict[str, Any] | None:
     path = str(
         first_present(
             args,
@@ -95,18 +98,20 @@ def _canon_file_read(args: Mapping[str, Any]) -> dict[str, Any]:
             "file",
         )
         or ""
-    )
+    ).strip()
+    if not path:
+        return None
     fr: dict[str, Any] = {"scope": classify_file_scope(path), "path": path}
-    ls = first_present(args, "line_start", "StartLine", "offset")
-    le = first_present(args, "line_end", "EndLine")
-    if ls is not None and not isinstance(ls, bool):
-        fr["line_start"] = safe_int(ls)
-    if le is not None and not isinstance(le, bool):
-        fr["line_end"] = safe_int(le)
+    ls = safe_optional_int(first_present(args, "line_start", "StartLine", "offset"))
+    le = safe_optional_int(first_present(args, "line_end", "EndLine"))
+    if ls is not None and ls >= 1:
+        fr["line_start"] = ls
+    if le is not None and le >= 1:
+        fr["line_end"] = le
     return fr
 
 
-def _canon_file_write(args: Mapping[str, Any]) -> dict[str, Any]:
+def _canon_file_write(args: Mapping[str, Any]) -> dict[str, Any] | None:
     path = str(
         first_present(
             args,
@@ -121,7 +126,7 @@ def _canon_file_write(args: Mapping[str, Any]) -> dict[str, Any]:
             "file",
         )
         or ""
-    )
+    ).strip()
     fw: dict[str, Any] = {"scope": classify_file_scope(path), "path": path}
     diff_str = first_present(args, "diff", "patch", "raw", "input")
     if isinstance(diff_str, str) and ("@@" in diff_str or "*** Begin Patch" in diff_str):
@@ -131,7 +136,9 @@ def _canon_file_write(args: Mapping[str, Any]) -> dict[str, Any]:
             if match:
                 fw["path"] = match.group(1).strip()
                 fw["scope"] = classify_file_scope(fw["path"])
-        return fw
+        return fw if fw["path"] else None
+    if not path:
+        return None
     if "old_string" in args and ("new_string" in args or "replacement" in args):
         diff_val = compute_unified_diff(
             path,
@@ -179,14 +186,20 @@ def _canon_file_list(args: Mapping[str, Any]) -> dict[str, Any]:
     return fl
 
 
-def _canon_file_move(args: Mapping[str, Any]) -> dict[str, Any]:
-    src = str(first_present(args, "source", "src", "from", "old_path", "path") or "")
-    dst = str(first_present(args, "destination", "dest", "dst", "to", "new_path", "target") or "")
+def _canon_file_move(args: Mapping[str, Any]) -> dict[str, Any] | None:
+    src = str(first_present(args, "source", "src", "from", "old_path", "path") or "").strip()
+    dst = str(
+        first_present(args, "destination", "dest", "dst", "to", "new_path", "target") or ""
+    ).strip()
+    if not src or not dst:
+        return None
     return {"scope": classify_file_scope(dst or src), "source": src, "destination": dst}
 
 
-def _canon_file_delete(args: Mapping[str, Any]) -> dict[str, Any]:
-    path = str(first_present(args, "file_path", "path", "Path", "target") or "")
+def _canon_file_delete(args: Mapping[str, Any]) -> dict[str, Any] | None:
+    path = str(first_present(args, "file_path", "path", "Path", "target") or "").strip()
+    if not path:
+        return None
     fd: dict[str, Any] = {"scope": classify_file_scope(path), "path": path}
     recurse = first_present(args, "recurse", "recursive")
     if isinstance(recurse, bool):
@@ -280,7 +293,7 @@ def _make_generate_media_fn(modality: str) -> Callable[[Mapping[str, Any]], dict
     return _build
 
 
-COMPLEX_DISPATCH: dict[str, tuple[str, Callable[[Mapping[str, Any]], dict[str, Any]]]] = {
+COMPLEX_DISPATCH: dict[str, tuple[str, Callable[[Mapping[str, Any]], dict[str, Any] | None]]] = {
     **dict.fromkeys(FILE_READ_TOOLS, ("file_read", _canon_file_read)),
     **dict.fromkeys(FILE_WRITE_TOOLS, ("file_write", _canon_file_write)),
     **dict.fromkeys(FILE_SEARCH_TOOLS, ("file_search", _canon_file_search)),
@@ -305,9 +318,18 @@ COMPLEX_DISPATCH: dict[str, tuple[str, Callable[[Mapping[str, Any]], dict[str, A
 }
 
 
-def eval_spec(specs: tuple[KeySpec, ...], args: Mapping[str, Any]) -> dict[str, Any]:
+def eval_spec(
+    specs: tuple[KeySpec, ...],
+    args: Mapping[str, Any],
+    *,
+    required_keys: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
     """Evaluates a tuple of `(out_key, candidate_arg_keys, default)` specs."""
-    return {
+    res = {
         out_key: str(first_present(args, *arg_keys) or default) if arg_keys else default
         for out_key, arg_keys, default in specs
     }
+    for req_key in required_keys:
+        if not str(res.get(req_key) or "").strip():
+            return None
+    return res

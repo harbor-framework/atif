@@ -239,7 +239,8 @@ def canon_resource_discovery(eff_lower: str, args: Mapping[str, Any]) -> dict[st
         rtypes = ["agent"]
     else:
         rtypes = ["tool"]
-    types_val = args.get("types") if isinstance(args.get("types"), list) else rtypes
+    raw_types = args.get("types")
+    types_val = [str(x) for x in raw_types] if isinstance(raw_types, list) else rtypes
     return {
         "type": "resource_discovery",
         "resource_discovery": {"query": q_str, "types": types_val},

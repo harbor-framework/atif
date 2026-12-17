@@ -18,7 +18,10 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 import atif.adapters.codex.events as cx_events
 import atif.adapters.codex.steps as cx_steps
@@ -67,6 +70,7 @@ class CodexTranslator:
         self._user_turn_anchor_ids: list[str | None] = []
         self._action_canonical_types: dict[str, str] = {}
         self._unpaired_call_ids: deque[str] = deque()
+        self._unpaired_web_search_ids: deque[str] = deque()
         self._pending_chat_calls: deque[tuple[str, str]] = deque()
         self._prev_total_token_usage: dict[str, int] | None = None
         self._prev_last_token_usage: dict[str, int] | None = None
@@ -111,6 +115,14 @@ class CodexTranslator:
         self._last_exec_event_id = target
         return [ev]
 
+    @staticmethod
+    def _is_r9_step_patch(step: Mapping[str, Any] | None) -> bool:
+        return (
+            isinstance(step, Mapping)
+            and step.get("source") == "agent"
+            and set(step) <= {"source", "metrics", "stop_reason"}
+        )
+
     def _emit(
         self,
         ts: str,
@@ -123,7 +135,11 @@ class CodexTranslator:
     ) -> dict[str, Any]:
         branch_obj: dict[str, Any] | None = None
         anchor = self._last_exec_event_id
-        if step is not None and self._pending_branch is not None:
+        if (
+            step is not None
+            and self._pending_branch is not None
+            and not self._is_r9_step_patch(step)
+        ):
             branch_obj, anchor = self._pop_pending_branch()
         if is_user_start:
             self._user_turn_anchor_ids.append(anchor)
@@ -198,7 +214,15 @@ class CodexTranslator:
                 out.append(self._emit(ts, step=step, reset_dedup=True))
         elif rtype in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
             act = cx_steps.build_tool_call_action(
-                ts, rtype, data, self.cwd, next_id, ctypes, unpaired_call_ids=unpaired
+                ts,
+                rtype,
+                data,
+                self.cwd,
+                next_id,
+                ctypes,
+                unpaired_call_ids=unpaired,
+                unpaired_web_search_ids=self._unpaired_web_search_ids,
+                known_call_ids=self._trunk.declared_actions,
             )
             out.extend(self._emit_action(ts, act, reset_dedup=True))
         elif rtype in ("function_call_output", "custom_tool_call_output"):
@@ -247,7 +271,13 @@ class CodexTranslator:
             approval = codex_approval(data)
             cid = str(data.get("call_id") or data.get("id") or "").strip()
             if approval is not None and cid:
-                out.extend(self._emit_action(ts, {"action_id": cid, "approval": approval}))
+                act_upd: dict[str, Any] = {"action_id": cid, "approval": approval}
+                if cid not in self._trunk.declared_actions:
+                    act_upd["type"] = "tool"
+                    act_upd["name"] = str(
+                        data.get("tool_name") or data.get("name") or "tool_approval"
+                    )
+                out.extend(self._emit_action(ts, act_upd))
         else:
             step = cx_events.build_event_msg_step(ts, etype, data)
             if step is not None:
@@ -356,8 +386,8 @@ def translate_codex(
     filename: str = "",
     bundle: bool = True,
     self_contained: bool = False,
-) -> dict[str, Any]:
-    """Translates Codex logs into a consolidated ATIF `TrajectoryBundle` or `Trajectory`."""
+) -> AtifTrajectoriesDocument | TrajectoryWithSteps:
+    """Translate Codex logs into an `AtifTrajectoriesDocument` or `TrajectoryWithSteps`."""
     events = translate_codex_to_atif_events(
         raw_data, session_id=session_id, trajectory_id=trajectory_id, filename=filename
     )

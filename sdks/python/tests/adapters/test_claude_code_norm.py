@@ -33,7 +33,10 @@ def test_coerce_and_looks_like_claude_code_variants() -> None:
     assert len(single_entry) == 1 and single_meta == {}
     assert cc_norm.coerce_claude_entries({"unrelated": True}) == ([], {"unrelated": True})
 
-    assert looks_like_claude_code({"model": "claude-sonnet-4-6", "messages": []})
+    assert looks_like_claude_code(
+        {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]}
+    )
+    assert not looks_like_claude_code({"model": "claude-sonnet-4-6", "messages": []})
     assert looks_like_claude_code(
         [{"type": "assistant", "message": {"role": "assistant", "model": "claude-3-7"}}]
     )

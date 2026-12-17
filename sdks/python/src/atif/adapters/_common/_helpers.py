@@ -403,10 +403,18 @@ def unwrap_cursor_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[
 def _count_diff_lines(diff_body: str | None) -> tuple[int | None, int | None]:
     if not diff_body:
         return None, None
+    lines = diff_body.splitlines()
+    has_unified_header = (
+        len(lines) >= 2 and lines[0].startswith("--- ") and lines[1].startswith("+++ ")
+    )
+    in_hunk = not has_unified_header
     added = 0
     deleted = 0
-    for line in diff_body.splitlines():
-        if line.startswith(("+++", "---")):
+    for line in lines:
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk and line.startswith(("--- ", "+++ ")):
             continue
         if line.startswith("+"):
             added += 1
@@ -466,7 +474,11 @@ def parse_codex_apply_patch(patch_text: str) -> dict[str, Any] | None:
     move_dest: str | None = None
     hunk_lines: list[str] = []
     for line in patch_text.splitlines():
-        if line.startswith(("*** Begin Patch", "*** End Patch")):
+        if line.startswith("*** Begin Patch"):
+            continue
+        if line.startswith("*** End Patch"):
+            break
+        if line.strip() == "*** End of File":
             continue
         hm = _APPLY_PATCH_HEADER_RE.match(line)
         if hm:

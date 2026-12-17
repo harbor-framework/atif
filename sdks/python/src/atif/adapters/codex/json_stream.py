@@ -134,7 +134,13 @@ def _exec_item_to_records(
             )
         return out
     if itype == "web_search":
-        if is_done or ltype == "item.started":
+        if ltype == "item.started":
+            if iid:
+                if iid in started_ids:
+                    return out
+                started_ids.add(iid)
+            elif anon_started is not None:
+                anon_started["web_search"] = anon_started.get("web_search", 0) + 1
             out.append(
                 (
                     ts,
@@ -143,7 +149,22 @@ def _exec_item_to_records(
                         "type": "web_search_call",
                         "call_id": iid,
                         "action": {"query": str(item.get("query") or "")},
-                        "status": "completed" if is_done else "in_progress",
+                        "status": "in_progress",
+                    },
+                )
+            )
+        elif is_done:
+            if not iid and anon_started is not None and anon_started.get("web_search", 0) > 0:
+                anon_started["web_search"] -= 1
+            out.append(
+                (
+                    ts,
+                    "response_item",
+                    {
+                        "type": "web_search_call",
+                        "call_id": iid,
+                        "action": {"query": str(item.get("query") or "")},
+                        "status": "completed",
                     },
                 )
             )

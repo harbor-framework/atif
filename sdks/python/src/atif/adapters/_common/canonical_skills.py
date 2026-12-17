@@ -220,7 +220,9 @@ def _match_explicit_skill_tool(
             if raw_sname is not None and str(raw_sname).strip()
             else ""
         )
-        sname = (clean_skill_slug(word) if word else "") or extract_otel_skill_slug(attrs) or ""
+        sname = (
+            (clean_skill_slug(word) if word else "") or extract_otel_skill_slug(attrs) or "unknown"
+        )
         sa: dict[str, Any] = {"skill_name": sname}
         if args.get("skill_identifier"):
             sa["skill_identifier"] = str(args["skill_identifier"])
