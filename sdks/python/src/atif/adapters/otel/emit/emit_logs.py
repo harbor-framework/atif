@@ -40,6 +40,8 @@ _LOG_DETAILS_KEYS = (
     "gen_ai.output.messages_ref",
 )
 
+NATIVE_ATIF_LOG_EVENTS = frozenset({"gen_ai.trajectory.event", "atif.event"})
+
 _KNOWN_GENAI_LOG_EVENTS = frozenset(
     {
         "gen_ai.user.message",
@@ -47,6 +49,13 @@ _KNOWN_GENAI_LOG_EVENTS = frozenset(
         "gen_ai.assistant.message",
         "gen_ai.choice",
         "gen_ai.tool.message",
+    }
+)
+
+_SPAN_CORRELATED_LOG_EVENTS = _KNOWN_GENAI_LOG_EVENTS | frozenset(
+    {
+        "gen_ai.client.inference.operation.details",
+        "gen_ai.evaluation.result",
     }
 )
 
@@ -117,8 +126,18 @@ def _ensure_log_traj_started(
     )
 
 
+def is_native_atif_log(rec: ParsedOtelLogRecord, ev_name: str | None = None) -> bool:
+    """Returns True when `rec` should be routed through native ATIF-E passthrough."""
+    resolved = ((log_event_name(rec) or "") if ev_name is None else ev_name).lower()
+    if resolved in NATIVE_ATIF_LOG_EVENTS:
+        return True
+    if resolved in _SPAN_CORRELATED_LOG_EVENTS:
+        return False
+    return _try_native_atif_log(rec, resolved) is not None
+
+
 def _try_native_atif_log(rec: ParsedOtelLogRecord, ev_name: str) -> dict[str, Any] | None:
-    if ev_name not in ("gen_ai.trajectory.event", "atif.event") and not (
+    if ev_name not in NATIVE_ATIF_LOG_EVENTS and not (
         isinstance(rec.body, str) and ("ATIF-v2.0" in rec.body or '"type"' in rec.body)
     ):
         return None

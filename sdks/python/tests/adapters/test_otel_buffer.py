@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from atif import adapters
+from atif import Finding, adapters, consolidate
 from atif.adapters.otel import (
     OtlpBuffer,
     looks_like_otel,
@@ -31,7 +31,9 @@ from atif.adapters.otel import (
 )
 from atif.adapters.otel.emit.emit_logs import _try_native_atif_log
 from atif.adapters.otel.parse.span_model import ParsedOtelLogRecord
+from atif.adapters.otel.translator import _fill_missing_action_names
 from atif.cli import main as cli_main
+from atif.v2 import EventRecord
 
 from ._compat import validate_events_strict, validate_trajectories_document_strict
 from .helpers_otlp_pb import kv_int, kv_json, kv_str
@@ -220,3 +222,166 @@ def test_native_atif_log_structural_fallback_without_pydantic(
     assert _try_native_atif_log(_rec(valid_sess), "atif.event") == valid_sess
     assert _try_native_atif_log(_rec(bad_sess), "atif.event") is None
     assert _try_native_atif_log(_rec(bad_step), "atif.event") is None
+
+
+def test_native_atif_logs_preserved_when_correlated_with_span() -> None:
+    def _native_event(event_id: str, text: str) -> dict[str, Any]:
+        return {
+            "type": "event",
+            "session_id": "sess-buf-1",
+            "trajectory_id": _TRACE_ID,
+            "event": {
+                "event_id": event_id,
+                "timestamp": "2026-10-30T10:00:02Z",
+                "step": {"source": "system", "content": [{"text": text}]},
+            },
+        }
+
+    ev_atif = _native_event("native-atif-1", "from atif.event")
+    ev_genai = _native_event("native-genai-2", "from gen_ai.trajectory.event")
+    ev_unnamed = _native_event("native-unnamed-3", "from unnamed native log")
+    ev_tool_payload = _native_event("tool-body-not-native", "inside tool output")
+
+    logs_batch = {
+        "resourceLogs": [
+            {
+                "resource": {"attributes": [kv_str("service.name", "demo-svc")]},
+                "scopeLogs": [
+                    {
+                        "scope": {"name": "demo-logger"},
+                        "logRecords": [
+                            {
+                                "traceId": _TRACE_ID,
+                                "spanId": "1111111111111111",
+                                "timeUnixNano": "1760000002000000000",
+                                "eventName": "atif.event",
+                                "body": {"stringValue": json.dumps(ev_atif)},
+                            },
+                            {
+                                "traceId": _TRACE_ID,
+                                "spanId": "1111111111111111",
+                                "timeUnixNano": "1760000002100000000",
+                                "eventName": "gen_ai.trajectory.event",
+                                "body": {"stringValue": json.dumps(ev_genai)},
+                            },
+                            {
+                                "traceId": _TRACE_ID,
+                                "spanId": "1111111111111111",
+                                "timeUnixNano": "1760000002200000000",
+                                "body": {"stringValue": json.dumps(ev_unnamed)},
+                            },
+                            {
+                                "traceId": _TRACE_ID,
+                                "spanId": "2222222222222222",
+                                "timeUnixNano": "1760000002300000000",
+                                "eventName": "gen_ai.tool.message",
+                                "body": {"stringValue": json.dumps(ev_tool_payload)},
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    buf = OtlpBuffer()
+    buf.add_traces(_parent_batch())
+    buf.add_traces(_child_batch())
+    buf.add_logs(logs_batch)
+    events = buf.flush()
+    validate_events_strict(events)
+
+    event_ids = {ev["event"]["event_id"] for ev in events if ev.get("type") == "event"}
+    assert {"native-atif-1", "native-genai-2", "native-unnamed-3"} <= event_ids
+    assert "tool-body-not-native" not in event_ids
+
+
+def test_fill_missing_action_names_scoped_by_trajectory() -> None:
+    trace_a = "11111111111111111111111111111111"
+    trace_b = "22222222222222222222222222222222"
+    logs_batch = {
+        "resourceLogs": [
+            {
+                "resource": {"attributes": [kv_str("service.name", "demo-svc")]},
+                "scopeLogs": [
+                    {
+                        "scope": {"name": "demo-logger"},
+                        "logRecords": [
+                            {
+                                "traceId": trace_a,
+                                "spanId": "aaaaaaaaaaaaaaaa",
+                                "timeUnixNano": "1760000001000000000",
+                                "eventName": "gen_ai.tool.message",
+                                "attributes": [kv_str("gen_ai.conversation.id", "sess-shared")],
+                                "body": {
+                                    "stringValue": json.dumps({"id": "call_1", "content": "ok-a"})
+                                },
+                            },
+                            {
+                                "traceId": trace_b,
+                                "spanId": "bbbbbbbbbbbbbbbb",
+                                "timeUnixNano": "1760000002000000000",
+                                "eventName": "gen_ai.tool.message",
+                                "attributes": [kv_str("gen_ai.conversation.id", "sess-shared")],
+                                "body": {
+                                    "stringValue": json.dumps({"id": "call_1", "content": "ok-b"})
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    buf = OtlpBuffer()
+    buf.add_logs(logs_batch)
+    events = buf.flush()
+    validate_events_strict(events)
+
+    action_events = [ev for ev in events if ev.get("type") == "event" and "action" in ev["event"]]
+    assert len(action_events) == 2
+    assert {ev["trajectory_id"]: ev["event"]["action"]["name"] for ev in action_events} == {
+        trace_a: "tool",
+        trace_b: "tool",
+    }
+
+    findings: list[Finding] = []
+    consolidate([EventRecord.model_validate(ev) for ev in events], on_finding=findings.append)
+    assert not any(f.rule_id == "consolidation-missing-action-name" for f in findings)
+
+    # A follow-up patch in the same trajectory keeps its omitted name, while a new
+    # trajectory reusing call_1 still receives the fallback name.
+    synthetic = [
+        {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {
+                "event_id": "e1",
+                "timestamp": "2026-10-30T10:00:00Z",
+                "action": {"action_id": "call_1"},
+            },
+        },
+        {
+            "type": "event",
+            "trajectory_id": "t1",
+            "event": {
+                "event_id": "e2",
+                "timestamp": "2026-10-30T10:00:01Z",
+                "action": {"action_id": "call_1", "output": [{"text": "done"}]},
+            },
+        },
+        {
+            "type": "event",
+            "trajectory_id": "t2",
+            "event": {
+                "event_id": "e3",
+                "timestamp": "2026-10-30T10:00:02Z",
+                "action": {"action_id": "call_1"},
+            },
+        },
+    ]
+    patched = _fill_missing_action_names(synthetic)
+    assert patched[0]["event"]["action"]["name"] == "tool_output"
+    assert "name" not in patched[1]["event"]["action"]
+    assert patched[2]["event"]["action"]["name"] == "tool_output"

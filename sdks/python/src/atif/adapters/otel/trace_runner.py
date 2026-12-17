@@ -23,6 +23,7 @@ from typing import Any
 from atif.adapters._common.events import make_atif_event
 
 from .emit.emit_llm import emit_hop_step
+from .emit.emit_logs import is_native_atif_log
 from .emit.emit_scope_fallback import (
     build_scope_header_patch,
     emit_modelless_or_tool_only_scope,
@@ -86,14 +87,18 @@ def _emit_system_compaction_step(
 def correlate_logs_with_spans(
     spans: list[OtelSpan], log_records: list[ParsedOtelLogRecord]
 ) -> list[ParsedOtelLogRecord]:
-    """Attaches matching `(trace_id, span_id)` logs onto spans and returns standalone logs."""
+    """Attaches matching `(trace_id, span_id)` logs onto spans and returns standalone logs.
+
+    Native ATIF-E passthrough logs stay in the standalone stream even when they carry
+    a matching `(trace_id, span_id)`, because correlated-span emitters do not process them.
+    """
     span_lookup: dict[tuple[str, str], OtelSpan] = {
         (sp.trace_id, sp.span_id): sp for sp in spans if sp.span_id
     }
     standalone_logs: list[ParsedOtelLogRecord] = []
     for rec in log_records:
         key = (rec.trace_id, rec.span_id)
-        if rec.span_id and key in span_lookup:
+        if rec.span_id and key in span_lookup and not is_native_atif_log(rec):
             span_lookup[key].logs.append(rec)
         else:
             standalone_logs.append(rec)

@@ -166,22 +166,23 @@ def translate_otlp_logs_to_atif_events(
 
 
 def _fill_missing_action_names(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    declared: set[str] = set()
+    declared: set[tuple[str, str]] = set()
     out: list[dict[str, Any]] = []
     for ev in events:
         payload = ev.get("event")
         if not isinstance(payload, Mapping):
             out.append(ev)
             continue
+        traj_id = str(ev.get("trajectory_id") or "")
         step = payload.get("step")
         if isinstance(step, Mapping):
             for act in step.get("actions") or ():
                 if isinstance(act, Mapping) and act.get("action_id"):
-                    declared.add(str(act["action_id"]))
+                    declared.add((traj_id, str(act["action_id"])))
         act = payload.get("action")
         if isinstance(act, Mapping):
             aid = str(act.get("action_id") or "")
-            if aid and aid not in declared and not act.get("name"):
+            if aid and (traj_id, aid) not in declared and not act.get("name"):
                 patched = {
                     **act,
                     "type": act.get("type") or "tool",
@@ -189,7 +190,7 @@ def _fill_missing_action_names(events: list[dict[str, Any]]) -> list[dict[str, A
                 }
                 ev = {**ev, "event": {**payload, "action": patched}}
             if aid:
-                declared.add(aid)
+                declared.add((traj_id, aid))
         out.append(ev)
     return out
 
