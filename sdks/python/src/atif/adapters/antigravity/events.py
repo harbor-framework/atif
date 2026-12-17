@@ -113,9 +113,12 @@ def resolve_step_metrics(
         else None
     )
     metrics = extract_entry_metrics(entry)
+    if metrics is not None:
+        if matched_call is not None and credited_calls is not None:
+            credited_calls.add(id(matched_call))
+        return matched_call, metrics
     if (
-        metrics is None
-        and matched_call
+        matched_call
         and isinstance(matched_call.get("token_usage"), Mapping)
         and (credited_calls is None or id(matched_call) not in credited_calls)
     ):

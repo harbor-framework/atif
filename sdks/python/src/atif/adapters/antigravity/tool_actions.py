@@ -138,37 +138,41 @@ def build_task_finished_update(
     content_text: str,
     ts: str,
     task_action_ids: dict[str, tuple[str, str | bool]],
+    *,
+    action_id: str = "",
 ) -> dict[str, Any] | None:
-    """Maps a background-task completion system message onto its launching action."""
+    """Builds a separate completion ``Action`` correlated by ``task_id`` for a detached task."""
     finished = parse_task_finished(content_text)
     if finished is None or finished[0] not in task_action_ids:
         return None
     task_id, result_text = finished
-    aid, kind_or_shell = task_action_ids.pop(task_id)
-    can_type = (
-        ("shell_command" if kind_or_shell else "")
-        if isinstance(kind_or_shell, bool)
-        else kind_or_shell
-    )
+    launch_aid, _ = task_action_ids.pop(task_id)
     parsed = parse_tool_output(result_text)
-    update: dict[str, Any] = {"action_id": aid, "end_time": ts}
     if parsed["exit_code"] is not None:
-        update["errored"] = parsed["exit_code"] != 0
-        exit_canon = exit_code_canonical(can_type, parsed["exit_code"])
-        if exit_canon is not None:
-            update["canonical"] = exit_canon
-    elif parsed["errored"]:
-        update["errored"] = True
+        errored = parsed["exit_code"] != 0
+    else:
+        errored = bool(parsed["errored"])
+    completion_aid = action_id or f"{launch_aid}:done:{task_id}"
+    action: dict[str, Any] = {
+        "action_id": completion_aid,
+        "type": "tool",
+        "name": "task_completed",
+        "task_id": task_id,
+        "start_time": ts,
+        "end_time": ts,
+        "errored": errored,
+        "canonical": {"type": "task_status", "task_status": {"task_id": task_id}},
+    }
     if parsed["output"]:
-        update["output"] = [{"text": parsed["output"]}]
-    if update.get("errored"):
+        action["output"] = [{"text": parsed["output"]}]
+    if errored:
         err_msg = str(parsed["output"] or "").strip() or (
             f"Background task exited with code {parsed['exit_code']}"
             if parsed["exit_code"] is not None
             else "Background task failed"
         )
-        update["error"] = {"message": err_msg[:500]}
-    return update
+        action["error"] = {"message": err_msg[:500]}
+    return action
 
 
 def _partition_orphans(

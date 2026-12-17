@@ -140,14 +140,14 @@ class AntigravityTranslator:
         events: list[dict[str, Any]],
         retried_system_error: bool,
     ) -> list[dict[str, Any]]:
+        task_action: dict[str, Any] | None = None
         if step_type == "SYSTEM_MESSAGE":
-            task_upd = ag_tool_actions.build_task_finished_update(
-                content_text, ts, self._task_action_ids
+            task_action = ag_tool_actions.build_task_finished_update(
+                content_text,
+                ts,
+                self._task_action_ids,
+                action_id=self._next_event_id(idx, "-task"),
             )
-            if task_upd is not None:
-                events.append(
-                    self._emit(ts, event_id=self._next_event_id(idx, "-task"), action=task_upd)
-                )
         parent_id = ag_events.detect_subagent_parent_id(
             idx, self._saw_non_system_turn, content_text, self.trajectory_id
         )
@@ -159,6 +159,9 @@ class AntigravityTranslator:
         sys_step, unretried = ag_steps.build_system_step(
             ts, entry, step_type, content_text, retried_system_error=retried_system_error
         )
+        if task_action is not None:
+            sys_step.setdefault("content", []).append({"action_id": task_action["action_id"]})
+            sys_step["actions"] = [task_action]
         if unretried:
             self._has_unretried_terminal_error = True
         events.append(self._emit(ts, event_id=self._next_event_id(idx), step=sys_step))
