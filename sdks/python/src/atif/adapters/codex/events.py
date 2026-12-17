@@ -248,24 +248,14 @@ def build_event_msg_step(
     ts: str,
     etype: str,
     data: Mapping[str, Any],
-    *,
-    model: str = "",
-    model_provider: str = "openai",
 ) -> dict[str, Any] | None:
     """Builds an ATIF step payload for completion, abort, or error `event_msg` records."""
     if etype in _COMPLETE_EVENT_TYPES:
         # Omit `model` so completion stays eligible for R9 attachment to the prior agent step.
         return {"source": "agent", "stop_reason": "completed"}
     if etype == "turn_aborted":
-        reason = str(data.get("reason") or "aborted")
-        step = {
-            "source": "agent",
-            "stop_reason": "cancelled",
-            "error": {"message": f"Turn aborted: {reason}"},
-        }
-        if model:
-            step["model"] = codex_model_meta(model, model_provider)
-        return step
+        # Omit `model` and `error` so cancellation attaches to the prior agent step under R9.
+        return {"source": "agent", "stop_reason": "cancelled"}
     if etype == "error":
         msg = str(data.get("message") or data.get("error") or "Unknown error")
         return {

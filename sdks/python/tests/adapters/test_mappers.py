@@ -297,3 +297,33 @@ def test_prefixed_skill_script_tool_populates_script_name(tmp_path: Path) -> Non
         for rec in events:
             writer.write(rec)
     assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
+
+
+def test_unified_diff_preserves_line_boundaries_without_trailing_newline() -> None:
+    """``compute_unified_diff`` separates deletion/addition lines lacking trailing newlines."""
+    from atif.adapters._common._helpers import compute_unified_diff
+
+    diff = compute_unified_diff("demo.py", "foo", "bar")
+    assert "-foo+bar" not in diff
+    assert "-foo\n" in diff
+    assert "+bar\n" in diff
+    assert "\\ No newline at end of file" in diff
+
+
+def test_codex_turn_aborted_after_tool_attaches_via_r9() -> None:
+    """Post-tool ``turn_aborted`` attaches ``cancelled`` via R9 without adding an agent step."""
+    base_lines = (FIXTURES / "codex/minimal.jsonl").read_text(encoding="utf-8").splitlines()
+    aborted_log = "\n".join(
+        [
+            *base_lines[:6],
+            '{"timestamp":"2026-10-30T11:00:04Z","type":"event_msg",'
+            '"payload":{"type":"turn_aborted","reason":"user_interrupted"}}',
+        ]
+    )
+    doc = adapters.convert(aborted_log, agent="codex")
+    steps = doc.trajectories[0].steps
+    assert len(steps) == 2
+    assert steps[1].source == "agent"
+    assert steps[1].stop_reason == "cancelled"
+    assert doc.trajectories[0].trajectory.final_metrics is not None
+    assert doc.trajectories[0].trajectory.final_metrics.total_llm_calls == 1

@@ -244,7 +244,7 @@ class CodexTranslator:
             if approval is not None and cid:
                 out.extend(self._emit_action(ts, {"action_id": cid, "approval": approval}))
         else:
-            step = cx_events.build_event_msg_step(ts, etype, data, model=m, model_provider=prov)
+            step = cx_events.build_event_msg_step(ts, etype, data)
             if step is not None:
                 out.append(self._emit(ts, step=step, reset_dedup=(etype == "error")))
         return out

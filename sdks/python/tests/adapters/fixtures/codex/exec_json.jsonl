@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"th-exec-1","timestamp":"2026-10-30T11:20:00Z"}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:01Z","item":{"type":"reasoning","text":"Plan edits."}}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:02Z","item":{"id":"cmd_1","type":"command_execution","command":"pytest","aggregated_output":"1 passed","exit_code":0,"status":"completed"}}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:03Z","item":{"id":"fc_ok","type":"file_change","status":"completed","changes":[{"path":"a.py","kind":"update"}]}}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:04Z","item":{"id":"fc_fail","type":"file_change","status":"failed","changes":[{"path":"b.py","kind":"update"}]}}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:05Z","item":{"id":"mcp_1","type":"mcp_tool_call","server":"gh","tool":"get_pr","arguments":{"number":1},"error":"not found","status":"failed"}}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:06Z","item":{"id":"ws_1","type":"web_search","query":"codex exec json"}}
+{"type":"item.completed","timestamp":"2026-10-30T11:20:07Z","item":{"type":"agent_message","text":"Finished."}}
+{"type":"turn.completed","timestamp":"2026-10-30T11:20:08Z","usage":{"input_tokens":80,"output_tokens":15}}

@@ -65,6 +65,9 @@ def build_tool_result_action_payload(
         "errored": False if is_interrupt else is_err,
         "end_time": ts,
     }
+    if action_tool_names is not None and call_id not in action_tool_names:
+        action_payload["type"] = "tool"
+        action_payload["name"] = str(block.get("name") or block.get("tool_name") or "tool_output")
     if parts:
         action_payload["output"] = parts
     if is_err and not is_interrupt and flat_text:

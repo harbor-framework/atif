@@ -359,7 +359,12 @@ def compute_unified_diff(
     )
     if not diff_lines:
         return ""
-    return "".join(diff_lines) if keepends else "\n".join(diff_lines)
+    if keepends:
+        return "".join(
+            line if line.endswith(("\n", "\r")) else f"{line}\n\\ No newline at end of file\n"
+            for line in diff_lines
+        )
+    return "\n".join(diff_lines)
 
 
 def classify_file_scope(path: str | None, args: Mapping[str, Any] | None = None) -> str:
