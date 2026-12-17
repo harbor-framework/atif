@@ -61,6 +61,7 @@ def _reset_adapter_registry() -> Generator[None, None, None]:
     [
         ("claude-code", "claude_code/minimal.jsonl"),
         ("codex", "codex/minimal.jsonl"),
+        ("cursor", "cursor/minimal.jsonl"),
     ],
 )
 def test_fixture_roundtrip_and_strict_validation(
@@ -176,10 +177,10 @@ def test_unknown_adapter_and_undetectable_input_raise() -> None:
 def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
-    assert {"claude-code", "codex"} <= set(ep_groups[adapters.ENTRY_POINT_GROUP])
-    assert {"claude-code", "codex"} <= set(ep_groups[adapters.STORE_ENTRY_POINT_GROUP])
+    assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.ENTRY_POINT_GROUP])
+    assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.STORE_ENTRY_POINT_GROUP])
 
-    for name in ("claude-code", "codex"):
+    for name in ("claude-code", "codex", "cursor"):
         adapter = adapters.get_adapter(name)
         assert isinstance(adapter, adapters.StreamAdapter)
         assert adapter.info.name == name
@@ -199,12 +200,16 @@ def test_entry_points_registered_in_package_metadata() -> None:
         "ClaudeCodeStore",
         "CodexAdapter",
         "CodexStore",
+        "CursorAdapter",
+        "CursorStore",
     } <= set(adapters.__all__)
     assert {
         "ClaudeCodeAdapter",
         "ClaudeCodeStore",
         "CodexAdapter",
         "CodexStore",
+        "CursorAdapter",
+        "CursorStore",
     } <= set(dir(adapters))
     assert "ClaudeCodeTranslator" not in adapters.__all__
     assert "list_mappers" not in adapters.__all__
@@ -778,6 +783,7 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
     )
     monkeypatch.setattr(adapters.ClaudeCodeStore, "default_locations", ())
     monkeypatch.setattr(adapters.CodexStore, "default_locations", ())
+    monkeypatch.setattr(adapters.CursorStore, "default_locations", ())
     adapters.reset_registry_cache()
 
     listed = {a.name: a for a in adapters.list_adapters()}

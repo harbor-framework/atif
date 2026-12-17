@@ -90,12 +90,15 @@ from atif.errors import AmbiguousAdapterError
 if TYPE_CHECKING:
     from .claude_code import ClaudeCodeAdapter, ClaudeCodeStore
     from .codex import CodexAdapter, CodexStore
+    from .cursor import CursorAdapter, CursorStore
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
     "ClaudeCodeStore": ("claude_code", "ClaudeCodeStore"),
     "CodexAdapter": ("codex", "CodexAdapter"),
     "CodexStore": ("codex", "CodexStore"),
+    "CursorAdapter": ("cursor", "CursorAdapter"),
+    "CursorStore": ("cursor", "CursorStore"),
 }
 
 __all__ = [
@@ -111,6 +114,8 @@ __all__ = [
     "CodexAdapter",
     "CodexStore",
     "ConvertOptions",
+    "CursorAdapter",
+    "CursorStore",
     "FilesystemSessionStore",
     "PathLike",
     "SessionRef",

@@ -214,8 +214,8 @@ def test_cursor_discovery_and_adapter_detection(tmp_path: Path) -> None:
 
     # Auto-detection and conversion via public registry API.
     assert adapters.detect_adapter(transcript_path) == "cursor"
-    assert adapters.detect_adapter(raw_bytes, filename=str(transcript_path)) == "cursor"
-    events = adapters.convert_to_events(transcript_path)
+    assert adapters.detect_adapter_bytes(raw_bytes, filename=str(transcript_path)) == "cursor"
+    events = list(adapters.iter_events(transcript_path))
     assert len(events) >= 3
     for ev in events:
         EventRecord.model_validate(ev)

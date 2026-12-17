@@ -52,10 +52,12 @@ _DETECT_MAX_BYTES = 16 * 1024 * 1024
 _BUILTIN_ADAPTERS: dict[str, tuple[str, str]] = {
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeAdapter"),
     "codex": ("atif.adapters.codex", "CodexAdapter"),
+    "cursor": ("atif.adapters.cursor", "CursorAdapter"),
 }
 _BUILTIN_STORES: dict[str, tuple[str, str]] = {
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeStore"),
     "codex": ("atif.adapters.codex", "CodexStore"),
+    "cursor": ("atif.adapters.cursor", "CursorStore"),
 }
 
 _entry_points_cache: dict[str, tuple[metadata.EntryPoint, ...]] = {}

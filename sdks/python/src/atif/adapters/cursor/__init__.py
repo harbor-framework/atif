@@ -12,69 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cursor local coding-agent JSONL adapter."""
+"""Cursor local coding-agent JSONL adapter and session store."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters import AdapterInfo
-from atif.adapters._common import apply_hints
-from atif.adapters.discovery import DEFAULT_LOG_ROOTS, DiscoveredSession, discover_in_roots
+from atif.adapters.discovery import FilesystemSessionStore
+from atif.adapters.protocol import AdapterInfo, ConvertOptions, StreamAdapter
 
 from .norm import looks_like_cursor
 from .translator import translate_cursor_to_atif_events
 
 
 class CursorAdapter:
-    """Built-in ATIF v2.0 adapter for Cursor agent transcript JSONL logs."""
+    """Built-in ATIF v2.0 stream adapter for Cursor agent transcript JSONL logs."""
 
-    _applies_hints = True
+    info: ClassVar[AdapterInfo] = AdapterInfo(
+        name="cursor",
+        label="Cursor",
+        version=__version__,
+        description="Cursor agent transcript JSONL logs.",
+        source="builtin",
+    )
 
-    @property
-    def info(self) -> AdapterInfo:
-        return AdapterInfo(
-            name="cursor",
-            label="Cursor",
-            version=__version__,
-            log_roots=DEFAULT_LOG_ROOTS["cursor"],
-            description="Cursor agent transcript JSONL logs.",
-            source="builtin",
-        )
-
-    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+    def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         del filename
-        return bool(looks_like_cursor(raw_data))
+        return bool(looks_like_cursor(sample))
 
-    def convert(
-        self,
-        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
-        *,
-        session_id: str = "",
-        trajectory_id: str = "",
-        filename: str = "",
-        model: str = "",
-        agent_version: str = "",
-    ) -> list[dict[str, Any]]:
-        events = translate_cursor_to_atif_events(
-            raw_data,
-            filename=filename,
-            session_id=session_id,
-            trajectory_id=trajectory_id,
-        )
-        return apply_hints(events, model=model, agent_version=agent_version)
-
-    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
-        """Discover Cursor transcript logs under ``projects/`` and ``agent-transcripts/``."""
-        return discover_in_roots(
-            self.info.name,
-            roots,
-            self.info.log_roots,
-            subdirs=("projects", "agent-transcripts"),
+    def iter_events(
+        self, stream: BinaryIO, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        opts = options or ConvertOptions()
+        raw = stream.read()
+        yield from translate_cursor_to_atif_events(
+            raw,
+            filename=opts.filename or "",
+            session_id=opts.session_id or "",
+            trajectory_id=opts.trajectory_id or "",
         )
 
 
-__all__ = ["CursorAdapter"]
+class CursorStore(FilesystemSessionStore):
+    """Built-in filesystem session store for Cursor transcripts."""
+
+    info: ClassVar[AdapterInfo] = CursorAdapter.info
+    default_locations: ClassVar[tuple[str, ...]] = ("~/.cursor",)
+    adapter_cls: ClassVar[type[StreamAdapter]] = CursorAdapter
+    subdirs: ClassVar[tuple[str, ...]] = ("projects", "agent-transcripts")
+
+
+__all__ = ["CursorAdapter", "CursorStore"]

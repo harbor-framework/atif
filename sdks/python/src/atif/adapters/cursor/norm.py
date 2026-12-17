@@ -19,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -337,7 +336,7 @@ def derive_cursor_session_id(filename: str, content: str = "") -> str:
             return path_uid
     if content:
         return fallback_id("cursor", content)
-    return f"cursor-{uuid.uuid4().hex[:16]}"
+    return fallback_id("cursor", "")
 
 
 def coerce_cursor_text(
