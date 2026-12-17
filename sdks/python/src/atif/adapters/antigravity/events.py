@@ -213,6 +213,9 @@ def resolve_antigravity_cid(
 def match_pending_action(
     pending_actions: list[dict[str, Any]],
     entry: Mapping[str, Any],
+    *,
+    seen_action_ids: set[str] | None = None,
+    resolved_action_ids: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Matches a pending tool call by call_id, tool name, or FIFO fallback."""
     if not pending_actions:
@@ -221,8 +224,12 @@ def match_pending_action(
     resp_name = str(first_present(entry, "name", "tool_name", "tool") or "").strip()
     if resp_cid:
         for i, act in enumerate(pending_actions):
-            if act["action_id"] == resp_cid:
+            if act["action_id"] == resp_cid or act.get("raw_call_id") == resp_cid:
                 return pending_actions.pop(i)
+        if (seen_action_ids and resp_cid in seen_action_ids) or (
+            resolved_action_ids and resp_cid in resolved_action_ids
+        ):
+            return None
     if resp_name:
         for i, act in enumerate(pending_actions):
             if act["name"] == resp_name:

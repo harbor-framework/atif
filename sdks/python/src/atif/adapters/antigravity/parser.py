@@ -33,6 +33,22 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _NON_TOOL_OUTPUT_TYPES = frozenset(
     {"PLANNER_RESPONSE", "MODEL_RESPONSE", "ASSISTANT", "USER_INPUT", "USER"}
 )
+_ANTIGRAVITY_STEP_TYPES = frozenset(
+    {
+        "USER_INPUT",
+        "PLANNER_RESPONSE",
+        "CHECKPOINT",
+        "SYSTEM_MESSAGE",
+        "ERROR_MESSAGE",
+        "EPHEMERAL_MESSAGE",
+        "CONVERSATION_HISTORY",
+        "RUN_COMMAND",
+        "VIEW_FILE",
+        "TOOL_RESPONSE",
+        *TOOL_OUTPUT_TYPES,
+    }
+)
+_ANTIGRAVITY_SOURCES = frozenset({"USER_EXPLICIT", "MODEL", "SYSTEM_SDK"})
 
 _SESSION_HEADER_LINE_RE = re.compile(
     r"^\[(Current session|Memory for current session|From):\s*([^\]\s][^\]]*)\]\s*$"
@@ -63,30 +79,52 @@ def coerce_records(
     return [dict(x) for x in raw_data if isinstance(x, Mapping)]
 
 
+def _is_excluded_antigravity_line(obj: Mapping[str, Any]) -> bool:
+    """Reject ATIF, OTLP, Claude Code, Codex, and Cursor lines so detection never collides."""
+    if "schema_version" in obj or isinstance(obj.get("steps"), list):
+        return True
+    if obj.get("type") in ("meta", "event", "header", "footer") and (
+        "event" in obj or "meta" in obj or "trajectory" in obj
+    ):
+        return True
+    if any(k in obj for k in ("resourceSpans", "resource_spans", "resourceLogs", "resource_logs")):
+        return True
+    if isinstance(obj.get("payload"), Mapping) or obj.get("record_type") == "state":
+        return True
+    if isinstance(obj.get("session"), Mapping) and isinstance(obj.get("items"), list):
+        return True
+    tp = obj.get("type")
+    if isinstance(tp, str) and tp not in _ANTIGRAVITY_STEP_TYPES:
+        if str(obj.get("sessionId") or "").strip():
+            return True
+        if tp == "session" and str(obj.get("agent") or "").lower() == "cursor":
+            return True
+        if tp == "message" and isinstance(obj.get("message"), Mapping):
+            return True
+    return isinstance(obj.get("role"), str) and isinstance(obj.get("message"), Mapping)
+
+
 def looks_like_antigravity(
     raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
 ) -> bool:
     """Returns True if `raw_data` matches Antigravity transcript JSONL."""
     records = coerce_records(raw_data)
+    saw_ag = False
     for obj in records[:10]:
+        if _is_excluded_antigravity_line(obj):
+            return False
+        step_idx = obj.get("step_index")
+        has_valid_step_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
+        thinking = obj.get("thinking")
+        has_thinking_record = isinstance(thinking, str) and bool(thinking.strip())
         if (
-            obj.get("type")
-            in (
-                "USER_INPUT",
-                "PLANNER_RESPONSE",
-                "CHECKPOINT",
-                "SYSTEM_MESSAGE",
-                "ERROR_MESSAGE",
-                "EPHEMERAL_MESSAGE",
-                "RUN_COMMAND",
-                "VIEW_FILE",
-            )
-            or obj.get("source") in ("USER_EXPLICIT", "MODEL", "SYSTEM", "SYSTEM_SDK")
-            or "thinking" in obj
-            or "step_index" in obj
+            obj.get("type") in _ANTIGRAVITY_STEP_TYPES
+            or obj.get("source") in _ANTIGRAVITY_SOURCES
+            or has_valid_step_idx
+            or has_thinking_record
         ):
-            return True
-    return False
+            saw_ag = True
+    return saw_ag
 
 
 def _strip_closed_blocks(

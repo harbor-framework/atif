@@ -21,13 +21,16 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from atif import adapters
 from atif.adapters.antigravity import (
     looks_like_antigravity,
     translate_antigravity,
     translate_antigravity_to_atif_events,
 )
 from atif.adapters.antigravity.tool_output import parse_tool_output
-from atif.v2 import AtifTrajectoriesDocument, EventRecord
+from atif.v2 import AtifTrajectoriesDocument, EventRecord, TrajectoryWithSteps
+
+from ._compat import validate_events_strict, validate_trajectories_document_strict
 
 
 def _validate_events(events: list[dict[str, Any]]) -> list[EventRecord]:
@@ -285,3 +288,184 @@ def test_antigravity_metrics_only_planner_preserves_pending_calls() -> None:
     assert actions[0].name == "run_command"
     assert actions[0].canonical is not None and actions[0].canonical.shell_command is not None
     assert actions[0].canonical.shell_command.exit_code == 0
+
+
+def test_antigravity_detection_exclusions_and_discovery_dedup(tmp_path: Path) -> None:
+    # Excludes other harnesses (even with top-level thinking) and generic non-Antigravity logs.
+    assert (
+        looks_like_antigravity({"source": "SYSTEM", "level": "INFO", "message": "booted"}) is False
+    )
+    assert looks_like_antigravity({"thinking": False, "settings": {}}) is False
+    assert looks_like_antigravity({"step_index": "0", "foo": "bar"}) is False
+    assert looks_like_antigravity({"step_index": True, "foo": "bar"}) is False
+    assert (
+        looks_like_antigravity(
+            {
+                "sessionId": "cc-1",
+                "type": "assistant",
+                "thinking": "hi",
+                "message": {"role": "assistant", "content": "ok"},
+            }
+        )
+        is False
+    )
+    assert (
+        looks_like_antigravity(
+            {"role": "assistant", "thinking": "hi", "message": {"content": "ok"}}
+        )
+        is False
+    )
+    assert looks_like_antigravity({"schema_version": "ATIF-v1.6", "steps": []}) is False
+    assert looks_like_antigravity({"resourceSpans": []}) is False
+    # detect_mapper does not misclassify Claude/Cursor logs with a "thinking" field as antigravity.
+    cursor_with_thinking = json.dumps(
+        {"role": "assistant", "thinking": "x", "message": {"content": "hi"}}
+    )
+    assert adapters.detect_mapper(cursor_with_thinking) == "cursor"
+    claude_with_thinking = json.dumps(
+        {
+            "sessionId": "cc-1",
+            "type": "assistant",
+            "thinking": "x",
+            "message": {"role": "assistant", "content": "hi"},
+        }
+    )
+    assert adapters.detect_mapper(claude_with_thinking) == "claude-code"
+
+    # discover_sessions deduplicates transcript_full vs transcript for root=brain/ and agent=None.
+    uid = "11111111-2222-4333-8444-555555555555"
+    logs_dir = tmp_path / "brain" / uid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    ag_line = json.dumps(
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-10-10T12:00:00Z",
+            "content": "hi",
+        }
+    )
+    full_p = logs_dir / "transcript_full.jsonl"
+    short_p = logs_dir / "transcript.jsonl"
+    full_p.write_text(ag_line + "\n", encoding="utf-8")
+    short_p.write_text(ag_line + "\n", encoding="utf-8")
+    assert [s.path for s in adapters.discover_sessions(roots=(tmp_path,))] == [full_p]
+    assert [
+        s.path for s in adapters.discover_sessions("antigravity", roots=(tmp_path / "brain",))
+    ] == [full_p]
+
+
+def test_antigravity_duplicate_ids_late_responses_time_clamp_errors_and_backfill() -> None:
+    # Duplicate call IDs across turns, whitespace-only ID, late duplicate response, and time clamp.
+    records: list[dict[str, Any]] = [
+        # Leading record omits created_at -> backfilled from record 1's historical timestamp.
+        {"step_index": 0, "type": "USER_INPUT", "content": "Run checks"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-06-01T10:00:10Z",
+            "model": "gemini-4-neon",
+            "tool_calls": [
+                {"id": "call_1", "name": "run_command", "arguments": {"command": "echo 1"}},
+                {"id": "   ", "name": "run_command", "arguments": {"command": "echo ws"}},
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "TOOL_RESPONSE",
+            "created_at": "2026-06-01T10:00:05Z",
+            "tool_call_id": "call_1",
+            "content": (
+                "Created At: 2026-06-01T10:00:20Z\n"
+                "Completed At: not-a-timestamp\n"
+                "The command exited with code 0\nfirst"
+            ),
+        },
+        {
+            "step_index": 3,
+            "type": "TOOL_RESPONSE",
+            "created_at": "2026-06-01T10:00:25Z",
+            "tool_call_id": "call_1",
+            "content": "late duplicate update",
+        },
+        {
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-06-01T10:00:30Z",
+            "tool_calls": [
+                {"id": "call_1", "name": "view_file", "arguments": {"path": "README.md"}}
+            ],
+        },
+        {
+            "step_index": 5,
+            "type": "TOOL_RESPONSE",
+            "created_at": "2026-06-01T10:00:25Z",
+            "tool_call_id": "call_1",
+            "content": "# README",
+        },
+        # Two orphan responses sharing a tool_call_id.
+        {
+            "step_index": 6,
+            "type": "TOOL_RESPONSE",
+            "created_at": "2026-06-01T10:00:35Z",
+            "tool_call_id": "orph_dup",
+            "content": (
+                "Created At: 2026-06-01T10:00:40Z\nCompleted At: 2026-06-01T10:00:32Z\npart1"
+            ),
+        },
+        {
+            "step_index": 7,
+            "type": "TOOL_RESPONSE",
+            "created_at": "2026-06-01T10:00:41Z",
+            "tool_call_id": "orph_dup",
+            "content": "part2",
+        },
+        # System step with dict error (not Python repr) and empty ERROR_MESSAGE.
+        {
+            "step_index": 8,
+            "type": "ERROR_MESSAGE",
+            "created_at": "2026-06-01T10:00:42Z",
+            "error": {"message": "rate limited", "code": 429},
+        },
+        {
+            "step_index": 9,
+            "type": "ERROR_MESSAGE",
+            "created_at": "2026-06-01T10:00:43Z",
+            "content": "",
+        },
+    ]
+    evs = translate_antigravity_to_atif_events(records, session_id="ag-hard")
+    validate_events_strict(evs)
+    # Leading :init and user step backfilled to record 1's historical timestamp.
+    assert evs[0]["event"]["timestamp"] == "2026-06-01T10:00:10Z"
+    assert evs[1]["event"]["timestamp"] == "2026-06-01T10:00:10Z"
+    # Inline model appearing first on PLANNER_RESPONSE emitted a streaming trajectory patch.
+    model_patches = [
+        e
+        for e in evs
+        if not str(e["event"]["event_id"]).endswith((":init", ":finalize"))
+        and (e["event"].get("trajectory") or {}).get("agent", {}).get("model", {}).get("name")
+        == "gemini-4-neon"
+    ]
+    assert len(model_patches) == 1
+
+    doc = translate_antigravity(records, session_id="ag-hard")
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    assert isinstance(
+        translate_antigravity(records, session_id="ag-hard", bundle=False), TrajectoryWithSteps
+    )
+    validate_trajectories_document_strict(doc)
+
+    acts_by_id = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
+    assert "call_1" in acts_by_id and "call_1#2" in acts_by_id
+    # Late duplicate did not clobber original tool name.
+    assert acts_by_id["call_1"].name == "run_command"
+    assert acts_by_id["call_1#2"].name == "view_file"
+    # Clamped end_time >= start_time on both matched and orphan actions.
+    assert acts_by_id["call_1"].end_time == "2026-06-01T10:00:25Z"
+    assert acts_by_id["call_1#2"].end_time == "2026-06-01T10:00:30Z"
+    assert acts_by_id["orph_dup"].start_time == "2026-06-01T10:00:40Z"
+    assert acts_by_id["orph_dup"].end_time == "2026-06-01T10:00:41Z"
+
+    sys_steps = [s for s in doc.trajectories[0].steps if s.source == "system"]
+    assert sys_steps[0].error is not None and sys_steps[0].error.message == "rate limited"
+    assert sys_steps[1].stop_reason == "errored" and sys_steps[1].error is None

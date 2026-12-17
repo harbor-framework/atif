@@ -82,6 +82,14 @@ def build_checkpoint_step(
     return step_obj
 
 
+def _extract_error_text(raw_err: Any) -> str:
+    if isinstance(raw_err, Mapping):
+        return str(
+            raw_err.get("message") or raw_err.get("error") or json.dumps(dict(raw_err))
+        ).strip()
+    return str(raw_err or "").strip()
+
+
 def build_system_step(
     ts: str,
     entry: Mapping[str, Any],
@@ -91,12 +99,12 @@ def build_system_step(
     retried_system_error: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Builds a `system` step payload and returns `(sys_step, is_unretried_error)`."""
+    err_msg = _extract_error_text(entry.get("error"))
     is_err = (
         step_type == "ERROR_MESSAGE"
         or str(entry.get("status") or "").upper() == "ERROR"
-        or bool(entry.get("error"))
+        or bool(err_msg)
     )
-    err_msg = str(entry.get("error") or "").strip()
     sys_step: dict[str, Any] = {
         "source": "system",
         "start_time": ts,
@@ -108,7 +116,9 @@ def build_system_step(
     unretried_err = False
     if is_err:
         sys_step["stop_reason"] = "errored"
-        sys_step["error"] = {"message": err_msg or body_text}
+        effective_err = err_msg or body_text
+        if effective_err:
+            sys_step["error"] = {"message": effective_err}
         if retried_system_error:
             sys_step["extensions"] = {"com.google.antigravity.step": {"retried": True}}
         else:
@@ -123,6 +133,9 @@ def build_planner_actions(
     ts: str,
     tool_calls_raw: Any,
     cwd: str = "",
+    seen_action_ids: set[str] | None = None,
+    resolved_action_ids: dict[str, str] | None = None,
+    action_start_times: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Builds content parts, ATIF actions, and pending-action records for planner tool calls."""
     content_parts: list[dict[str, Any]] = []
@@ -145,7 +158,20 @@ def build_planner_actions(
         if raw_targs is None and func_map is not None:
             raw_targs = func_map.get("arguments")
         targs = normalize_tool_args(raw_targs if raw_targs is not None else {})
-        aid = str(tc.get("id") or tc.get("call_id") or f"{trajectory_id}:tc:{idx}:{tc_idx}")
+        raw_explicit = str(tc.get("id") or "").strip() or str(tc.get("call_id") or "").strip()
+        base_aid = raw_explicit or f"{trajectory_id}:tc:{idx}:{tc_idx}"
+        aid = base_aid
+        if seen_action_ids is not None:
+            if aid in seen_action_ids:
+                suffix = 2
+                while f"{base_aid}#{suffix}" in seen_action_ids:
+                    suffix += 1
+                aid = f"{base_aid}#{suffix}"
+            seen_action_ids.add(aid)
+        if resolved_action_ids is not None and raw_explicit:
+            resolved_action_ids[raw_explicit] = aid
+        if action_start_times is not None:
+            action_start_times[aid] = ts
         content_parts.append({"action_id": aid})
         act_obj: dict[str, Any] = {
             "action_id": aid,
@@ -186,6 +212,8 @@ def build_planner_actions(
             pending.append(
                 {
                     "action_id": aid,
+                    "raw_call_id": raw_explicit,
+                    "start_time": ts,
                     "name": tname,
                     "is_shell": bool(canon and "shell_command" in canon),
                     "is_skill_script": bool(canon and "skill_script" in canon),
@@ -226,12 +254,7 @@ def build_planner_step_payload(
     is_last_agent_turn: bool = False,
 ) -> dict[str, Any]:
     """Builds the ATIF `agent` step payload for a planner/model response."""
-    raw_err = entry.get("error")
-    err_text = (
-        str(raw_err.get("message") or raw_err.get("error") or json.dumps(dict(raw_err))).strip()
-        if isinstance(raw_err, Mapping)
-        else str(raw_err or "").strip()
-    )
+    err_text = _extract_error_text(entry.get("error"))
     is_err = str(entry.get("status") or "").upper() == "ERROR" or bool(err_text)
     stripped_content = content_text.strip()
     if (
@@ -280,6 +303,9 @@ def build_planner_turn(
     cwd: str = "",
     credited_calls: set[int] | None = None,
     is_last_agent_turn: bool = False,
+    seen_action_ids: set[str] | None = None,
+    resolved_action_ids: dict[str, str] | None = None,
+    action_start_times: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Assembles planner step payload, newly pending actions, and effective model name."""
     content_text = str(entry.get("content") or "")
@@ -292,7 +318,14 @@ def build_planner_turn(
         content_parts.append({"text": content_text})
     content_parts.extend(media_parts(entry))
     tc_parts, actions, pending = build_planner_actions(
-        idx=idx, trajectory_id=trajectory_id, ts=ts, tool_calls_raw=tool_calls_raw, cwd=cwd
+        idx=idx,
+        trajectory_id=trajectory_id,
+        ts=ts,
+        tool_calls_raw=tool_calls_raw,
+        cwd=cwd,
+        seen_action_ids=seen_action_ids,
+        resolved_action_ids=resolved_action_ids,
+        action_start_times=action_start_times,
     )
     content_parts.extend(tc_parts)
     matched_call, metrics = resolve_step_metrics(entry, call_by_step_idx, credited_calls)

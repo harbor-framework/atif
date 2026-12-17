@@ -26,7 +26,7 @@ import atif.adapters.antigravity.parser as ag_parser
 import atif.adapters.antigravity.steps as ag_steps
 import atif.adapters.antigravity.tool_actions as ag_tool_actions
 from atif.adapters._common import make_atif_event
-from atif.adapters._common._helpers import normalize_timestamp, utc_now_iso
+from atif.adapters._common._helpers import first_present, normalize_timestamp, utc_now_iso
 
 
 class AntigravityTranslator:
@@ -49,8 +49,13 @@ class AntigravityTranslator:
         self._saw_non_system_turn = False
         self._seq = 0
         self._ev_counter = 0
+        self._first_ts = ""
         self._last_ts = ""
+        self._empty_ts_events: list[dict[str, Any]] = []
         self._pending_actions: list[dict[str, Any]] = []
+        self._seen_action_ids: set[str] = set()
+        self._resolved_action_ids: dict[str, str] = {}
+        self._action_start_times: dict[str, str] = {}
         self._orphan_outputs: list[tuple[int, str, dict[str, Any], dict[str, Any], str]] = []
         self._task_action_ids: dict[str, tuple[str, str | bool]] = {}
         raw_gen_calls: Sequence[Any] = generator_calls or ()
@@ -72,6 +77,45 @@ class AntigravityTranslator:
         base = f"ag-{idx}" if idx is not None else f"ag-meta-{self._ev_counter}"
         return f"{base}{suffix}"
 
+    def _backfill_empty_ts(self, fill_ts: str) -> None:
+        for ev in self._empty_ts_events:
+            inner = ev["event"]
+            inner["timestamp"] = fill_ts
+            step = inner.get("step")
+            if isinstance(step, dict):
+                if "start_time" in step and not step["start_time"]:
+                    step["start_time"] = fill_ts
+                if "end_time" in step and not step["end_time"]:
+                    step["end_time"] = fill_ts
+                for s_act in step.get("actions") or ():
+                    if isinstance(s_act, dict):
+                        if "start_time" in s_act and not s_act["start_time"]:
+                            s_act["start_time"] = fill_ts
+                        if "end_time" in s_act and not s_act["end_time"]:
+                            s_act["end_time"] = fill_ts
+            act = inner.get("action")
+            if isinstance(act, dict):
+                if "start_time" in act and not act["start_time"]:
+                    act["start_time"] = fill_ts
+                if "end_time" in act and not act["end_time"]:
+                    act["end_time"] = fill_ts
+                if act.get("start_time") and act.get("end_time"):
+                    act["end_time"] = ag_tool_actions.clamp_end_time(
+                        str(act["start_time"]), str(act["end_time"])
+                    )
+        self._empty_ts_events.clear()
+        for pa in self._pending_actions:
+            if not pa.get("start_time"):
+                pa["start_time"] = fill_ts
+        for aid, st in list(self._action_start_times.items()):
+            if not st:
+                self._action_start_times[aid] = fill_ts
+        if self._orphan_outputs:
+            self._orphan_outputs = [
+                (o_idx, o_ts or fill_ts, o_entry, o_parsed, o_text)
+                for o_idx, o_ts, o_entry, o_parsed, o_text in self._orphan_outputs
+            ]
+
     def _emit(
         self,
         ts: str,
@@ -82,7 +126,7 @@ class AntigravityTranslator:
         action: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._seq += 1
-        return make_atif_event(
+        ev = make_atif_event(
             session_id=self.session_id,
             trajectory_id=self.trajectory_id,
             event_id=event_id or self._next_event_id(),
@@ -92,6 +136,9 @@ class AntigravityTranslator:
             step=step,
             action=action,
         )
+        if not ts:
+            self._empty_ts_events.append(ev)
+        return ev
 
     def _ensure_init(self, ts: str) -> list[dict[str, Any]]:
         if self._init_emitted:
@@ -147,6 +194,7 @@ class AntigravityTranslator:
                 ts,
                 self._task_action_ids,
                 action_id=self._next_event_id(idx, "-task"),
+                seen_action_ids=self._seen_action_ids,
             )
         parent_id = ag_events.detect_subagent_parent_id(
             idx, self._saw_non_system_turn, content_text, self.trajectory_id
@@ -185,6 +233,9 @@ class AntigravityTranslator:
                 o_ts, event_id=self._next_event_id(o_idx), action=act
             ),
             preceding_only=preceding_only,
+            seen_action_ids=self._seen_action_ids,
+            resolved_action_ids=self._resolved_action_ids,
+            action_start_times=self._action_start_times,
         )
 
     def _emit_planner(
@@ -205,6 +256,9 @@ class AntigravityTranslator:
             cwd=str(self._env_meta.get("cwd") or ""),
             credited_calls=self._credited_calls,
             is_last_agent_turn=is_last_agent_turn,
+            seen_action_ids=self._seen_action_ids,
+            resolved_action_ids=self._resolved_action_ids,
+            action_start_times=self._action_start_times,
         )
         has_body = bool(
             step_payload.get("stop_reason") == "errored"
@@ -247,8 +301,16 @@ class AntigravityTranslator:
         is_last_agent_turn: bool = False,
     ) -> list[dict[str, Any]]:
         """Translates one Antigravity transcript entry into ATIF-E events."""
-        ts = normalize_timestamp(entry.get("created_at"), fallback=utc_now_iso())
-        self._last_ts = ts
+        raw_created = entry.get("created_at")
+        norm_ts = normalize_timestamp(raw_created, fallback="") if raw_created is not None else ""
+        if norm_ts:
+            if not self._first_ts:
+                self._first_ts = norm_ts
+                self._backfill_empty_ts(norm_ts)
+            self._last_ts = norm_ts
+            ts = norm_ts
+        else:
+            ts = self._last_ts or self._first_ts
         step_type = str(entry.get("type") or "").upper()
         source_raw = str(entry.get("source") or "").upper()
         content_text = str(entry.get("content") or "")
@@ -263,11 +325,30 @@ class AntigravityTranslator:
             raw_agent = raw_agent.get("name") or raw_agent.get("id")
         if raw_agent and str(raw_agent).strip():
             self.agent_name = str(raw_agent).strip()
+        is_tool_out = ag_steps.is_tool_output_entry(
+            step_type, tool_calls_raw, thinking_text, content_text, bool(self._pending_actions)
+        )
+        is_non_planner = (
+            step_type
+            in (
+                "USER_INPUT",
+                "USER",
+                "CHECKPOINT",
+                "SYSTEM_MESSAGE",
+                "CONVERSATION_HISTORY",
+                "ERROR_MESSAGE",
+                "EPHEMERAL_MESSAGE",
+            )
+            or source_raw in ("USER_EXPLICIT", "SYSTEM", "SYSTEM_SDK")
+            or is_tool_out
+        )
         explicit_model = ag_events.resolve_step_model(entry, None)
         if explicit_model:
-            self.model = explicit_model
-            if step_type not in ("PLANNER_RESPONSE", "MODEL_RESPONSE", "ASSISTANT"):
+            if is_non_planner:
+                self.model = explicit_model
                 self._explicit_non_planner_model = explicit_model
+            elif not self._init_emitted:
+                self.model = explicit_model
         if step_type == "EPHEMERAL_MESSAGE" or source_raw == "SYSTEM_SDK":
             return []
 
@@ -288,12 +369,21 @@ class AntigravityTranslator:
             return self._emit_system(
                 idx, entry, ts, step_type, content_text, events, retried_system_error
             )
-        if ag_steps.is_tool_output_entry(
-            step_type, tool_calls_raw, thinking_text, content_text, bool(self._pending_actions)
-        ):
+        if is_tool_out:
             parsed_out = ag_parser.parse_tool_output(content_text)
-            matched = ag_events.match_pending_action(self._pending_actions, entry)
-            if matched is not None:
+            matched = ag_events.match_pending_action(
+                self._pending_actions,
+                entry,
+                seen_action_ids=self._seen_action_ids,
+                resolved_action_ids=self._resolved_action_ids,
+            )
+            resp_cid = str(first_present(entry, "call_id", "tool_call_id", "id") or "").strip()
+            is_known_late = (
+                matched is None
+                and bool(resp_cid)
+                and (resp_cid in self._seen_action_ids or resp_cid in self._resolved_action_ids)
+            )
+            if matched is not None or is_known_late:
                 action = ag_tool_actions.build_tool_output_action(
                     idx=idx,
                     trajectory_id=self.trajectory_id,
@@ -303,6 +393,9 @@ class AntigravityTranslator:
                     parsed_out=parsed_out,
                     matched=matched,
                     task_action_ids=self._task_action_ids,
+                    seen_action_ids=self._seen_action_ids,
+                    resolved_action_ids=self._resolved_action_ids,
+                    action_start_times=self._action_start_times,
                 )
                 events.append(self._emit(ts, event_id=self._next_event_id(idx), action=action))
             else:
@@ -314,7 +407,10 @@ class AntigravityTranslator:
         """Emits closing trajectory metadata, multi-model summary, and status patch."""
         if not self._init_emitted:
             return []
-        ts = self._last_ts or utc_now_iso()
+        ts = self._last_ts or self._first_ts or utc_now_iso()
+        if self._empty_ts_events or not self._first_ts:
+            self._backfill_empty_ts(ts)
+            self._last_ts = ts
         orphan_events = (
             self._flush_orphans(planner_idx=None, n_calls=0) if self._orphan_outputs else []
         )

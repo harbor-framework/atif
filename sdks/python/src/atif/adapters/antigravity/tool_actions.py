@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 from atif.adapters._common._helpers import first_present
@@ -68,6 +69,18 @@ def _attach_subagent_cids(
     act_update.setdefault("canonical", {})["subagent"] = single_sub
 
 
+def clamp_end_time(start_ts: str, end_ts: str) -> str:
+    """Clamp ``end_ts`` to ``>= start_ts`` when both RFC 3339 timestamps are non-empty."""
+    if not start_ts or not end_ts:
+        return end_ts
+    try:
+        dt_s = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
+        dt_e = datetime.fromisoformat(end_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return start_ts if end_ts < start_ts else end_ts
+    return start_ts if dt_e < dt_s else end_ts
+
+
 def build_tool_output_action(
     *,
     idx: int,
@@ -78,21 +91,55 @@ def build_tool_output_action(
     parsed_out: Mapping[str, Any],
     matched: Mapping[str, Any] | None,
     task_action_ids: dict[str, tuple[str, str | bool]] | None = None,
+    seen_action_ids: set[str] | None = None,
+    resolved_action_ids: Mapping[str, str] | None = None,
+    action_start_times: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Builds an ATIF action event payload for a matched or orphan tool response."""
     approval = build_approval_from_parsed(parsed_out)
     if matched is None:
-        orphan_id = str(
-            first_present(entry, "call_id", "tool_call_id", "id") or f"{trajectory_id}-orphan-{idx}"
+        raw_cid = str(first_present(entry, "call_id", "tool_call_id", "id") or "").strip()
+        resolved_id = (
+            resolved_action_ids.get(raw_cid, raw_cid)
+            if (raw_cid and resolved_action_ids is not None)
+            else raw_cid
         )
+        if resolved_id and seen_action_ids is not None and resolved_id in seen_action_ids:
+            prior_start = parsed_out["created_at"] or (
+                action_start_times.get(resolved_id, "") if action_start_times else ""
+            )
+            end_ts = clamp_end_time(prior_start, parsed_out["completed_at"] or ts)
+            late_update: dict[str, Any] = {
+                "action_id": resolved_id,
+                "errored": parsed_out["errored"],
+                "end_time": end_ts,
+            }
+            if parsed_out["created_at"]:
+                late_update["start_time"] = parsed_out["created_at"]
+                if action_start_times is not None:
+                    action_start_times[resolved_id] = parsed_out["created_at"]
+            if parsed_out["output"]:
+                late_update["output"] = [{"text": parsed_out["output"]}]
+            if parsed_out["errored"] and parsed_out["output"]:
+                late_update["error"] = {"message": str(parsed_out["output"])[:500]}
+            if approval is not None:
+                late_update["approval"] = approval
+            return late_update
+        orphan_id = resolved_id or f"{trajectory_id}-orphan-{idx}"
+        if seen_action_ids is not None:
+            seen_action_ids.add(orphan_id)
+        start_ts = parsed_out["created_at"] or ts
+        end_ts = clamp_end_time(start_ts, parsed_out["completed_at"] or ts)
+        if action_start_times is not None:
+            action_start_times[orphan_id] = start_ts
         action: dict[str, Any] = {
             "action_id": orphan_id,
             "type": "tool",
             "name": str(first_present(entry, "name", "tool_name") or "tool_output"),
             "errored": parsed_out["errored"],
             "output": [{"text": parsed_out["output"]}] if parsed_out["output"] else [],
-            "start_time": parsed_out["created_at"] or ts,
-            "end_time": parsed_out["completed_at"] or ts,
+            "start_time": start_ts,
+            "end_time": end_ts,
         }
         if parsed_out["errored"] and parsed_out["output"]:
             action["error"] = {"message": str(parsed_out["output"])[:500]}
@@ -101,10 +148,14 @@ def build_tool_output_action(
         return action
 
     aid = matched["action_id"]
+    eff_start = parsed_out["created_at"] or str(matched.get("start_time") or "")
+    end_ts = clamp_end_time(eff_start, parsed_out["completed_at"] or ts)
+    if action_start_times is not None and eff_start:
+        action_start_times[str(aid)] = eff_start
     act_update: dict[str, Any] = {
         "action_id": aid,
         "errored": parsed_out["errored"],
-        "end_time": parsed_out["completed_at"] or ts,
+        "end_time": end_ts,
     }
     if approval is not None:
         act_update["approval"] = approval
@@ -140,6 +191,7 @@ def build_task_finished_update(
     task_action_ids: dict[str, tuple[str, str | bool]],
     *,
     action_id: str = "",
+    seen_action_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Builds a separate completion ``Action`` correlated by ``task_id`` for a detached task."""
     finished = parse_task_finished(content_text)
@@ -153,6 +205,13 @@ def build_task_finished_update(
     else:
         errored = bool(parsed["errored"])
     completion_aid = action_id or f"{launch_aid}:done:{task_id}"
+    if seen_action_ids is not None:
+        if completion_aid in seen_action_ids:
+            suffix = 2
+            while f"{completion_aid}#{suffix}" in seen_action_ids:
+                suffix += 1
+            completion_aid = f"{completion_aid}#{suffix}"
+        seen_action_ids.add(completion_aid)
     action: dict[str, Any] = {
         "action_id": completion_aid,
         "type": "tool",
@@ -207,6 +266,9 @@ def flush_orphan_outputs(
     n_calls: int,
     emit_action: Callable[[int, str, dict[str, Any]], dict[str, Any]],
     preceding_only: bool = False,
+    seen_action_ids: set[str] | None = None,
+    resolved_action_ids: Mapping[str, str] | None = None,
+    action_start_times: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Attaches held results to a just-declared planner call, or emits them as orphans."""
     out: list[dict[str, Any]] = []
@@ -215,7 +277,9 @@ def flush_orphan_outputs(
         o_sidx = o_entry.get("step_index")
         resp_cid = str(first_present(o_entry, "call_id", "tool_call_id", "id") or "").strip()
         cid_matches = bool(resp_cid) and any(
-            str(pa.get("action_id") or "") == resp_cid for pa in pending_actions
+            str(pa.get("action_id") or "") == resp_cid
+            or str(pa.get("raw_call_id") or "") == resp_cid
+            for pa in pending_actions
         )
         in_window = (
             isinstance(planner_idx, int)
@@ -234,6 +298,9 @@ def flush_orphan_outputs(
             parsed_out=o_parsed,
             matched=matched,
             task_action_ids=task_action_ids,
+            seen_action_ids=seen_action_ids,
+            resolved_action_ids=resolved_action_ids,
+            action_start_times=action_start_times,
         )
         out.append(emit_action(o_idx, o_ts, action))
     return out

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import atif.adapters.antigravity.companion as ag_companion
 import atif.adapters.antigravity.events as ag_events
@@ -26,6 +26,9 @@ import atif.adapters.antigravity.parser as ag_parser
 from atif.adapters._common import consolidate_events
 
 from .translator import AntigravityTranslator
+
+if TYPE_CHECKING:
+    from atif.v2 import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 
 def translate_antigravity_to_atif_events(
@@ -78,8 +81,12 @@ def translate_antigravity(
     lookup_companion_db: bool = False,
     bundle: bool = True,
     self_contained: bool = False,
-) -> dict[str, Any]:
-    """Translates Antigravity logs into an ATIF `TrajectoryBundle` or `Trajectory`."""
+) -> AtifTrajectoriesDocument | TrajectoryWithSteps:
+    """Translates Antigravity logs into a consolidated ATIF v2.0 document.
+
+    Returns an :class:`~atif.v2.AtifTrajectoriesDocument` when ``bundle=True``, or
+    a single :class:`~atif.v2.TrajectoryWithSteps` when ``bundle=False``.
+    """
     events = translate_antigravity_to_atif_events(
         raw_data,
         session_id=session_id,
