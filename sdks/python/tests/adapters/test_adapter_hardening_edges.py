@@ -29,7 +29,11 @@ import atif
 from atif import Finding, adapters, consolidate
 from atif.adapters._common import canonicalize_action, consolidate_events
 from atif.adapters._common._helpers import parse_codex_apply_patch
-from atif.adapters._common.canonical_skill_helpers import canon_resource_discovery
+from atif.adapters._common.canonical_skill_helpers import (
+    canon_resource_discovery,
+    extract_otel_skill_slug,
+    extract_prefixed_skill_tool,
+)
 from atif.adapters.claude_code import looks_like_claude_code, translate_claude_code
 from atif.adapters.claude_code.events import build_compact_boundary_step
 from atif.adapters.codex import translate_codex, translate_codex_to_atif_events
@@ -502,3 +506,94 @@ def test_apply_patch_end_markers_diff_counts_nan_and_chat_empty_output() -> None
     assert isinstance(translate_claude_code(cc_line, bundle=True), AtifTrajectoriesDocument)
     assert isinstance(translate_claude_code(cc_line, bundle=False), TrajectoryWithSteps)
     assert isinstance(atif.adapters.convert(cc_line), AtifTrajectoriesDocument)
+
+
+def test_codex_displaced_action_update_does_not_taint_later_turn_and_branch_ts() -> None:
+    rb1_ts = "2026-10-10T11:00:03Z"
+    late_out_ts = "2026-10-10T11:00:04Z"
+    records: list[dict[str, Any]] = [
+        {"timestamp": "2026-10-10T11:00:00Z", "type": "session_meta", "payload": {"id": "cx-rb"}},
+        {
+            "timestamp": "2026-10-10T11:00:01Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": "turn 1"},
+        },
+        {
+            "timestamp": "2026-10-10T11:00:02Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "read_file",
+                "arguments": '{"path": "a.py"}',
+            },
+        },
+        {
+            "timestamp": rb1_ts,
+            "type": "event_msg",
+            "payload": {"type": "thread_rolled_back", "num_turns": 1},
+        },
+        {
+            "timestamp": late_out_ts,
+            "type": "response_item",
+            "payload": {"type": "function_call_output", "call_id": "c1", "output": "late-res"},
+        },
+        {
+            "timestamp": "2026-10-10T11:00:05Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": "turn 2"},
+        },
+        {
+            "timestamp": "2026-10-10T11:00:06Z",
+            "type": "event_msg",
+            "payload": {"type": "thread_rolled_back", "num_turns": 1},
+        },
+        {
+            "timestamp": "2026-10-10T11:00:07Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": "turn 3"},
+        },
+    ]
+    evs = translate_codex_to_atif_events(records)
+    for ev in evs:
+        EventRecord.model_validate(ev)
+    standalone_branch = next(e for e in evs if "branch" in e["event"] and "step" not in e["event"])
+    assert standalone_branch["event"]["timestamp"] == rb1_ts
+
+    doc = AtifTrajectoriesDocument.model_validate(translate_codex(records))
+    trunk = doc.trajectories[0]
+    assert [s.message_text for s in trunk.steps] == ["turn 3"]
+    assert [a.action_id for s in trunk.steps for a in (s.actions or [])] == []
+
+
+def test_clean_skill_slug_rejects_dot_segments_and_parses_skill_dir() -> None:
+    assert extract_otel_skill_slug({"gen_ai.skill.name": "./SKILL.md"}) is None
+    assert extract_prefixed_skill_tool("skill:../SKILL.md") is None
+    assert extract_otel_skill_slug({"gen_ai.skill.name": ".."}) is None
+    assert extract_otel_skill_slug({"gen_ai.skill.name": "skills/deploy/SKILL.md"}) == "deploy"
+    ref_canon = canonicalize_action(
+        "read_skill_reference",
+        {"skill": "./SKILL.md", "path": "skills/deploy/references/guide.md"},
+    )
+    assert ref_canon == {
+        "type": "skill_reference",
+        "skill_reference": {"skill_name": "deploy", "path": "skills/deploy/references/guide.md"},
+    }
+    act_canon = canonicalize_action(
+        "load_skill",
+        {"path": "./SKILL.md"},
+        extra_attrs={"gen_ai.skill.name": "deploy"},
+    )
+    assert act_canon == {"type": "skill_activate", "skill_activate": {"skill_name": "deploy"}}
+    assert canonicalize_action(
+        "read_skill_reference",
+        {"skill": "skills", "path": "skills/deploy/references/guide.md"},
+    ) == {
+        "type": "skill_reference",
+        "skill_reference": {"skill_name": "deploy", "path": "skills/deploy/references/guide.md"},
+    }
+    assert canonicalize_action(
+        "load_skill",
+        {"path": "."},
+        extra_attrs={"gen_ai.skill.name": "deploy"},
+    ) == {"type": "skill_activate", "skill_activate": {"skill_name": "deploy"}}
