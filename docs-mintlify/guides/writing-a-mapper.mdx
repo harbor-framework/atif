@@ -1,0 +1,183 @@
+---
+title: "Write a Mapper"
+sidebarTitle: "Write a Mapper"
+description: "Convert native agent harness logs into streaming ATIF v2.0 events using a plugin entry point or an in-repo Python adapter."
+---
+
+A mapper turns native agent harness logs into ATIF v2.0 event records (`.atif-e.jsonl`). The `atif` SDK handles consolidation into `.atif.jsonl`, hydration of derived fields, validation, and optional downgrade to v1.x, so mappers only target ATIF v2.0 events.
+
+## Built-in Mappers
+
+Install `atif[adapters]` (or `atif[all]` to include the `atif` CLI and Pydantic models). Today the Python SDK ships three zero-dependency mappers under `sdks/python/src/atif/adapters/`:
+
+| Name | Harness | Default local log roots |
+| :--- | :--- | :--- |
+| `claude-code` | Claude Code | `~/.claude`, `~/.config/claude` |
+| `codex` | Codex CLI | `~/.codex` |
+| `cursor` | Cursor | `~/.cursor` |
+
+Because mappers return plain Python `dict`s, `atif.adapters.convert_to_events()` runs with zero third-party dependencies. Calling `atif.adapters.convert()` or the `atif convert` CLI consolidates events lazily through `atif[pydantic]`.
+
+## Ship as a Plugin (Recommended)
+
+You do not need to add your harness to `harbor-framework/atif`. Register an entry point in the `atif.mappers` group and both `atif.adapters` and the `atif` CLI discover it automatically once your package is installed.
+
+### Option A: Minimal `convert` callable
+
+```toml
+# pyproject.toml
+[project.entry-points."atif.mappers"]
+terminus-2 = "my_pkg.atif_mapper:convert"
+```
+
+```python
+# my_pkg/atif_mapper.py
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+def convert(
+    raw_data: str | bytes,
+    *,
+    session_id: str = "",
+    trajectory_id: str = "",
+    filename: str = "",
+    model: str = "",
+    agent_version: str = "",
+) -> list[dict[str, Any]]:
+    text = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, bytes) else raw_data
+    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    tid = trajectory_id or session_id or "traj-1"
+    events: list[dict[str, Any]] = [
+        {
+            "type": "event",
+            "trajectory_id": tid,
+            "event": {
+                "event_id": "e1",
+                "timestamp": "2026-10-30T12:00:00Z",
+                "trajectory": {"agent": {"name": "terminus-2"}},
+            },
+        }
+    ]
+    for idx, rec in enumerate(records, start=2):
+        events.append(
+            {
+                "type": "event",
+                "trajectory_id": tid,
+                "event": {
+                    "event_id": f"e{idx}",
+                    "timestamp": rec["timestamp"],
+                    "step": {
+                        "source": rec["role"],
+                        "content": [{"text": rec["text"]}],
+                        "start_time": rec["timestamp"],
+                        "end_time": rec["timestamp"],
+                    },
+                },
+            }
+        )
+    return events
+```
+
+All keyword arguments are optional: `atif.adapters` inspects the function signature, passes only the parameters it accepts, and applies caller-supplied `model` and `agent_version` hints to the first trajectory event when omitted.
+
+### Option B: Full `Mapper` protocol
+
+Implement `atif.adapters.Mapper` (and expose an instance or zero-arg class in the entry point) when you want automatic format detection, custom `log_roots`, and descriptive metadata in `atif agents`:
+
+```python
+from typing import Any
+
+from atif.adapters import MapperInfo
+
+
+class MyAgentMapper:
+    info = MapperInfo(
+        name="my-agent",
+        label="My Agent",
+        version="0.1.0",
+        log_roots=("~/.my-agent/sessions",),
+        description="My Agent JSONL session logs.",
+    )
+
+    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+        text = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, bytes) else raw_data
+        return '"my_agent_version"' in text[:2048]
+
+    def convert(self, raw_data: str | bytes, **kwargs) -> list[dict[str, Any]]:
+        ...
+```
+
+Agent names are normalized to lowercase hyphen-separated form (`my_agent` resolves to `my-agent`).
+
+## Required ATIF v2.0 Invariants
+
+- **Emit only `EventRecord` rows:** Each returned dict must have `"type": "event"`, `"trajectory_id"`, and `"event"` containing `"event_id"`, an RFC 3339 timestamp with explicit offset (prefer UTC trailing `Z`), and one payload key (`"session"`, `"trajectory"`, `"step"`, or `"action"`). Do not emit a `"meta"` row (`atif.EventWriter` writes it) and do not hardcode `schema_version`.
+- **Keep base runtime dependency-free:** Return plain dicts and avoid importing `pydantic` at module import time (required for in-repo mappers).
+- **Use inclusive token counts:** `input_tokens` includes `cache_read_tokens` and `cache_write_tokens`; `output_tokens` includes `reasoning_tokens`. If a native log emits exclusive counts, sum them when building `StepMetrics`.
+- **Keep late `metrics` and `stop_reason` patches minimal (R9):** When token usage or completion arrives after a tool result, emit a step patch containing **only** `"source": "agent"` plus `"metrics"` and/or `"stop_reason"`. Adding `"model"`, `"start_time"`, or `"end_time"` prevents consolidation rule R9 from attaching the patch to the preceding agent step and opens a new step instead.
+- **Pair tool outputs to the original `action_id`:** Emit the same `action_id` on the tool invocation and its completion patch (even for legacy formats where the adapter generates synthetic IDs like `call-1`). Preserve failures with `"errored": true` and `"error": {"message": "..."}` rather than synthesizing `"ok"`.
+- **Match canonical action schemas strictly:** Every `Action.canonical` variant is checked against `spec/v2.0/schema/canonical-actions.schema.json`. Include all required non-empty fields (for example, both `skill_name` and `script_name` on `skill_script`) and omit unsupported fields (for example, `exit_code` on `skill_script`, which is not in `CanonicalSkillScriptProps`).
+- **Namespace custom extensions:** Use reverse-DNS keys (such as `"com.example.my-agent"`) inside `event.trajectory.extensions`, `event.step.extensions`, or `event.action.extensions`. Avoid `event.extensions` for persistent data because envelope-level extensions are transport-only and dropped during consolidation.
+
+## Test and Validate
+
+Verify both the raw `.atif-e.jsonl` event stream and the consolidated `.atif.jsonl` output with `atif.validate()`:
+
+```python
+from pathlib import Path
+import atif
+from atif import adapters
+from atif.findings import Severity
+
+fixture = Path("tests/fixtures/minimal.jsonl")
+events = adapters.convert_to_events(fixture, agent="terminus-2")
+
+ev_path = Path("/tmp/run.atif-e.jsonl")
+with atif.EventWriter(ev_path, auto_seq=False) as writer:
+    for rec in events:
+        writer.write(rec)
+assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
+
+doc = adapters.convert(fixture, agent="terminus-2")
+traj_path = Path("/tmp/run.atif.jsonl")
+atif.dump(doc, traj_path)
+assert [f for f in atif.validate(traj_path) if f.severity == Severity.ERROR] == []
+```
+
+Or check interactively with the CLI:
+
+```bash
+atif agents
+atif convert session.jsonl --agent terminus-2 --events -o out.atif.jsonl
+atif validate --strict out.atif.jsonl
+atif inspect out.atif.jsonl
+```
+
+## Contributing an In-Repo Mapper
+
+For widely used harnesses that should ship inside `atif[adapters]`:
+
+1. Add a stdlib-only package under `sdks/python/src/atif/adapters/<name>/` (exporting `looks_like_<name>`, `translate_<name>_to_atif_events`, and an incremental `<Name>Translator` where applicable). Reuse shared canonical action helpers in `atif.adapters._common` instead of duplicating normalization logic.
+2. Add default log roots and symlink-safe scanning in `sdks/python/src/atif/adapters/discovery.py`.
+3. Register the lazy loader in `sdks/python/src/atif/adapters/__init__.py` and the entry point in `sdks/python/pyproject.toml` without adding dependencies to base `atif`.
+4. Add a minimal fixture under `sdks/python/tests/adapters/fixtures/<name>/minimal.jsonl` and add it to the parametrized round-trip, entry-point, and zero-dependency checks (`tests/adapters/test_mappers.py`, `tests/test_no_pydantic.py`, `tests/test_cli.py`).
+5. Run the Python SDK checks from `sdks/python/`:
+
+```bash
+uv sync --dev --extra pydantic
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync ty check
+uv run --no-sync pytest
+```
+
+## Related Reading
+
+- [Quickstart](/guides/quickstart): emit, consolidate, and validate ATIF v2.0 files
+- [SDKs & Tooling](/guides/sdks-and-tooling): Python SDK layers, Buf codegen, and conformance suite
+- [ATIF v2.0 Specification](/spec/v2.0): event envelope, consolidation rules, and extensions
+- [Canonical Actions](/spec/v2.0/references/canonical-actions): normalized tool action variants
+- [Harness Examples](/spec/v2.0/references/harness-examples): end-to-end sample trajectories
