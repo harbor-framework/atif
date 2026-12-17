@@ -95,8 +95,16 @@ class OtlpAtifTranslator:
             traces_by_id.setdefault(tid, []).append(sp)
 
         known_trajs: dict[str, TrajectoryState] = {}
-        for trace_id, trace_spans in traces_by_id.items():
-            translate_single_trace(
+        trace_session_ids: dict[str, str] = {}
+        ordered_traces = sorted(
+            traces_by_id.items(),
+            key=lambda item: (
+                min((sp.start_ns for sp in item[1] if sp.start_ns > 0), default=1 << 63),
+                item[0],
+            ),
+        )
+        for trace_id, trace_spans in ordered_traces:
+            trace_session_ids[trace_id] = translate_single_trace(
                 trace_id=trace_id,
                 trace_spans=trace_spans,
                 known_trajs=known_trajs,
@@ -114,6 +122,7 @@ class OtlpAtifTranslator:
                 next_event_id=next_event_id,
                 session_id_override=session_id_override,
                 agent_name_override=agent_name_override,
+                initial_trace_sessions=trace_session_ids,
             )
         return _fill_missing_action_names(events)
 

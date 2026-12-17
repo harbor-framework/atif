@@ -26,6 +26,7 @@ import pytest
 from atif import Finding, adapters, consolidate
 from atif.adapters.otel import (
     OtlpBuffer,
+    consolidate_otlp_events_to_bundles,
     looks_like_otel,
     translate_otel_to_atif_events,
 )
@@ -312,7 +313,7 @@ def test_fill_missing_action_names_scoped_by_trajectory() -> None:
                                 "spanId": "aaaaaaaaaaaaaaaa",
                                 "timeUnixNano": "1760000001000000000",
                                 "eventName": "gen_ai.tool.message",
-                                "attributes": [kv_str("gen_ai.conversation.id", "sess-shared")],
+                                "attributes": [kv_str("gen_ai.conversation.id", "sess-a")],
                                 "body": {
                                     "stringValue": json.dumps({"id": "call_1", "content": "ok-a"})
                                 },
@@ -322,7 +323,7 @@ def test_fill_missing_action_names_scoped_by_trajectory() -> None:
                                 "spanId": "bbbbbbbbbbbbbbbb",
                                 "timeUnixNano": "1760000002000000000",
                                 "eventName": "gen_ai.tool.message",
-                                "attributes": [kv_str("gen_ai.conversation.id", "sess-shared")],
+                                "attributes": [kv_str("gen_ai.conversation.id", "sess-b")],
                                 "body": {
                                     "stringValue": json.dumps({"id": "call_1", "content": "ok-b"})
                                 },
@@ -342,8 +343,8 @@ def test_fill_missing_action_names_scoped_by_trajectory() -> None:
     action_events = [ev for ev in events if ev.get("type") == "event" and "action" in ev["event"]]
     assert len(action_events) == 2
     assert {ev["trajectory_id"]: ev["event"]["action"]["name"] for ev in action_events} == {
-        trace_a: "tool",
-        trace_b: "tool",
+        "sess-a": "tool",
+        "sess-b": "tool",
     }
 
     findings: list[Finding] = []
@@ -385,3 +386,329 @@ def test_fill_missing_action_names_scoped_by_trajectory() -> None:
     assert patched[0]["event"]["action"]["name"] == "tool_output"
     assert "name" not in patched[1]["event"]["action"]
     assert patched[2]["event"]["action"]["name"] == "tool_output"
+
+
+def test_multitrace_session_merges_into_single_trajectory_in_order() -> None:
+    """Multiple OTel traces sharing a conversation ID fold into one root trajectory."""
+    t1 = "11111111111111111111111111111111"
+    t2 = "22222222222222222222222222222222"
+    t_solo = "33333333333333333333333333333333"
+
+    def _turn_spans(
+        tid: str,
+        sid: str | None,
+        base_ns: int,
+        user_text: str,
+        reply_text: str,
+        suffix: str,
+        *,
+        fail: bool = False,
+    ) -> list[dict[str, Any]]:
+        conv = [kv_str("gen_ai.conversation.id", sid)] if sid else []
+        ag_span: dict[str, Any] = {
+            "traceId": tid,
+            "spanId": f"{suffix}000000000000001",
+            "name": "invoke_agent helper",
+            "startTimeUnixNano": str(base_ns),
+            "endTimeUnixNano": str(base_ns + 5_000_000_000),
+            "attributes": [kv_str("gen_ai.operation.name", "invoke_agent"), *conv],
+        }
+        if fail:
+            ag_span["status"] = {"code": 2, "message": "turn 2 failed"}
+        llm_span: dict[str, Any] = {
+            "traceId": tid,
+            "spanId": f"{suffix}000000000000002",
+            "parentSpanId": f"{suffix}000000000000001",
+            "name": "chat gemini-4-neon",
+            "startTimeUnixNano": str(base_ns + 1_000_000_000),
+            "endTimeUnixNano": str(base_ns + 2_000_000_000),
+            "attributes": [
+                kv_str("gen_ai.operation.name", "chat"),
+                kv_str("gen_ai.request.model", "gemini-4-neon"),
+                kv_str(
+                    "gen_ai.system_instructions",
+                    json.dumps([{"type": "text", "content": "Be brief."}]),
+                ),
+                kv_str(
+                    "gen_ai.input.messages",
+                    json.dumps(
+                        [{"role": "user", "parts": [{"type": "text", "content": user_text}]}]
+                    ),
+                ),
+                kv_str(
+                    "gen_ai.output.messages",
+                    json.dumps(
+                        [
+                            {
+                                "role": "assistant",
+                                "parts": [
+                                    {"type": "text", "content": reply_text},
+                                    {
+                                        "type": "tool_call",
+                                        "id": "call_1",
+                                        "name": "ping",
+                                        "arguments": {"n": suffix},
+                                    },
+                                ],
+                            }
+                        ]
+                    ),
+                ),
+                *conv,
+            ],
+        }
+        tool_span: dict[str, Any] = {
+            "traceId": tid,
+            "spanId": f"{suffix}000000000000003",
+            "parentSpanId": f"{suffix}000000000000001",
+            "name": "execute_tool ping",
+            "startTimeUnixNano": str(base_ns + 2_000_000_000),
+            "endTimeUnixNano": str(base_ns + 3_000_000_000),
+            "attributes": [
+                kv_str("gen_ai.operation.name", "execute_tool"),
+                kv_str("gen_ai.tool.name", "ping"),
+                kv_str("gen_ai.tool.call.id", "call_1"),
+                kv_str("gen_ai.tool.call.result", f"pong-{suffix}"),
+                *conv,
+            ],
+        }
+        return [ag_span, llm_span, tool_span]
+
+    # Submit turn 2 before turn 1 to verify chronological sorting across traces.
+    buf = OtlpBuffer()
+    buf.add_traces(
+        {
+            "resourceSpans": [
+                {
+                    "resource": {"attributes": [kv_str("service.name", "demo-svc")]},
+                    "scopeSpans": [
+                        {
+                            "scope": {"name": "demo"},
+                            "spans": [
+                                *_turn_spans(
+                                    t2,
+                                    "conv-multi",
+                                    1_760_000_020_000_000_000,
+                                    "second",
+                                    "r2",
+                                    "b",
+                                    fail=True,
+                                ),
+                                *_turn_spans(
+                                    t1, "conv-multi", 1_760_000_010_000_000_000, "first", "r1", "a"
+                                ),
+                                *_turn_spans(
+                                    t_solo, None, 1_760_000_030_000_000_000, "solo", "r3", "c"
+                                ),
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    # Standalone evaluation log with only traceId (no conversation ID) attaches to conv-multi.
+    buf.add_logs(
+        {
+            "resourceLogs": [
+                {
+                    "scopeLogs": [
+                        {
+                            "logRecords": [
+                                {
+                                    "traceId": t1,
+                                    "timeUnixNano": "1760000016000000000",
+                                    "eventName": "gen_ai.evaluation.result",
+                                    "attributes": [
+                                        kv_str("gen_ai.evaluation.name", "helpfulness"),
+                                        kv_int("gen_ai.evaluation.score.value", 1),
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    events = buf.flush()
+    validate_events_strict(events)
+    traj_events = [
+        e
+        for e in events
+        if e.get("type") == "event"
+        and e.get("trajectory_id") == "conv-multi"
+        and "trajectory" in e["event"]
+    ]
+    assert len(traj_events) == 2
+    assert "extensions" not in traj_events[1]["event"]["trajectory"]
+
+    eval_evs = [e for e in events if e.get("type") == "extension"]
+    assert len(eval_evs) == 1
+    assert eval_evs[0]["trajectory_id"] == "conv-multi"
+    assert eval_evs[0]["extension"]["namespace"] == "com.harborframework.otel.evaluations"
+
+    bundles = {
+        b["trajectories"][0]["trajectory_id"]: b for b in consolidate_otlp_events_to_bundles(events)
+    }
+    assert set(bundles) == {"conv-multi", t_solo}
+    for b in bundles.values():
+        validate_trajectories_document_strict(b)
+
+    multi = bundles["conv-multi"]["trajectories"][0]
+    traj = multi["trajectory"]
+    assert traj["status"] == "failed"
+    assert traj["error"]["message"] == "turn 2 failed"
+    otel_ext = traj["extensions"]["com.harborframework.otel"]
+    assert otel_ext["trace_id"] == t1
+    assert otel_ext["trace_ids"] == [t1, t2]
+    assert otel_ext["service_name"] == "demo-svc"
+
+    sys_steps = [s for s in multi["steps"] if s["source"] == "system"]
+    assert len(sys_steps) == 1
+    user_texts = [s["content"][0]["text"] for s in multi["steps"] if s["source"] == "user"]
+    assert user_texts == ["first", "second"]
+    agent_steps = [s for s in multi["steps"] if s["source"] == "agent"]
+    assert [s["extensions"]["com.harborframework.otel"]["trace_id"] for s in agent_steps] == [
+        t1,
+        t2,
+    ]
+    action_ids = [a["action_id"] for s in agent_steps for a in s.get("actions") or []]
+    assert len(action_ids) == 2 and len(set(action_ids)) == 2
+    assert [
+        (a["arguments"]["n"], a["output"][0]["text"]) for s in agent_steps for a in s["actions"]
+    ] == [
+        ("a", "pong-a"),
+        ("b", "pong-b"),
+    ]
+    assert all(a["environment_name"] == "demo-svc" for s in agent_steps for a in s["actions"])
+
+    solo_ext = bundles[t_solo]["trajectories"][0]["trajectory"]["extensions"][
+        "com.harborframework.otel"
+    ]
+    assert solo_ext["trace_id"] == t_solo
+    assert "trace_ids" not in solo_ext
+
+    # Sticky failed status & error (OK / cancelled / codeless second failure).
+    for suffix, t2_attrs, t2_status in (
+        ("ok", [], {"code": 1}),
+        ("cancel", [kv_str("gen_ai.response.finish_reason", "cancelled")], {}),
+        ("fail2", [], {"code": 2, "message": "t2 boom"}),
+    ):
+        sid = f"conv-sticky-{suffix}"
+        s1 = _turn_spans(t1, sid, 1_760_000_010_000_000_000, "u1", "a1", "a", fail=True)
+        s1[0]["status"] = {"code": 2, "message": "t1 boom"}
+        s1[0]["attributes"].append(kv_str("error.type", "InternalError"))
+        s2 = _turn_spans(t2, sid, 1_760_000_020_000_000_000, "u2", "a2", "b")
+        s2[0]["attributes"].extend(t2_attrs)
+        if t2_status:
+            s2[0]["status"] = t2_status
+        b = OtlpBuffer()
+        b.add_traces({"resourceSpans": [{"scopeSpans": [{"spans": [*s1, *s2]}]}]})
+        out = consolidate_otlp_events_to_bundles(b.flush())[0]["trajectories"][0]["trajectory"]
+        assert out["status"] == "failed"
+        assert out["error"]["message"] == "t1 boom"
+        assert out["error"]["code"] == "InternalError"
+
+    # Reused call_1 across traces paired with standalone gen_ai.tool.message logs.
+    s1 = _turn_spans(t1, "conv-call", 1_760_000_010_000_000_000, "u1", "a1", "a")[:2]
+    s2 = _turn_spans(t2, "conv-call", 1_760_000_020_000_000_000, "u2", "a2", "b")[:2]
+    cb = OtlpBuffer()
+    cb.add_traces({"resourceSpans": [{"scopeSpans": [{"spans": [*s1, *s2]}]}]})
+    cb.add_logs(
+        {
+            "resourceLogs": [
+                {
+                    "scopeLogs": [
+                        {
+                            "logRecords": [
+                                {
+                                    "traceId": t1,
+                                    "timeUnixNano": "1760000013000000000",
+                                    "eventName": "gen_ai.tool.message",
+                                    "attributes": [kv_str("gen_ai.tool.call.id", "call_1")],
+                                    "body": {"stringValue": "res-a"},
+                                },
+                                {
+                                    "traceId": t2,
+                                    "timeUnixNano": "1760000023000000000",
+                                    "eventName": "gen_ai.tool.message",
+                                    "attributes": [kv_str("gen_ai.tool.call.id", "call_1")],
+                                    "body": {"stringValue": "res-b"},
+                                },
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    c_steps = [
+        s
+        for s in consolidate_otlp_events_to_bundles(cb.flush())[0]["trajectories"][0]["steps"]
+        if s["source"] == "agent"
+    ]
+    assert [s["actions"][0]["output"][0]["text"] for s in c_steps] == ["res-a", "res-b"]
+
+    # Turn 2 prompt on invoke_agent survives and start_ns == 0 spans do not invert order.
+    p1 = _turn_spans(t1, "conv-prompt", 1_760_000_010_000_000_000, "u1", "a1", "a")[:2]
+    p2 = _turn_spans(t2, "conv-prompt", 1_760_000_020_000_000_000, "u2", "a2", "b")[:2]
+    for spans, prompt in ((p1, "turn 1"), (p2, "turn 2")):
+        spans[1]["attributes"] = [
+            a for a in spans[1]["attributes"] if a["key"] != "gen_ai.input.messages"
+        ]
+        spans[0]["attributes"].append(
+            kv_json(
+                "gen_ai.input.messages",
+                [{"role": "user", "parts": [{"type": "text", "content": prompt}]}],
+            )
+        )
+    zero = {
+        "traceId": t2,
+        "spanId": "f" * 16,
+        "name": "untimestamped",
+        "startTimeUnixNano": "0",
+        "endTimeUnixNano": "0",
+    }
+    pb = OtlpBuffer()
+    pb.add_traces({"resourceSpans": [{"scopeSpans": [{"spans": [*p2, zero, *p1]}]}]})
+    p_res = consolidate_otlp_events_to_bundles(pb.flush())[0]["trajectories"][0]
+    assert p_res["trajectory"]["extensions"]["com.harborframework.otel"]["trace_ids"] == [t1, t2]
+    assert [s["content"][0]["text"] for s in p_res["steps"] if s["source"] == "user"] == [
+        "turn 1",
+        "turn 2",
+    ]
+
+
+def test_log_session_id_override_not_clobbered_after_eval_log() -> None:
+    """`session_id_override` stays intact when a later log carries `gen_ai.conversation.id`."""
+    buf = OtlpBuffer()
+    buf.add_logs(
+        {
+            "resourceLogs": [
+                {
+                    "scopeLogs": [
+                        {
+                            "logRecords": [
+                                {
+                                    "traceId": "4" * 32,
+                                    "timeUnixNano": "1760000001000000000",
+                                    "eventName": "gen_ai.evaluation.result",
+                                    "attributes": [kv_str("gen_ai.evaluation.name", "ok")],
+                                },
+                                {
+                                    "traceId": "4" * 32,
+                                    "timeUnixNano": "1760000002000000000",
+                                    "eventName": "gen_ai.user.message",
+                                    "attributes": [kv_str("gen_ai.conversation.id", "inner-sess")],
+                                    "body": {"stringValue": "hello"},
+                                },
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    events = buf.flush(session_id_override="forced-sess")
+    assert events and all(e["session_id"] == "forced-sess" for e in events)

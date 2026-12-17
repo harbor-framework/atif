@@ -106,12 +106,33 @@ class TrajectoryState:
     session_id: str
     agent_name: str
     started: bool = False
+    env_name: str | None = None
     last_step_event_id: str | None = None
     seen_system_hash: str | None = None
     seen_msg_fingerprints: list[str] = field(default_factory=list)
     call_to_action_id: dict[str, str] = field(default_factory=dict)
+    trace_call_to_action_id: dict[tuple[str, str], str] = field(default_factory=dict)
     used_action_ids: set[str] = field(default_factory=set)
     completed_action_ids: set[str] = field(default_factory=set)
+    trace_ids: list[str] = field(default_factory=list)
+    trace_id_set: set[str] = field(default_factory=set)
+    otel_ext: dict[str, Any] | None = None
+    status: str | None = None
+    error: dict[str, Any] | None = None
+
+    def register_call_action(self, call_id: str, action_id: str, trace_id: str = "") -> None:
+        """Records a provider tool-call or span ID mapping both globally and per trace."""
+        self.call_to_action_id[call_id] = action_id
+        if trace_id:
+            self.trace_call_to_action_id[(trace_id, call_id)] = action_id
+
+    def resolve_call_action(self, call_id: str, trace_id: str = "") -> str | None:
+        """Resolves `call_id` within `trace_id` first, falling back to the trajectory-wide map."""
+        if not call_id:
+            return None
+        if trace_id and (scoped := self.trace_call_to_action_id.get((trace_id, call_id))):
+            return scoped
+        return self.call_to_action_id.get(call_id)
 
 
 def flatten_spans(req: Mapping[str, Any]) -> list[OtelSpan]:

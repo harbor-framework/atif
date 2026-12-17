@@ -28,6 +28,87 @@ from ..parse.semconv import build_agent_meta_from_spans, build_trajectory_status
 from ..parse.span_model import OtelSpan, TrajectoryState
 
 
+def _resolve_scope_status_fields(
+    scope_spans: Sequence[OtelSpan], gov_span: OtelSpan
+) -> dict[str, Any]:
+    status_span = next(
+        (
+            sp
+            for sp in scope_spans
+            if classify_span(sp) == SpanKind.AGENT and extract_span_error_info(sp)
+        ),
+        gov_span,
+    )
+    return build_trajectory_status_fields(status_span)
+
+
+def record_started_scope_state(
+    t_state: TrajectoryState,
+    *,
+    trace_id: str,
+    header_patch: Mapping[str, Any],
+    env_name: str | None = None,
+) -> None:
+    """Seeds incremental trajectory metadata after emitting the initial header patch."""
+    t_state.env_name = env_name
+    exts = header_patch.get("extensions")
+    raw_ext = exts.get(OTEL_EXT_NS) if isinstance(exts, Mapping) else None
+    t_state.otel_ext = raw_ext if isinstance(raw_ext, dict) else None
+    t_state.trace_ids = [trace_id] if trace_id else []
+    t_state.trace_id_set = {trace_id} if trace_id else set()
+    if header_patch.get("status") is not None:
+        t_state.status = str(header_patch["status"])
+    if isinstance(header_patch.get("error"), Mapping):
+        t_state.error = dict(header_patch["error"])
+
+
+def record_trace_id(t_state: TrajectoryState, trace_id: str) -> None:
+    """Appends an unseen `trace_id` and updates the initial header extension in place."""
+    if not trace_id or trace_id in t_state.trace_id_set:
+        return
+    t_state.trace_id_set.add(trace_id)
+    t_state.trace_ids.append(trace_id)
+    if t_state.otel_ext is not None:
+        t_state.otel_ext["trace_id"] = t_state.trace_ids[0]
+        if len(t_state.trace_ids) > 1:
+            t_state.otel_ext["trace_ids"] = t_state.trace_ids
+
+
+def build_scope_continuation_patch(
+    *,
+    t_state: TrajectoryState,
+    trace_id: str,
+    gov_span: OtelSpan,
+    scope_spans: Sequence[OtelSpan],
+) -> dict[str, Any] | None:
+    """Updates `trace_ids` in place and returns a patch when status or error changes."""
+    record_trace_id(t_state, trace_id)
+    patch: dict[str, Any] = {}
+    status_fields = _resolve_scope_status_fields(scope_spans, gov_span)
+    new_status = status_fields.get("status")
+    new_error = status_fields.get("error")
+    if (
+        new_status is not None
+        and new_status != t_state.status
+        and t_state.status != "failed"
+        and (t_state.error is None or new_status in ("failed", "cancelled"))
+    ):
+        patch["status"] = new_status
+        t_state.status = new_status
+    if (
+        new_error is not None
+        and t_state.error is None
+        and t_state.status
+        in (
+            "failed",
+            "cancelled",
+        )
+    ):
+        patch["error"] = new_error
+        t_state.error = dict(new_error) if isinstance(new_error, Mapping) else None
+    return patch or None
+
+
 def build_scope_header_patch(  # noqa: PLR0913 - structured trajectory header builder
     *,
     trace_id: str,
@@ -64,15 +145,7 @@ def build_scope_header_patch(  # noqa: PLR0913 - structured trajectory header bu
     if envs:
         patch["environments"] = envs
         env_name = envs[0].get("name")
-    status_span = next(
-        (
-            sp
-            for sp in scope_spans
-            if classify_span(sp) == SpanKind.AGENT and extract_span_error_info(sp)
-        ),
-        gov_span,
-    )
-    patch.update(build_trajectory_status_fields(status_span))
+    patch.update(_resolve_scope_status_fields(scope_spans, gov_span))
 
     if scope_idx > 0:
         sc = scopes.scopes[scope_idx]

@@ -25,9 +25,13 @@ from atif.adapters._common.events import make_atif_event
 from .emit.emit_llm import emit_hop_step
 from .emit.emit_logs import is_native_atif_log
 from .emit.emit_scope_fallback import (
-    build_scope_header_patch,
     emit_modelless_or_tool_only_scope,
     emit_user_turn,
+)
+from .emit.emit_scope_header import (
+    build_scope_continuation_patch,
+    build_scope_header_patch,
+    record_started_scope_state,
 )
 from .graph.compaction import collect_scope_compactions
 from .graph.descendant_errors import find_llm_hop_descendant_error
@@ -114,10 +118,11 @@ def translate_single_trace(
     next_event_id: Callable[[str], str],
     session_id_override: str | None,
     agent_name_override: str | None,
-) -> None:
-    """Translates all spans belonging to a single OTel `trace_id` into ATIF-E records."""
+) -> str:
+    """Translates spans for one OTel `trace_id` into ATIF-E records and returns its `session_id`."""
     sorted_spans = sorted(trace_spans, key=lambda s: (s.start_ns, s.end_ns, s.span_id))
     session_id = session_id_override or resolve_session_id(sorted_spans, trace_id)
+    root_traj_id = session_id
     span_by_id = {sp.span_id: sp for sp in sorted_spans if sp.span_id}
     scopes = ScopeMap.build(sorted_spans, span_by_id)
     hops = collect_hops(sorted_spans, span_by_id, scopes)
@@ -128,12 +133,12 @@ def translate_single_trace(
         pid = sp.parent_span_id if sp.parent_span_id in span_by_id else ""
         children_map.setdefault(pid, []).append(sp)
     span_traj_map = {
-        sp.span_id: scopes.trajectory_id(trace_id, scopes.of(sp.span_id))
+        sp.span_id: scopes.trajectory_id(root_traj_id, scopes.of(sp.span_id))
         for sp in sorted_spans
         if sp.span_id
     }
     suppressed_mcp_ids, lifted_mcp_by_span_id = suppress_gateway_mcp_spans(
-        sorted_spans, children_map, span_traj_map, trace_id
+        sorted_spans, children_map, span_traj_map, root_traj_id
     )
     all_tools = [t for t in all_tools if t.span_id not in suppressed_mcp_ids]
     nested_tools_by_parent = index_nested_tools(sorted_spans, span_by_id)
@@ -155,7 +160,7 @@ def translate_single_trace(
         scope_spans = spans_by_scope.get(idx)
         if not scope_spans:
             continue
-        traj_id = scopes.trajectory_id(trace_id, idx)
+        traj_id = scopes.trajectory_id(root_traj_id, idx)
         hop_ids = hop_ids_by_scope.get(idx, [])
         scope_tools = tools_by_scope.get(idx, [])
         unpaired = scopes.unpaired_children(idx)
@@ -179,9 +184,10 @@ def translate_single_trace(
 
         cwd = resolve_cwd(gov_span.attrs, gov_span.resource_attrs)
         header_patch: dict[str, Any] | None = None
-        env_name: str | None = None
+        env_name: str | None = t_state.env_name
+        already_started = t_state.started
         scope_out: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
-        if not t_state.started:
+        if not already_started:
             t_state.started = True
             header_patch, env_name = build_scope_header_patch(
                 trace_id=trace_id,
@@ -190,12 +196,15 @@ def translate_single_trace(
                 scope_spans=scope_spans,
                 scope_hops=[hops[hi] for hi in hop_ids],
                 scopes=scopes,
-                root_traj_id=trace_id,
+                root_traj_id=root_traj_id,
                 agent_name=agent_name,
                 known_trajs=known_trajs,
                 action_of_tool=action_of_tool,
                 cwd=cwd,
                 step_event_of_tool=step_event_of_tool,
+            )
+            record_started_scope_state(
+                t_state, trace_id=trace_id, header_patch=header_patch, env_name=env_name
             )
             scope_out.append(
                 (
@@ -209,9 +218,29 @@ def translate_single_trace(
                     ),
                 )
             )
+        elif (
+            cont_patch := build_scope_continuation_patch(
+                t_state=t_state,
+                trace_id=trace_id,
+                gov_span=gov_span,
+                scope_spans=scope_spans,
+            )
+        ) is not None:
+            scope_out.append(
+                (
+                    (-1, 0, 0),
+                    make_atif_event(
+                        session_id=session_id,
+                        trajectory_id=traj_id,
+                        event_id=next_event_id(f"otel-upd-{trace_id[:8]}"),
+                        timestamp=gov_span.start_ts,
+                        trajectory=cont_patch,
+                    ),
+                )
+            )
 
         used_action_ids = t_state.used_action_ids
-        title_set = [False]
+        title_set = [already_started]
         scope_hops = [hops[hi] for hi in hop_ids]
         compaction_by_hop, unmatched_compactions = collect_scope_compactions(
             scope_spans, span_by_id, scope_hops, traj_id
@@ -246,7 +275,8 @@ def translate_single_trace(
                     hops=hops,
                     scope_idx=idx,
                     hi=hi,
-                    is_first_hop=(pos == 0),
+                    is_first_hop=(pos == 0 and not already_started),
+                    is_trace_first_hop=(pos == 0),
                     hop_ids=hop_ids,
                     action_of_tool=action_of_tool,
                 )
@@ -270,7 +300,7 @@ def translate_single_trace(
                     unpaired_children=unpaired_by_hop[pos],
                     span_by_id=span_by_id,
                     scopes=scopes,
-                    root_traj_id=trace_id,
+                    root_traj_id=root_traj_id,
                     t_state=t_state,
                     used_action_ids=used_action_ids,
                     action_of_tool=action_of_tool,
@@ -301,7 +331,7 @@ def translate_single_trace(
                 unpaired_children=unpaired,
                 all_spans=sorted_spans,
                 scopes=scopes,
-                root_traj_id=trace_id,
+                root_traj_id=root_traj_id,
                 t_state=t_state,
                 header_patch=header_patch,
                 title_set=title_set,
@@ -334,3 +364,4 @@ def translate_single_trace(
                     },
                 }
             )
+    return session_id

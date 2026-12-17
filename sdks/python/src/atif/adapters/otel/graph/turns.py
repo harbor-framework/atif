@@ -270,17 +270,19 @@ def hop_user_turn(
     is_first_hop: bool,
     hop_ids: Sequence[int],
     action_of_tool: Mapping[str, tuple[str, dict[str, Any]]],
+    is_trace_first_hop: bool | None = None,
 ) -> HopTurn | None:
     """Computes the deduplicated `HopTurn` for hop `hi` within `scope_idx`."""
     hop = hops[hi]
     ns = max(0, hop.primary.start_ns - 1_000)
     key = hop.primary.span_id
     inv_id = _hop_invocation_id(scopes, scope_idx, hop)
+    first_in_trace = is_first_hop if is_trace_first_hop is None else is_trace_first_hop
 
     extracted = None
     if hop.content.input_msgs:
         extracted = last_user_turn(hop.content.input_msgs)
-    elif is_first_hop:
+    elif first_in_trace:
         ag_in = _scope_agent_input(spans, scopes, scope_idx)
         if ag_in:
             extracted = last_user_turn(ag_in)

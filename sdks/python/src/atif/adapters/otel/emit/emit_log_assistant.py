@@ -103,8 +103,8 @@ def emit_log_assistant(
             base_aid = raw_cid or f"{resp_id}:tc:{tc_idx + 1}"
             aid = allocate_action_id(base_aid, rec.span_id or str(rec.index), known_action_ids)
             if raw_cid:
-                t_state.call_to_action_id[raw_cid] = aid
-            t_state.call_to_action_id[aid] = aid
+                t_state.register_call_action(raw_cid, aid, rec.trace_id)
+            t_state.register_call_action(aid, aid, rec.trace_id)
             content_parts.append({"type": "action", "action_id": aid})
             tname = str(tc.get("name") or "tool")
             targs = tc.get("arguments") or {}

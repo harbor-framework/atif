@@ -27,6 +27,10 @@ from atif.adapters._common.normalize import data_uri_mime as _common_data_uri_mi
 
 from .salvage import attr_str
 
+# Provisional Harbor-owned namespace for OTel-to-ATIF adapter metadata (both trace
+# correlation and adapter diagnostics). Do not emit `io.opentelemetry.*` unless
+# formally adopted and owned by the OpenTelemetry GenAI SIG; separating minimal
+# correlation fields from diagnostics is tracked for a follow-up RFC.
 OTEL_EXT_NS = "com.harborframework.otel"
 OTEL_EVAL_EXT_NS = "com.harborframework.otel.evaluations"
 

@@ -52,7 +52,7 @@ def _emit_echoed_tool_responses(
     for msg in messages:
         for tr in msg.get("tool_responses") or []:
             tr_id = clean_call_id(tr.get("id"))
-            act_id = t_state.call_to_action_id.get(tr_id) if tr_id else None
+            act_id = t_state.resolve_call_action(tr_id, sp.trace_id) if tr_id else None
             if not act_id or act_id in t_state.completed_action_ids:
                 continue
             t_state.completed_action_ids.add(act_id)
@@ -226,8 +226,8 @@ def emit_llm_span(
             raw_cid = clean_call_id(tc.get("id"))
             aid = allocate_action_id(raw_cid or f"{sp.span_id}:tc:{tc_seq}", sp.span_id, used_aids)
             if raw_cid:
-                t_state.call_to_action_id[raw_cid] = aid
-            t_state.call_to_action_id[aid] = aid
+                t_state.register_call_action(raw_cid, aid, sp.trace_id)
+            t_state.register_call_action(aid, aid, sp.trace_id)
             tname = str(tc.get("name") or "tool")
             targs = tc.get("arguments") or {}
             act_obj: dict[str, Any] = {

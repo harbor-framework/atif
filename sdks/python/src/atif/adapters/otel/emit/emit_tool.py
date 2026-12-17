@@ -113,8 +113,6 @@ def enrich_mcp_and_skill(
     if skill_name:
         otel_act_ext["skill_name"] = skill_name
     act_exts: dict[str, Any] = {OTEL_EXT_NS: otel_act_ext}
-    if skill_name:
-        act_exts["com.harborframework.otel.skill"] = {"name": skill_name}
     return canonical, act_exts
 
 

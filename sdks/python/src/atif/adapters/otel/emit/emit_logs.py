@@ -33,6 +33,7 @@ from ..parse.semconv import extract_model_meta_from_attrs, extract_tool_definiti
 from ..parse.session import extract_explicit_session_id
 from ..parse.span_model import OtelSpan, ParsedOtelLogRecord, TrajectoryState
 from .emit_llm_standalone import emit_llm_span, emit_log_assistant, log_content_parts
+from .emit_scope_header import record_started_scope_state, record_trace_id
 
 _LOG_DETAILS_KEYS = (
     "gen_ai.input.messages",
@@ -74,7 +75,7 @@ def _get_or_create_log_traj_state(
         merged, rec.scope_attrs, rec.resource_attrs
     )
     session_id = session_id_override or explicit_sid or rec.trace_id or "otel-logs-session"
-    traj_id = rec.trace_id or session_id
+    traj_id = session_id if (session_id_override or explicit_sid) else (rec.trace_id or session_id)
     t_state = known_trajs.get(traj_id)
     if t_state is None:
         ag_name = agent_name_override or str(
@@ -86,8 +87,6 @@ def _get_or_create_log_traj_state(
         )
         t_state = TrajectoryState(trajectory_id=traj_id, session_id=session_id, agent_name=ag_name)
         known_trajs[traj_id] = t_state
-    elif explicit_sid and t_state.session_id == traj_id and not t_state.started:
-        t_state.session_id = explicit_sid
     return t_state
 
 
@@ -99,6 +98,7 @@ def _ensure_log_traj_started(
     next_event_id: Callable[[str], str],
 ) -> None:
     if t_state.started:
+        record_trace_id(t_state, rec.trace_id)
         return
     t_state.started = True
     log_agent_meta: dict[str, Any] = {"name": t_state.agent_name}
@@ -113,16 +113,18 @@ def _ensure_log_traj_started(
     log_tools = extract_tool_definitions_from_attrs(merged)
     if log_tools:
         log_agent_meta["tools"] = log_tools
+    traj_patch: dict[str, Any] = {
+        "agent": log_agent_meta,
+        "extensions": {OTEL_EXT_NS: {"trace_id": rec.trace_id or t_state.trajectory_id}},
+    }
+    record_started_scope_state(t_state, trace_id=rec.trace_id, header_patch=traj_patch)
     events.append(
         make_atif_event(
             session_id=t_state.session_id,
             trajectory_id=t_state.trajectory_id,
             event_id=next_event_id(f"otel-lstart-{t_state.trajectory_id[:8]}"),
             timestamp=rec.ts,
-            trajectory={
-                "agent": log_agent_meta,
-                "extensions": {OTEL_EXT_NS: {"trace_id": rec.trace_id or t_state.trajectory_id}},
-            },
+            trajectory=traj_patch,
         )
     )
 
@@ -284,7 +286,7 @@ def _emit_log_tool_message(
         or ""
     )
     raw_c = merged.get("content") if "content" in merged else rec.body
-    act_id = t_state.call_to_action_id.get(cid) or cid
+    act_id = t_state.resolve_call_action(cid, rec.trace_id) or cid
     declared = bool(act_id and act_id in traj_aids)
     if not declared:
         if not cid and raw_c is None:
@@ -292,7 +294,7 @@ def _emit_log_tool_message(
         base_aid = act_id or f"otel-tool-{rec.span_id or rec.index}"
         act_id = allocate_action_id(base_aid, rec.span_id or str(rec.index), traj_aids)
         if cid:
-            t_state.call_to_action_id[cid] = act_id
+            t_state.register_call_action(cid, act_id, rec.trace_id)
     t_state.completed_action_ids.add(act_id)
     action_d: dict[str, Any] = {
         "action_id": act_id,
@@ -321,11 +323,12 @@ def emit_standalone_logs(
     next_event_id: Callable[[str], str],
     session_id_override: str | None,
     agent_name_override: str | None,
+    initial_trace_sessions: Mapping[str, str] | None = None,
 ) -> None:
     """Translates standalone OTLP GenAI logs, native ATIF-E logs, and evaluations."""
     ordered = sorted(logs, key=lambda r: (r.time_ns, r.index))
     prepared: list[tuple[ParsedOtelLogRecord, str, dict[str, Any], dict[str, Any] | None]] = []
-    trace_session_ids: dict[str, str] = {}
+    trace_session_ids: dict[str, str] = dict(initial_trace_sessions or ())
     subagent_tids: set[str] = {
         str(e["trajectory_id"])
         for e in events

@@ -254,3 +254,4 @@ def test_otlp_lifts_child_gateway_mcp_attributes_and_preserves_skill_name() -> N
     assert act.canonical.mcp.tool_name == "list_open_issues"
     assert act.extensions is not None
     assert act.extensions["com.harborframework.otel"]["skill_name"] == "triage-skill"
+    assert "com.harborframework.otel.skill" not in act.extensions

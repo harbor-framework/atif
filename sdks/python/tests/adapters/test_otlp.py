@@ -202,7 +202,7 @@ def test_otlp_json_genai_spans_subagent_and_consolidation() -> None:
     root_user_steps = [
         ev
         for ev in events
-        if ev["trajectory_id"] == trace_id_hex
+        if ev["trajectory_id"] == "conv-otel-1"
         and ev.get("event", {}).get("step", {}).get("source") == "user"
     ]
     assert len(root_user_steps) == 1
@@ -215,8 +215,8 @@ def test_otlp_json_genai_spans_subagent_and_consolidation() -> None:
 
     root_traj = doc.trajectories[0]
     sub_traj = doc.trajectories[1]
-    assert root_traj.trajectory_id == trace_id_hex
-    assert sub_traj.trajectory.parent_trajectory_id == trace_id_hex
+    assert root_traj.trajectory_id == "conv-otel-1"
+    assert sub_traj.trajectory.parent_trajectory_id == "conv-otel-1"
     assert sub_traj.trajectory.parent_action_id == "call_shell_1"
     assert sub_traj.trajectory.parent_reason == "subagent"
     assert sub_traj.trajectory.agent is not None and sub_traj.trajectory.agent.name == "reviewer"

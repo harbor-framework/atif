@@ -109,9 +109,9 @@ def _build_content_and_actions(  # noqa: PLR0913 - structured hop content/action
     step_actions: list[dict[str, Any]] = []
     for d in declared:
         if d.call_id:
-            t_state.call_to_action_id[d.call_id] = d.action_id
+            t_state.register_call_action(d.call_id, d.action_id, hop.primary.trace_id)
         if d.tool_span is not None and d.tool_span.span_id:
-            t_state.call_to_action_id[d.tool_span.span_id] = d.action_id
+            t_state.register_call_action(d.tool_span.span_id, d.action_id, hop.primary.trace_id)
         decl_attrs = merge_span_details(d.tool_span) if d.tool_span is not None else eff_attrs
         exit_code = declared_exit_code(d.tool_span, decl_attrs)
         canon = canonicalize_action(
