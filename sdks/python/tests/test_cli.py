@@ -25,8 +25,7 @@ import pytest
 
 import atif
 from atif import adapters
-from atif.adapters import discovery
-from atif.adapters.discovery import DiscoveredSession
+from atif.adapters import SessionRef
 from atif.cli import main
 from atif.errors import MissingExtraError
 from atif.findings import Finding, Severity
@@ -53,12 +52,12 @@ def test_cli_agents_and_schema(
     rows = json.loads(capsys.readouterr().out)
     assert {r["name"] for r in rows} >= {"claude-code", "codex", "cursor"}
 
-    monkeypatch.setattr(adapters, "existing_log_roots", lambda _name: [])
+    monkeypatch.setattr(adapters, "existing_locations", lambda _store: [])
     assert main(["agents", "claude-code"]) == 0
     out = capsys.readouterr().out
     assert "Claude Code" in out and "detected:  none" in out
 
-    monkeypatch.setattr(adapters, "existing_log_roots", lambda _name: [tmp_path])
+    monkeypatch.setattr(adapters, "existing_locations", lambda _store: [tmp_path])
     assert main(["agents", "claude-code"]) == 0
     assert str(tmp_path) in capsys.readouterr().out
 
@@ -109,7 +108,15 @@ def test_cli_sessions_and_latest(
     assert "No matching local session" in capsys.readouterr().err
 
     sample = _copy_fixture(tmp_path, "claude_code/minimal.jsonl")
-    found = [DiscoveredSession(agent="claude-code", path=sample, mtime=1_700_000_000.0, size=128)]
+    found = [
+        SessionRef(
+            agent="claude-code",
+            session_id=sample.stem,
+            path=sample,
+            modified_at=1_700_000_000.0,
+            size=128,
+        )
+    ]
     seen_calls: list[tuple[str | None, int | None]] = []
 
     def fake_discover(agent: str | None = None, *, limit: int | None = None) -> list[Any]:
@@ -316,7 +323,7 @@ def test_cli_batch_gzip_and_error_paths(
     def raise_missing(*_a: Any, **_kw: Any) -> Any:
         raise MissingExtraError(package="pydantic", extra="pydantic")
 
-    monkeypatch.setattr(adapters, "convert_to_events", raise_missing)
+    monkeypatch.setattr(adapters, "iter_events", raise_missing)
     assert main(["convert", str(in_dir / "a" / "session.jsonl")]) == 2
     missing_err = capsys.readouterr().err
     assert "atif[cli]" in missing_err
@@ -351,7 +358,7 @@ def test_cli_batch_skips_stray_files_and_trailing_slash_output(
         captured = capsys.readouterr()
         assert not (agent_out / "settings.atif.jsonl").exists()
         assert not (agent_out / "settings.atif-e.jsonl").exists()
-        assert "settings.json" in captured.err
+        assert "settings.json" not in captured.err
         if agent_name == "claude-code":
             assert (agent_out / "session.atif.jsonl").exists()
 
@@ -498,10 +505,10 @@ def test_cli_convert_latest_writes_to_cwd_and_skips_generated_atif(
     work_dir = tmp_path / "cwd"
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
-    for k in list(discovery.DEFAULT_LOG_ROOTS):
-        monkeypatch.setitem(
-            discovery.DEFAULT_LOG_ROOTS, k, (str(home_logs),) if k == "claude-code" else ()
-        )
+    monkeypatch.setattr(adapters.ClaudeCodeStore, "default_locations", (str(home_logs),))
+    monkeypatch.setattr(adapters.CodexStore, "default_locations", ())
+    monkeypatch.setattr(adapters.CursorStore, "default_locations", ())
+    adapters.reset_registry_cache()
 
     assert main(["convert", "--latest", "--events"]) == 0
     captured = capsys.readouterr()
@@ -520,7 +527,7 @@ def test_cli_convert_latest_writes_to_cwd_and_skips_generated_atif(
     capsys.readouterr()
     second_steps = len(atif.load_trajectories(out_atif).trajectories[0].steps)
     assert second_steps == first_steps
-    assert [s.path for s in discovery.discover_sessions("claude-code", roots=(home_logs,))] == [
+    assert [s.path for s in adapters.discover_sessions("claude-code", roots=(home_logs,))] == [
         native
     ]
 
@@ -556,12 +563,10 @@ def test_cli_review_hardening_edges(
     assert atif.detect_format(tmp_path / "foo.atif.jsonl").kind == "v2_trajectories"
 
     # 2. Failed consolidation leaves no partial .atif-e.jsonl file on disk.
-    from atif.adapters._common import events as ev_mod
-
     partial_out = tmp_path / "no_partial.atif.jsonl"
     with monkeypatch.context() as mp:
         mp.setattr(
-            ev_mod,
+            adapters,
             "consolidate_events",
             lambda *_a, **_kw: (_ for _ in ()).throw(
                 MissingExtraError(package="pydantic", extra="pydantic")
@@ -670,17 +675,25 @@ def test_cli_review_hardening_edges(
             name="custom-plug",
             label="Custom",
             version="1.2.3",
-            log_roots=(str(plugin_root),),
             source="plugin",
         )
 
-        def detect(self, _raw: str | bytes, *, filename: str = "") -> bool:
+        def detect(self, _raw: bytes, *, filename: str | None = None) -> bool:
+            del filename
             return False
 
-        def convert(self, _raw: Any, **_kw: Any) -> list[dict[str, Any]]:
-            return []
+        def iter_events(
+            self, _stream: Any, *, options: adapters.ConvertOptions | None = None
+        ) -> Any:
+            del options
+            return iter(())
 
+    custom_store = adapters.FilesystemSessionStore.for_adapter(
+        _CustomAdapter,  # ty: ignore[invalid-argument-type]
+        default_locations=(str(plugin_root),),
+    )
     monkeypatch.setattr(adapters, "get_adapter", lambda _name: _CustomAdapter())
+    monkeypatch.setattr(adapters, "find_session_store", lambda _name: custom_store)
     assert main(["agents", "custom-plug", "--json"]) == 0
     agent_payload = json.loads(capsys.readouterr().out)
     assert agent_payload["existing_roots"] == [str(plugin_root)]
@@ -784,3 +797,26 @@ def test_cli_pr24_review_fixes(tmp_path: Path, capsys: pytest.CaptureFixture[str
     noisy_err_lines = [line for line in capsys.readouterr().err.splitlines() if "skipped" in line]
     assert len(noisy_err_lines) == 1
     assert "skipped 5" in noisy_err_lines[0]
+
+    # 6. Batch convert delegates to SessionStore.discover() so Claude Code subagents/ are skipped.
+    cc_projects = tmp_path / "claude_projects"
+    demo_proj = cc_projects / "demo"
+    sub_dir = demo_proj / "sess-1" / "subagents"
+    sub_dir.mkdir(parents=True)
+    _copy_fixture(demo_proj, "claude_code/minimal.jsonl", "sess-1.jsonl")
+    _copy_fixture(sub_dir, "claude_code/minimal.jsonl", "agent-a1.jsonl")
+
+    auto_cc_out = tmp_path / "auto_cc_out"
+    assert main(["convert", str(cc_projects), "-o", str(auto_cc_out)]) == 0
+    capsys.readouterr()
+    assert (auto_cc_out / "demo" / "sess-1.atif.jsonl").exists()
+    assert not (auto_cc_out / "demo" / "sess-1" / "subagents" / "agent-a1.atif.jsonl").exists()
+
+    explicit_cc_out = tmp_path / "explicit_cc_out"
+    assert (
+        main(["convert", str(cc_projects), "--agent", "claude-code", "-o", str(explicit_cc_out)])
+        == 0
+    )
+    capsys.readouterr()
+    assert (explicit_cc_out / "demo" / "sess-1.atif.jsonl").exists()
+    assert not (explicit_cc_out / "demo" / "sess-1" / "subagents" / "agent-a1.atif.jsonl").exists()

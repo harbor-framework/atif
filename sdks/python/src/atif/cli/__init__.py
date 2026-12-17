@@ -28,7 +28,13 @@ from typing import Any
 
 import atif
 from atif import adapters
-from atif.errors import AtifDecodeError, AtifError, MissingExtraError, UnsupportedFormatError
+from atif.errors import (
+    AmbiguousAdapterError,
+    AtifDecodeError,
+    AtifError,
+    MissingExtraError,
+    UnsupportedFormatError,
+)
 from atif.findings import Finding, Severity, has_errors
 
 _SCHEMA_VERSION_RE = re.compile(r"^\d+\.\d+$")
@@ -61,43 +67,31 @@ def _is_batch_input_file(path: Path) -> bool:
     return path.suffix in {".jsonl", ".json"} or path.name.endswith(_ATIF_GZ_SUFFIXES)
 
 
-def _has_trajectory_content(events: Sequence[Mapping[str, Any]]) -> bool:
-    for rec in events:
-        ev = rec.get("event")
-        if isinstance(ev, Mapping) and (ev.get("step") is not None or ev.get("action") is not None):
-            return True
-    return False
-
-
-def _existing_roots_for_info(info: adapters.AdapterInfo) -> list[str]:
-    builtin = [str(p) for p in adapters.existing_log_roots(info.name)]
-    if info.source == "builtin" or not info.log_roots:
-        return builtin
-    found: list[str] = list(builtin)
-    seen: set[str] = {os.path.realpath(p) for p in builtin}
-    for raw in info.log_roots:
-        p = Path(raw).expanduser()
-        if p.is_symlink() or not p.is_dir():
-            continue
-        rp = os.path.realpath(p)
-        if rp not in seen:
-            seen.add(rp)
-            found.append(str(p))
-    return found
+def _agent_info_and_locations(
+    name: str,
+) -> tuple[adapters.AdapterInfo, tuple[str, ...], list[str]]:
+    store = adapters.find_session_store(name)
+    try:
+        info = adapters.get_adapter(name).info
+    except UnsupportedFormatError:
+        if store is None:
+            raise
+        info = store.info
+    locations = store.default_locations if store is not None else ()
+    existing = [str(p) for p in adapters.existing_locations(store)] if store is not None else []
+    return info, locations, existing
 
 
 def _cmd_agents(args: argparse.Namespace) -> int:
     if args.name:
-        adapter = adapters.get_adapter(args.name)
-        info = adapter.info
-        existing = _existing_roots_for_info(info)
+        info, locations, existing = _agent_info_and_locations(args.name)
         payload = {
             "name": info.name,
             "label": info.label,
             "version": info.version,
             "source": info.source,
             "description": info.description,
-            "log_roots": list(info.log_roots),
+            "log_roots": list(locations),
             "existing_roots": existing,
         }
         if args.json:
@@ -106,28 +100,29 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         print(f"{info.name} ({info.label}) v{info.version} [{info.source}]")
         if info.description:
             print(f"  {info.description}")
-        if info.log_roots:
-            print(f"  log roots: {', '.join(info.log_roots)}")
+        if locations:
+            print(f"  log roots: {', '.join(locations)}")
             print(f"  detected:  {', '.join(existing) if existing else 'none'}")
         return 0
 
-    registered = adapters.list_adapters()
+    by_name: dict[str, adapters.AdapterInfo] = {a.name: a for a in adapters.list_adapters()}
+    for s in adapters.list_stores():
+        by_name.setdefault(s.name, s)
+    registered = [by_name[k] for k in sorted(by_name)]
     if args.json:
-        print(
-            json.dumps(
-                [
-                    {
-                        "name": a.name,
-                        "label": a.label,
-                        "version": a.version,
-                        "source": a.source,
-                        "log_roots": list(a.log_roots),
-                    }
-                    for a in registered
-                ],
-                indent=2,
+        rows: list[dict[str, Any]] = []
+        for a in registered:
+            store = adapters.find_session_store(a.name) if a.source == "builtin" else None
+            rows.append(
+                {
+                    "name": a.name,
+                    "label": a.label,
+                    "version": a.version,
+                    "source": a.source,
+                    "log_roots": list(store.default_locations) if store is not None else [],
+                }
             )
-        )
+        print(json.dumps(rows, indent=2))
         return 0
     for a in registered:
         print(f"{a.name:14s}  {a.label:14s}  v{a.version}  ({a.source})")
@@ -139,7 +134,15 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         raise ValueError("--limit must be >= 0")
     agent = adapters.normalize_agent_name(args.agent) if args.agent else None
     if agent is not None:
-        adapters.get_adapter(agent)
+        store = adapters.find_session_store(agent)
+        if store is None:
+            # Verify the adapter name exists; storeless adapters (e.g. otel) have no local sessions.
+            adapters.get_adapter(agent)
+            if args.json:
+                print("[]")
+            else:
+                print("No local sessions found.")
+            return 0
     sessions = adapters.discover_sessions(agent, limit=args.limit)
     if args.json:
         print(
@@ -147,8 +150,11 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
                 [
                     {
                         "agent": s.agent,
-                        "path": str(s.path),
-                        "modified": _format_mtime(s.mtime),
+                        "session_id": s.session_id,
+                        "path": str(s.path) if s.path is not None else None,
+                        "modified": (
+                            _format_mtime(s.modified_at) if s.modified_at is not None else None
+                        ),
                         "size": s.size,
                     }
                     for s in sessions
@@ -161,7 +167,10 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
         print("No local sessions found.")
         return 0
     for s in sessions:
-        print(f"{_format_mtime(s.mtime)}  {s.agent:12s}  {s.size:9d}B  {s.path}")
+        mod = _format_mtime(s.modified_at) if s.modified_at is not None else "-"
+        size = s.size if s.size is not None else 0
+        loc = str(s.path) if s.path is not None else s.session_id
+        print(f"{mod}  {s.agent:12s}  {size:9d}B  {loc}")
     return 0
 
 
@@ -262,7 +271,10 @@ def _source_priority_rank(src: Path, *, agent: str | None) -> int:
                 return 3
             if detected.kind == "v1_trajectory" and detected.schema_version is not None:
                 return 1
-        if adapters.detect_adapter(src) is not None:
+        try:
+            if adapters.detect_adapter(src) is not None:
+                return 2
+        except AmbiguousAdapterError:
             return 2
         return 0
     return 2
@@ -303,12 +315,13 @@ def _dedup_batch_sources(
             key=lambda p: (-_source_priority_rank(p, agent=agent), str(p)),
         )
         winner = ranked[0]
-        dropped = ranked[1:]
-        dropped_str = ", ".join(str(p) for p in dropped)
-        print(
-            f"note: keeping richer source {winner} over {dropped_str} (same output {key})",
-            file=sys.stderr,
-        )
+        if _source_priority_rank(winner, agent=agent) > 0:
+            dropped = ranked[1:]
+            dropped_str = ", ".join(str(p) for p in dropped)
+            print(
+                f"note: keeping richer source {winner} over {dropped_str} (same output {key})",
+                file=sys.stderr,
+            )
         selected.append(winner)
     return selected
 
@@ -404,21 +417,18 @@ def _convert_single_file(
 
     auto_detected = agent is None
     resolved_agent = agent or adapters.detect_adapter(src)
-    events = adapters.convert_to_events(
-        src,
-        agent=resolved_agent,
-        model=model,
-        agent_version=agent_version,
+    opts = adapters.ConvertOptions(
+        model=model or None,
+        agent_version=agent_version or None,
     )
-    if skip_empty and not _has_trajectory_content(events):
+    events = list(adapters.iter_events(src, agent=resolved_agent, options=opts))
+    if skip_empty and not adapters.has_step_or_action_events(events):
         return []
     if auto_detected and announce_detected and resolved_agent:
         print(f"detected adapter: {resolved_agent} ({src.name})", file=sys.stderr)
 
     meta_ext = adapters.adapter_meta_extensions(resolved_agent) if resolved_agent else None
-    from atif.adapters._common.events import consolidate_events
-
-    doc = consolidate_events(events, bundle=True, meta_extensions=meta_ext)
+    doc = adapters.consolidate_events(events, bundle=True, meta_extensions=meta_ext)
     ev_dest: Path | None = None
     if write_events:
         ev_dest = (
@@ -474,6 +484,52 @@ def _format_file_error(src: Path, exc: BaseException) -> str:
     return msg if str(src) in msg else f"{src}: {msg}"
 
 
+def _collect_batch_sources(
+    inp: Path, *, agent: str | None, excluded_out: Path | None
+) -> list[Path]:
+    """Collect batch input files via ``SessionStore.discover()`` plus ATIF/storeless files."""
+
+    def _allowed(p: Path) -> bool:
+        return excluded_out is None or not p.resolve().is_relative_to(excluded_out)
+
+    if agent is not None:
+        store = adapters.find_session_store(agent)
+        if store is not None:
+            refs = adapters.discover_sessions(agent, location=inp)
+            return sorted(r.path for r in refs if r.path is not None and _allowed(r.path))
+        return sorted(
+            p
+            for p in inp.rglob("*")
+            if not p.is_symlink() and p.is_file() and _is_batch_input_file(p) and _allowed(p)
+        )
+
+    store_refs = adapters.discover_sessions(None, location=inp)
+    store_realpaths = {
+        os.path.realpath(r.path) for r in store_refs if r.path is not None and _allowed(r.path)
+    }
+    collected: list[Path] = []
+    for p in sorted(inp.rglob("*")):
+        if p.is_symlink() or not p.is_file() or not _is_batch_input_file(p) or not _allowed(p):
+            continue
+        if os.path.realpath(p) in store_realpaths:
+            collected.append(p)
+            continue
+        if p.name.endswith(_ATIF_SUFFIXES) or p.suffix == ".json":
+            collected.append(p)
+            continue
+        # Skip native .jsonl files owned by a SessionStore that intentionally excluded them
+        # (for example, Claude Code nested subagents/ transcripts).
+        try:
+            detected_native = adapters.detect_adapter(p)
+        except AmbiguousAdapterError:
+            collected.append(p)
+            continue
+        if detected_native is not None and adapters.find_session_store(detected_native) is not None:
+            continue
+        collected.append(p)
+    return collected
+
+
 def _cmd_convert(args: argparse.Namespace) -> int:
     out_raw = args.output
     out_arg = Path(out_raw).expanduser() if out_raw else None
@@ -489,14 +545,24 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             print("error: cannot pass both an input path and --latest", file=sys.stderr)
             return 2
         agent = adapters.normalize_agent_name(args.agent) if args.agent else None
-        if agent is not None:
+        if agent is not None and adapters.find_session_store(agent) is None:
             adapters.get_adapter(agent)
+            print("No matching local session found.", file=sys.stderr)
+            return 2
         found = adapters.discover_sessions(agent, limit=1)
         if not found:
             print("No matching local session found.", file=sys.stderr)
             return 2
-        sources.append(found[0].path)
-        resolved_agent = agent or found[0].agent
+        latest_ref = found[0]
+        if latest_ref.path is None:
+            print(
+                f"error: latest {latest_ref.agent} session ({latest_ref.session_id}) is not "
+                "backed by a standalone file; use atif.adapters.convert_session().",
+                file=sys.stderr,
+            )
+            return 2
+        sources.append(latest_ref.path)
+        resolved_agent = agent or latest_ref.agent
         latest_auto_detected = agent is None
     else:
         if not args.input:
@@ -518,14 +584,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 if out_resolved != inp_resolved and out_resolved.is_relative_to(inp_resolved):
                     excluded_out = out_resolved
             sources.extend(
-                sorted(
-                    p
-                    for p in inp.rglob("*")
-                    if not p.is_symlink()
-                    and p.is_file()
-                    and _is_batch_input_file(p)
-                    and (excluded_out is None or not p.resolve().is_relative_to(excluded_out))
-                )
+                _collect_batch_sources(inp, agent=resolved_agent, excluded_out=excluded_out)
             )
         else:
             sources.append(inp)
