@@ -250,3 +250,38 @@ def test_antigravity_sibling_context_summary_and_standalone_user_rejection() -> 
         "The command exited with code 0"
     )
     assert build_approval_from_parsed(stdout_only) is None
+
+
+def test_antigravity_metrics_only_planner_preserves_pending_calls() -> None:
+    records = [
+        {
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-10T12:00:00Z",
+            "model": "gemini-4-neon",
+            "tool_calls": [{"id": "x", "name": "run_command", "arguments": {"command": "pytest"}}],
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-10-10T12:00:01Z",
+            "usage": {"promptTokenCount": 50, "candidatesTokenCount": 10},
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "created_at": "2026-10-10T12:00:02Z",
+            "call_id": "x",
+            "content": "The command exited with code 0\n1 passed",
+        },
+    ]
+    jsonl = "\n".join(json.dumps(r) for r in records) + "\n"
+    doc = AtifTrajectoriesDocument.model_validate(
+        translate_antigravity(jsonl, session_id="ag-pend")
+    )
+    actions = [a for s in doc.trajectories[0].steps for a in s.actions]
+    assert len(actions) == 1
+    assert actions[0].action_id == "x"
+    assert actions[0].name == "run_command"
+    assert actions[0].canonical is not None and actions[0].canonical.shell_command is not None
+    assert actions[0].canonical.shell_command.exit_code == 0

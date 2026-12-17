@@ -223,8 +223,9 @@ class AntigravityTranslator:
         if self._orphan_outputs:
             events.extend(self._flush_orphans(planner_idx=p_idx, n_calls=0, preceding_only=True))
 
-        self._pending_actions.clear()
-        self._pending_actions.extend(pending)
+        if has_body:
+            self._pending_actions.clear()
+            self._pending_actions.extend(pending)
         if step_model:
             self._step_models.append(step_model)
             if not self.model:
