@@ -100,6 +100,11 @@ def extract_last_uuid(text: str) -> str | None:
     return matches[-1] if matches else None
 
 
+def sha256_urn_for_bytes(data: bytes) -> str:
+    """Compute the canonical ``urn:sha256:<64-hex>`` digest URN for ``data``."""
+    return f"urn:sha256:{hashlib.sha256(data).hexdigest()}"
+
+
 def fallback_id(prefix: str, raw: Any) -> str:
     """Compute a deterministic fallback ID from the leading bytes of ``raw``."""
     clean_pfx = prefix.rstrip("-") or "traj"
@@ -160,6 +165,25 @@ def safe_int(val: Any, default: int = 0) -> int:
     """Coerce ``val`` to int, returning ``default`` on invalid or boolean values."""
     parsed = safe_optional_int(val)
     return default if parsed is None else parsed
+
+
+def safe_float(val: Any, default: float = 0.0) -> float:
+    """Safely coerce ``val`` to a finite float, returning ``default`` on failure."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            f = float(s)
+            return f if math.isfinite(f) else default
+        except (ValueError, OverflowError):
+            return default
+    return default
 
 
 def first_present(mapping: Any, *keys: str) -> Any:
@@ -325,6 +349,17 @@ def utc_now_iso() -> str:
 
 def utc_now_rfc3339() -> str:
     """Return the current UTC timestamp formatted in RFC 3339 ``Z`` notation."""
+    return utc_now_iso()
+
+
+def ns_to_rfc3339(ns: int, fallback_raw: Any = None) -> str:
+    """Convert Unix epoch nanoseconds (or ``fallback_raw``) into an RFC 3339 UTC string."""
+    if not isinstance(ns, bool) and ns > 0:
+        parsed = _ns_to_utc_datetime(int(ns))
+        if parsed is not None:
+            return format_iso(parsed)
+    if isinstance(fallback_raw, str) and fallback_raw.strip():
+        return normalize_timestamp(fallback_raw, fallback=utc_now_iso())
     return utc_now_iso()
 
 
@@ -528,12 +563,15 @@ __all__ = [
     "format_iso",
     "infer_canonical_type",
     "normalize_timestamp",
+    "ns_to_rfc3339",
     "parse_codex_apply_patch",
     "parse_iso_time",
     "parse_json_or_jsonl",
     "parse_json_safe",
+    "safe_float",
     "safe_int",
     "safe_optional_int",
+    "sha256_urn_for_bytes",
     "unwrap_cursor_tool_call",
     "utc_now_iso",
     "utc_now_rfc3339",

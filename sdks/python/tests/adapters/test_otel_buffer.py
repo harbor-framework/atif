@@ -1,0 +1,222 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for OtlpBuffer, looks_like_otel, registry integration, and zero-pydantic log parsing."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from atif import adapters
+from atif.adapters.otel import (
+    OtlpBuffer,
+    looks_like_otel,
+    translate_otel_to_atif_events,
+)
+from atif.adapters.otel.emit.emit_logs import _try_native_atif_log
+from atif.adapters.otel.parse.span_model import ParsedOtelLogRecord
+from atif.cli import main as cli_main
+
+from ._compat import validate_events_strict, validate_trajectories_document_strict
+from .helpers_otlp_pb import kv_int, kv_json, kv_str
+
+_TRACE_ID = "abcdef0123456789abcdef0123456789"
+
+
+def _parent_batch() -> dict[str, Any]:
+    return {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [kv_str("service.name", "demo-svc")]},
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "demo-tracer"},
+                        "spans": [
+                            {
+                                "traceId": _TRACE_ID,
+                                "spanId": "1111111111111111",
+                                "name": "invoke_agent planner",
+                                "startTimeUnixNano": "1760000000000000000",
+                                "endTimeUnixNano": "1760000005000000000",
+                                "status": {"code": 1},
+                                "attributes": [
+                                    kv_str("gen_ai.operation.name", "invoke_agent"),
+                                    kv_str("gen_ai.agent.name", "planner"),
+                                    kv_str("gen_ai.conversation.id", "sess-buf-1"),
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def _child_batch() -> dict[str, Any]:
+    return {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [kv_str("service.name", "demo-svc")]},
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "demo-tracer"},
+                        "spans": [
+                            {
+                                "traceId": _TRACE_ID,
+                                "spanId": "2222222222222222",
+                                "parentSpanId": "1111111111111111",
+                                "name": "chat gemini-4-neon",
+                                "startTimeUnixNano": "1760000001000000000",
+                                "endTimeUnixNano": "1760000003000000000",
+                                "attributes": [
+                                    kv_str("gen_ai.operation.name", "chat"),
+                                    kv_str("gen_ai.provider.name", "google"),
+                                    kv_str("gen_ai.request.model", "gemini-4-neon"),
+                                    kv_int("gen_ai.usage.input_tokens", 100),
+                                    kv_int("gen_ai.usage.output_tokens", 20),
+                                    kv_json(
+                                        "gen_ai.input.messages",
+                                        [
+                                            {
+                                                "role": "user",
+                                                "parts": [{"type": "text", "content": "Hi"}],
+                                            }
+                                        ],
+                                    ),
+                                    kv_json(
+                                        "gen_ai.output.messages",
+                                        [
+                                            {
+                                                "role": "assistant",
+                                                "finish_reason": "stop",
+                                                "parts": [{"type": "text", "content": "Hello!"}],
+                                            }
+                                        ],
+                                    ),
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def test_looks_like_otel_and_exclusions() -> None:
+    assert looks_like_otel('{"resourceSpans": []}') is True
+    assert looks_like_otel(b'{"resource_logs": []}') is True
+    assert looks_like_otel('{"resourceSpans": []}\n{"resourceLogs": []}\n') is True
+    assert looks_like_otel('[{"resourceLogs": []}]') is True
+    assert (
+        looks_like_otel('{"type":"meta","schema_version":"ATIF-v2.0","resourceSpans":[]}') is False
+    )
+    assert looks_like_otel('{"type":"user","sessionId":"s1","message":{"content":"hi"}}') is False
+    assert looks_like_otel('{"role":"user","message":{"content":"hi"}}') is False
+    assert looks_like_otel('{"step_index":0,"type":"USER_INPUT","content":"hi"}') is False
+    assert looks_like_otel(b"\x0a\x02\x12\x00") is False
+
+
+def test_otlp_buffer_out_of_order_dedup_and_flush() -> None:
+    buf = OtlpBuffer()
+    assert buf.flush() == []
+    # Child span arrives BEFORE parent span, then is sent again as a duplicate.
+    assert buf.add_traces(_child_batch()) == 1
+    assert buf.add_traces(_child_batch()) == 1
+    assert buf.add_traces(_parent_batch()) == 1
+    assert buf.span_count == 2
+    assert buf.log_count == 0
+
+    events = buf.flush()
+    assert buf.span_count == 0
+    validate_events_strict(events)
+    assert any(
+        ev["event"].get("trajectory", {}).get("agent", {}).get("name") == "planner" for ev in events
+    )
+
+
+def test_otel_registry_jsonl_and_cli_convert(tmp_path: Path) -> None:
+    jsonl = json.dumps(_child_batch()) + "\n" + json.dumps(_parent_batch()) + "\n"
+    inp = tmp_path / "split.jsonl"
+    inp.write_text(jsonl, encoding="utf-8")
+
+    assert adapters.detect_mapper(inp) == "otel"
+    events = translate_otel_to_atif_events(jsonl)
+    validate_events_strict(events)
+    doc = adapters.convert(inp)
+    validate_trajectories_document_strict(doc)
+    assert len(doc.trajectories) == 1
+    traj = doc.trajectories[0].trajectory
+    assert traj.agent is not None and traj.agent.name == "planner"
+    assert traj.agent.model is not None and traj.agent.model.name == "gemini-4-neon"
+
+    out_atif = tmp_path / "out.atif.jsonl"
+    assert cli_main(["convert", str(inp), "-o", str(out_atif)]) == 0
+    assert out_atif.exists()
+
+
+def test_native_atif_log_structural_fallback_without_pydantic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "pydantic", None)
+    monkeypatch.setitem(sys.modules, "atif.v2", None)
+
+    def _rec(body: dict[str, Any]) -> ParsedOtelLogRecord:
+        return ParsedOtelLogRecord(
+            trace_id=_TRACE_ID,
+            span_id="",
+            time_ns=1_760_000_000_000_000_000,
+            ts="2026-10-30T10:00:00Z",
+            event_name="atif.event",
+            body=json.dumps(body),
+            attrs={},
+            resource_attrs={},
+            scope_name="",
+            severity_number=9,
+            severity_text="INFO",
+        )
+
+    valid_step = {
+        "type": "event",
+        "trajectory_id": "t1",
+        "event": {
+            "event_id": "e1",
+            "timestamp": "2026-10-30T10:00:00Z",
+            "step": {"source": "user"},
+        },
+    }
+    valid_sess = {
+        "type": "event",
+        "session_id": "s1",
+        "event": {"event_id": "e0", "timestamp": "2026-10-30T10:00:00Z", "session": {}},
+    }
+    bad_sess = {**valid_sess, "trajectory_id": "t1"}
+    bad_step = {
+        "type": "event",
+        "event": {
+            "event_id": "e2",
+            "timestamp": "2026-10-30T10:00:00Z",
+            "step": {"source": "user"},
+        },
+    }
+    assert _try_native_atif_log(_rec(valid_step), "atif.event") == valid_step
+    assert _try_native_atif_log(_rec(valid_sess), "atif.event") == valid_sess
+    assert _try_native_atif_log(_rec(bad_sess), "atif.event") is None
+    assert _try_native_atif_log(_rec(bad_step), "atif.event") is None

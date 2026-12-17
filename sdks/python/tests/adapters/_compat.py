@@ -30,7 +30,9 @@ __all__ = [
     "canonicalize_action",
     "dumps_atif_jsonl",
     "loads_atif_jsonl",
+    "validate_events_document_strict",
     "validate_events_strict",
+    "validate_raw_record_strict",
     "validate_trajectories_document_strict",
 ]
 
@@ -105,3 +107,31 @@ def validate_events_strict(events: list[dict[str, Any]]) -> None:
             )
     finally:
         path.unlink(missing_ok=True)
+
+
+def validate_events_document_strict(events: Any) -> None:
+    """Validate an event list or ``AtifEventsDocument`` dict with zero ``ERROR`` findings."""
+    if isinstance(events, dict) and "events" in events:
+        validate_events_strict(list(events["events"]))
+    elif hasattr(events, "events"):
+        validate_events_strict(
+            [e.model_dump(mode="json", exclude_none=True) for e in events.events]
+        )
+    else:
+        validate_events_strict(list(events))
+
+
+def validate_raw_record_strict(obj: Any) -> None:
+    """Validate a single ATIF record dict or trajectories bundle strictly."""
+    if isinstance(obj, AtifTrajectoriesDocument) or (
+        isinstance(obj, dict) and "trajectories" in obj
+    ):
+        validate_trajectories_document_strict(obj)
+        return
+    if isinstance(obj, dict) and obj.get("type") == "event":
+        validate_events_strict([obj])
+        return
+    if isinstance(obj, dict) and "events" in obj:
+        validate_events_document_strict(obj)
+        return
+    validate_trajectories_document_strict(obj)
