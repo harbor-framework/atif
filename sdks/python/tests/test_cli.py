@@ -117,7 +117,7 @@ def test_cli_agents_version_and_no_schema(
 
     assert main(["agents", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
-    assert {r["name"] for r in rows} >= {"claude-code", "codex", "cursor"}
+    assert {r["name"] for r in rows} >= {"antigravity", "claude-code", "codex", "cursor"}
 
     monkeypatch.setattr(adapters, "existing_locations", lambda _store: [])
     assert main(["agents", "claude-code"]) == 0
