@@ -148,6 +148,7 @@ class CursorTranslator:
             unpaired_call_ids=self._unpaired_call_ids,
             active_call_ids=self._active_call_ids,
             resolved_call_ids=self._resolved_call_ids,
+            seen_call_ids=self._seen_call_ids,
         )
         if act is not None:
             eff_ts = ts or self._last_ts or self._first_ts or ""
@@ -185,7 +186,15 @@ class CursorTranslator:
                 block_fb: Mapping[str, Any] = obj
                 if msg is not obj:
                     merged = dict(obj)
-                    for key in ("tool_use_id", "tool_call_id", "is_error", "exit_code", "exitCode"):
+                    for key in (
+                        "tool_use_id",
+                        "tool_call_id",
+                        "name",
+                        "tool_name",
+                        "is_error",
+                        "exit_code",
+                        "exitCode",
+                    ):
                         if msg.get(key) is not None:
                             merged[key] = msg[key]
                     if str(msg.get("type") or "").strip().lower() == "message":

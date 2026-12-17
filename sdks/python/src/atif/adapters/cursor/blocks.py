@@ -136,6 +136,7 @@ def build_cursor_tool_result_action(
     unpaired_call_ids: deque[str] | None = None,
     active_call_ids: Mapping[str, deque[str]] | None = None,
     resolved_call_ids: dict[str, str] | None = None,
+    seen_call_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Builds an ATIF action completion dict from a Cursor `tool_result` block or tool message."""
     fb = fallback_obj or {}
@@ -181,6 +182,16 @@ def build_cursor_tool_result_action(
     if parsed_err is None and exit_code is not None and exit_code != 0:
         errored = True
     act: dict[str, Any] = {"action_id": tool_id, "errored": errored}
+    if seen_call_ids is not None and tool_id not in seen_call_ids:
+        act["type"] = "tool"
+        act["name"] = (
+            non_empty_str(block, "name")
+            or non_empty_str(block, "tool_name")
+            or non_empty_str(fb, "name")
+            or non_empty_str(fb, "tool_name")
+            or "tool_output"
+        )
+        seen_call_ids.add(tool_id)
     if output_text:
         act["output"] = [{"text": output_text}]
     exit_canon = exit_code_canonical(action_canonical_types.get(tool_id), exit_code)

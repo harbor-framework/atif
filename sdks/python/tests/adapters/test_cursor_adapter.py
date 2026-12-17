@@ -313,3 +313,34 @@ def test_cursor_nested_tool_message_retains_message_level_id_and_status() -> Non
     assert act.action_id == "tc-nested"
     assert act.errored is True
     assert act.output_text == "boom"
+
+
+def test_cursor_orphan_tool_results_supply_name_or_fallback() -> None:
+    records = _jsonl(
+        [
+            {
+                "role": "tool",
+                "timestamp": "2026-06-01T10:00:00Z",
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": "orph-named",
+                    "name": "bash",
+                    "content": [{"type": "tool_result", "content": "ok"}],
+                },
+            },
+            {
+                "role": "user",
+                "timestamp": "2026-06-01T10:00:01Z",
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "orph-anon", "content": "x"}]
+                },
+            },
+        ]
+    )
+    events = translate_cursor_to_atif_events(records, filename="orph.jsonl")
+    validate_events_strict(events)
+    doc = AtifTrajectoriesDocument.model_validate(translate_cursor(records, filename="orph.jsonl"))
+    validate_trajectories_document_strict(doc)
+    by_id = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
+    assert by_id["orph-named"].name == "bash"
+    assert by_id["orph-anon"].name == "tool_output"
