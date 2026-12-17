@@ -133,6 +133,7 @@ def collect_anchored_responses(
     unused = [d for d in declared if d.action_id not in out]
     if not unused:
         return
+    declared_cids = {d.call_id for d in declared if d.call_id}
     for msg in inp[anchor + 1 :]:
         if msg.get("role") == "assistant":
             break
@@ -147,14 +148,25 @@ def collect_anchored_responses(
                 ),
                 None,
             )
-            if by_id:
-                pos = by_id_pos
-            else:
-                pos = by_id_pos
-                if pos is None and tr_name:
-                    pos = next((i for i, d in enumerate(unused) if d.name == tr_name), None)
-                if pos is None and not tr_name and unused:
-                    pos = 0
+            pos = by_id_pos
+            if pos is None:
+                if not by_id:
+                    if tr_name:
+                        pos = next((i for i, d in enumerate(unused) if d.name == tr_name), None)
+                    if pos is None and not tr_name and unused:
+                        pos = 0
+                elif not tr_id or tr_id not in declared_cids:
+                    if tr_name:
+                        pos = next(
+                            (
+                                i
+                                for i, d in enumerate(unused)
+                                if not d.call_id and d.name == tr_name
+                            ),
+                            None,
+                        )
+                    if pos is None and not tr_name and not tr_id:
+                        pos = next((i for i, d in enumerate(unused) if not d.call_id), None)
             if pos is not None:
                 d = unused.pop(pos)
                 out[d.action_id] = (
@@ -200,7 +212,8 @@ def responses_from_later_prompts_indexed(
     prompt_index.ensure_built()
 
     call_ids = {d.call_id for d in declared if d.call_id}
-    name_sig = tuple(d.name for d in declared)
+    model_declared = [d for d in declared if d.from_model]
+    name_sig = tuple(d.name for d in (model_declared or declared))
     min_pos = cur_pos + 1
 
     # Tag: 0 = by_id assistant match, 1 = by_names assistant match, 2 = unanchored tool_response

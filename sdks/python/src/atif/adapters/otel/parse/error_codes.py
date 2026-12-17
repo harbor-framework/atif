@@ -255,10 +255,22 @@ def _log_severity_priority(rec: ParsedOtelLogRecord) -> int | None:
         if sev_txt == label or sev_txt.startswith(label):
             return prio
     sev_num = rec.severity_number
+    parsed_num: int | None = None
     if isinstance(sev_num, int) and not isinstance(sev_num, bool):
-        if sev_num >= 21:
+        parsed_num = sev_num
+    elif isinstance(sev_num, str):
+        raw = sev_num.strip().upper()
+        if raw.isdigit():
+            parsed_num = int(raw)
+        else:
+            norm = raw.removeprefix("SEVERITY_NUMBER_")
+            for label, prio in _LOG_SEVERITY_RANK.items():
+                if norm == label or norm.startswith(label):
+                    return prio
+    if parsed_num is not None:
+        if parsed_num >= 21:
             return 0
-        if sev_num >= 17:
+        if parsed_num >= 17:
             return 3
     return None
 

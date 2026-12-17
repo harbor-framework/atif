@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
+from atif._json_utils import assert_json_serializable, ts_key
 from atif.adapters._common._helpers import first_present
 from atif.adapters._common.events import make_atif_event
 
@@ -136,6 +137,68 @@ def is_native_atif_log(rec: ParsedOtelLogRecord, ev_name: str | None = None) -> 
     return _try_native_atif_log(rec, resolved) is not None
 
 
+_R9_PATCH_KEYS = frozenset({"source", "metrics", "stop_reason", "step_id", "event_ids"})
+_R9_EMPTY_LIST_KEYS = frozenset({"content", "actions", "citations"})
+
+
+def _is_nonempty_str(val: Any) -> bool:
+    return type(val) is str and len(val) > 0
+
+
+def _validate_native_atif_structure(obj: Mapping[str, Any]) -> bool:
+    ev = obj.get("event")
+    if obj.get("type") != "event" or not isinstance(ev, Mapping):
+        return False
+    if not _is_nonempty_str(ev.get("event_id")) or not _is_nonempty_str(ev.get("timestamp")):
+        return False
+    try:
+        ts_key(ev["timestamp"])
+        assert_json_serializable(obj)
+    except (TypeError, ValueError):
+        return False
+
+    payloads = [k for k in ("session", "trajectory", "step", "action") if k in ev]
+    has_branch = "branch" in ev
+    if len(payloads) > 1 or (len(payloads) == 0 and not has_branch):
+        return False
+    if has_branch:
+        if any(k in ("session", "trajectory", "action") for k in payloads):
+            return False
+        branch = ev.get("branch")
+        if not isinstance(branch, Mapping):
+            return False
+        if "after_event_id" in branch:
+            after_id = branch["after_event_id"]
+            if after_id is not None and not _is_nonempty_str(after_id):
+                return False
+
+    if "session" in ev:
+        if not _is_nonempty_str(obj.get("session_id")) or "trajectory_id" in obj:
+            return False
+        return isinstance(ev["session"], Mapping)
+
+    if not _is_nonempty_str(obj.get("trajectory_id")):
+        return False
+    if "session_id" in obj and not _is_nonempty_str(obj.get("session_id")):
+        return False
+
+    if "trajectory" in ev:
+        traj = ev["trajectory"]
+        if not isinstance(traj, Mapping):
+            return False
+        if traj.get("parent_trajectory_id") == obj.get("trajectory_id"):
+            return False
+    if "step" in ev:
+        step = ev["step"]
+        if not isinstance(step, Mapping) or not _is_nonempty_str(step.get("source")):
+            return False
+    if "action" in ev:
+        action = ev["action"]
+        if not isinstance(action, Mapping) or not _is_nonempty_str(action.get("action_id")):
+            return False
+    return True
+
+
 def _try_native_atif_log(rec: ParsedOtelLogRecord, ev_name: str) -> dict[str, Any] | None:
     if ev_name not in NATIVE_ATIF_LOG_EVENTS and not (
         isinstance(rec.body, str) and ("ATIF-v2.0" in rec.body or '"type"' in rec.body)
@@ -145,30 +208,29 @@ def _try_native_atif_log(rec: ParsedOtelLogRecord, ev_name: str) -> dict[str, An
     if dec is None or dec.truncated or not isinstance(dec.value, Mapping):
         return None
     obj = dict(dec.value)
-    ev = obj.get("event")
-    if obj.get("type") != "event" or not isinstance(ev, Mapping):
-        return None
-    if not isinstance(ev.get("event_id"), str) or not isinstance(ev.get("timestamp"), str):
+    if not _validate_native_atif_structure(obj):
         return None
     try:
         from pydantic import ValidationError
 
         from atif.v2 import EventRecord
     except ImportError:
-        payload_keys = sum(k in ev for k in ("session", "trajectory", "step", "action"))
-        if payload_keys > 1 or (payload_keys == 0 and "branch" not in ev):
-            return None
-        if "session" in ev:
-            if not obj.get("session_id") or obj.get("trajectory_id"):
-                return None
-        elif not obj.get("trajectory_id"):
-            return None
         return obj
     try:
         EventRecord.model_validate(obj)
     except ValidationError:
         return None
     return obj
+
+
+def _is_r9_or_empty_agent_step_patch(raw_step: Mapping[str, Any]) -> bool:
+    for k, v in raw_step.items():
+        if k in _R9_PATCH_KEYS:
+            continue
+        if k in _R9_EMPTY_LIST_KEYS and isinstance(v, list) and not v:
+            continue
+        return False
+    return True
 
 
 def _is_native_subagent_event(rec_obj: Mapping[str, Any]) -> bool:
@@ -198,7 +260,11 @@ def _apply_native_overrides(
         raw_ag = raw_traj.get("agent")
         ag = {**(raw_ag if isinstance(raw_ag, Mapping) else {}), "name": agent_name_override}
         ev["trajectory"] = {**raw_traj, "agent": ag}
-    if isinstance(raw_step := ev.get("step"), Mapping) and raw_step.get("source") == "agent":
+    if (
+        isinstance(raw_step := ev.get("step"), Mapping)
+        and raw_step.get("source") == "agent"
+        and not _is_r9_or_empty_agent_step_patch(raw_step)
+    ):
         ev["step"] = {**raw_step, "agent_name": agent_name_override}
     return out
 
@@ -227,6 +293,7 @@ def _emit_log_tool_message(
         act_id = allocate_action_id(base_aid, rec.span_id or str(rec.index), traj_aids)
         if cid:
             t_state.call_to_action_id[cid] = act_id
+    t_state.completed_action_ids.add(act_id)
     action_d: dict[str, Any] = {
         "action_id": act_id,
         "output": log_content_parts(raw_c, allow_empty_text=True),
@@ -234,8 +301,7 @@ def _emit_log_tool_message(
     }
     if not declared:
         action_d["type"] = "tool"
-        if tname := attr_str(merged, ("name", "gen_ai.tool.name", "tool.name")):
-            action_d["name"] = tname
+        action_d["name"] = attr_str(merged, ("name", "gen_ai.tool.name", "tool.name")) or "tool"
     events.append(
         make_atif_event(
             session_id=t_state.session_id,
@@ -287,7 +353,6 @@ def emit_standalone_logs(
             trace_session_ids=trace_session_ids,
         )
 
-    action_ids_by_traj: dict[str, set[str]] = {}
     for rec, ev_name, merged, native in prepared:
         if native is not None:
             events.append(
@@ -319,10 +384,8 @@ def emit_standalone_logs(
 
         t_state = _traj(rec, merged)
         _ensure_log_traj_started(rec, merged, t_state, events, next_event_id)
-        traj_aids = action_ids_by_traj.get(t_state.trajectory_id)
-        if traj_aids is None:
-            traj_aids = set(t_state.call_to_action_id.values())
-            action_ids_by_traj[t_state.trajectory_id] = traj_aids
+        t_state.used_action_ids.update(t_state.call_to_action_id.values())
+        traj_aids = t_state.used_action_ids
 
         if is_details:
             fake_span = OtelSpan(

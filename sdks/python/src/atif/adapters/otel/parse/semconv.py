@@ -19,10 +19,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from atif.adapters._common._helpers import parse_json_safe
-
 from .classify import is_llm_span
-from .errors import error_info_category
+from .errors import error_info_category, is_error_finish_reason, is_explicit_ok_status
 from .flavor_meta import extract_flavor_model_params, extract_flavor_raw_tools
 from .messages import merge_span_details
 from .metadata import (
@@ -32,7 +30,14 @@ from .metadata import (
     extract_span_error_info,
     is_span_error,
 )
-from .salvage import attr_get, attr_str, decode_payload
+from .salvage import (
+    attr_get,
+    attr_str,
+    decode_payload,
+    is_empty_json_literal,
+    parse_json_strict_safe,
+    sanitize_json_value,
+)
 from .span_model import OtelSpan
 from .stop_reason import map_otel_stop_reason
 
@@ -80,8 +85,11 @@ def extract_model_meta_from_attrs(attrs: Mapping[str, Any]) -> dict[str, Any] | 
     )
     for out_k, src_k in param_keys:
         val = attr_get(attrs, src_k)
-        if val is not None and val != "":
-            params[out_k] = val
+        if val is None or val == "":
+            continue
+        clean_val = sanitize_json_value(val)
+        if clean_val is not None and clean_val != "":
+            params[out_k] = clean_val
     if not (model_name or provider_name or reasoning_effort or params):
         return None
     meta: dict[str, Any] = {}
@@ -92,7 +100,7 @@ def extract_model_meta_from_attrs(attrs: Mapping[str, Any]) -> dict[str, Any] | 
     if reasoning_effort:
         meta["reasoning_effort"] = reasoning_effort
     if params:
-        meta["parameters"] = params
+        meta["parameters"] = sanitize_json_value(params)
     return meta
 
 
@@ -138,10 +146,10 @@ def extract_tool_definitions_from_attrs(attrs: Mapping[str, Any]) -> list[dict[s
             or item.get("inputSchema")
         )
         if isinstance(schema, str):
-            p_schema = parse_json_safe(schema)
+            p_schema = parse_json_strict_safe(schema)
             schema = p_schema if isinstance(p_schema, Mapping) else None
         if isinstance(schema, Mapping):
-            td["input_schema"] = dict(schema)
+            td["input_schema"] = sanitize_json_value(dict(schema))
         out.append(td)
     return out
 
@@ -172,25 +180,42 @@ def resolve_trajectory_tools_and_skills(
     )
 
 
+def _merge_model_meta(
+    primary: dict[str, Any], fallback: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    if not fallback:
+        return primary
+    merged = {**fallback, **primary}
+    if isinstance(fallback.get("parameters"), Mapping) and isinstance(
+        primary.get("parameters"), Mapping
+    ):
+        merged["parameters"] = {**fallback["parameters"], **primary["parameters"]}
+    return merged
+
+
+def _span_eff_attrs(sp: OtelSpan) -> Mapping[str, Any]:
+    return merge_span_details(sp) if (sp.events or sp.logs) else sp.attrs
+
+
 def resolve_trajectory_model_meta(
     gov_span: OtelSpan,
     traj_spans: Sequence[OtelSpan],
 ) -> dict[str, Any] | None:
     """Finds the best-effort `ModelMetadata` across governing, LLM, and fallback spans."""
-    meta = extract_model_meta_from_attrs(gov_span.attrs) or extract_model_meta_from_attrs(
-        gov_span.resource_attrs
-    )
+    meta = extract_model_meta_from_attrs(
+        _span_eff_attrs(gov_span)
+    ) or extract_model_meta_from_attrs(gov_span.resource_attrs)
     if meta and meta.get("name"):
         return meta
     for sp in traj_spans:
         if is_llm_span(sp):
-            cand = extract_model_meta_from_attrs(sp.attrs)
+            cand = extract_model_meta_from_attrs(_span_eff_attrs(sp))
             if cand and cand.get("name"):
-                return {**cand, **meta} if meta else cand
+                return _merge_model_meta(cand, meta)
     for sp in traj_spans:
-        cand = extract_model_meta_from_attrs(sp.attrs)
+        cand = extract_model_meta_from_attrs(_span_eff_attrs(sp))
         if cand:
-            return {**cand, **meta} if meta else cand
+            return _merge_model_meta(cand, meta)
     return meta
 
 
@@ -201,11 +226,42 @@ def extract_agent_version(sp: OtelSpan) -> str | None:
     )
 
 
+def _extract_finish_reason_attr(attrs: Mapping[str, Any]) -> str | None:
+    for key in (
+        "gen_ai.response.finish_reasons",
+        "gen_ai.response.finish_reason",
+        "ai.response.finishReason",
+    ):
+        val = attr_get(attrs, key)
+        if isinstance(val, list):
+            items = [
+                item.strip()
+                for item in val
+                if isinstance(item, str) and item.strip() and not is_empty_json_literal(item)
+            ]
+            if items:
+                return next((x for x in items if is_error_finish_reason(x)), items[0])
+        elif isinstance(val, str):
+            stripped = val.strip()
+            if not stripped or is_empty_json_literal(stripped):
+                continue
+            dec = decode_payload(stripped)
+            if dec is not None and isinstance(dec.value, list):
+                items = [
+                    item.strip()
+                    for item in dec.value
+                    if isinstance(item, str) and item.strip() and not is_empty_json_literal(item)
+                ]
+                if items:
+                    return next((x for x in items if is_error_finish_reason(x)), items[0])
+                continue
+            return stripped
+    return None
+
+
 def build_trajectory_status_fields(gov_span: OtelSpan) -> dict[str, Any]:
     """Derives Trajectory `status` and structured `error` from an enclosing agent/root span."""
-    raw_finish = attr_str(
-        gov_span.attrs, ("gen_ai.response.finish_reason", "ai.response.finishReason")
-    )
+    raw_finish = _extract_finish_reason_attr(gov_span.attrs)
     err_info = extract_span_error_info(gov_span, finish_reason=raw_finish)
     cat = error_info_category(err_info)
     if map_otel_stop_reason(raw_finish, errored=err_info is not None, error_category=cat) == (
@@ -216,9 +272,7 @@ def build_trajectory_status_fields(gov_span: OtelSpan) -> dict[str, Any]:
         return {"status": "failed", "error": err_info}
     if gov_span.has_end_time and not is_llm_span(gov_span):
         return {"status": "completed"}
-    if gov_span.has_end_time and (
-        gov_span.status_code == 1 or str(gov_span.status_code).upper() in ("OK", "STATUS_CODE_OK")
-    ):
+    if gov_span.has_end_time and is_explicit_ok_status(gov_span.status_code):
         return {"status": "completed"}
     return {}
 

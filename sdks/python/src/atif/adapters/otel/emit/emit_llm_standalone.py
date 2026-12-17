@@ -53,8 +53,9 @@ def _emit_echoed_tool_responses(
         for tr in msg.get("tool_responses") or []:
             tr_id = clean_call_id(tr.get("id"))
             act_id = t_state.call_to_action_id.get(tr_id) if tr_id else None
-            if not act_id:
+            if not act_id or act_id in t_state.completed_action_ids:
                 continue
+            t_state.completed_action_ids.add(act_id)
             res_val = tr.get("response")
             res_err = bool(tr.get("errored"))
             act_done: dict[str, Any] = {
@@ -150,10 +151,19 @@ def emit_llm_span(
 ) -> None:
     """Emits ATIF-E events for a single standalone LLM span (e.g., from OTLP log details)."""
     sys_parts, inputs, outputs = extract_llm_messages(eff_attrs, scope_name=sp.scope_name)
+    if not sys_parts:
+        inline_sys = [
+            p
+            for msg in inputs
+            if msg.get("role") in ("system", "developer")
+            for p in (msg.get("parts") or [])
+        ]
+        if inline_sys:
+            sys_parts = inline_sys
     model_meta = extract_model_meta_from_attrs(eff_attrs)
     if sys_parts:
         s_hash = hashlib.sha256(
-            json.dumps(sys_parts, sort_keys=True, default=str).encode()
+            json.dumps(sys_parts, sort_keys=True, default=str).encode("utf-8", errors="replace")
         ).hexdigest()
         if s_hash != t_state.seen_system_hash:
             t_state.seen_system_hash = s_hash
@@ -201,11 +211,11 @@ def emit_llm_span(
     if cur_fps:
         t_state.seen_msg_fingerprints = cur_fps
 
-    used_aids = (
-        known_action_ids
-        if known_action_ids is not None
-        else set(t_state.call_to_action_id.values())
-    )
+    if known_action_ids is not None:
+        used_aids = known_action_ids
+    else:
+        t_state.used_action_ids.update(t_state.call_to_action_id.values())
+        used_aids = t_state.used_action_ids
     parts: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
     tc_seq = 0

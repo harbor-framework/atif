@@ -28,6 +28,9 @@ from .span_model import OtelSpan
 
 __all__ = ["extract_compaction_info", "is_compaction_declined", "is_compaction_span"]
 
+_INT32_MAX = (1 << 31) - 1
+_INT64_MAX = (1 << 63) - 1
+
 _TRIGGER_KEYS: tuple[str, ...] = ("gen_ai.compaction.trigger", "atif.compaction.trigger")
 _BOUNDARY_KEYS: tuple[str, ...] = ("gen_ai.compaction.boundary", "atif.compaction.boundary")
 _EVENT_START_KEYS: tuple[str, ...] = (
@@ -107,8 +110,9 @@ def extract_compaction_info(
 
     ev_start = attr_str(attrs, _EVENT_START_KEYS)
     step_start = attr_int(attrs, _STEP_START_KEYS)
-    if step_start is not None and step_start >= 0:
-        out["step_id_start"] = step_start
+    if step_start is not None:
+        if 1 <= step_start <= _INT32_MAX:
+            out["step_id_start"] = step_start
     elif ev_start is None:
         ev_start = attr_str(attrs, _STEP_START_KEYS)
     if ev_start:
@@ -116,18 +120,19 @@ def extract_compaction_info(
 
     ev_end = attr_str(attrs, _EVENT_END_KEYS)
     step_end = attr_int(attrs, _STEP_END_KEYS)
-    if step_end is not None and step_end >= 0:
-        out["step_id_end"] = step_end
+    if step_end is not None:
+        if 1 <= step_end <= _INT32_MAX:
+            out["step_id_end"] = step_end
     elif ev_end is None:
         ev_end = attr_str(attrs, _STEP_END_KEYS)
     if ev_end:
         out["event_id_end"] = ev_end
 
     tok_before = attr_int(attrs, _TOKENS_BEFORE_KEYS)
-    if tok_before is not None and tok_before >= 0:
+    if tok_before is not None and 0 <= tok_before <= _INT64_MAX:
         out["tokens_before"] = tok_before
     tok_after = attr_int(attrs, _TOKENS_AFTER_KEYS)
-    if tok_after is not None and tok_after >= 0:
+    if tok_after is not None and 0 <= tok_after <= _INT64_MAX:
         out["tokens_after"] = tok_after
 
     summary = (

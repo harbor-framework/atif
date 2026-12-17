@@ -258,6 +258,7 @@ def collect_tool_spans(
         for sp in spans
         if _cached_kind(sp, kind_cache) == SpanKind.TOOL
         and not is_merged_tool_span(sp)
+        and not enclosing_compaction_id(sp, span_by_id)
         and enclosing_tool_id(sp, span_by_id, kind_cache) is None
     ]
 

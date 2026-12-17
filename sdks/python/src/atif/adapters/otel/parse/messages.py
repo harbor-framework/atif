@@ -21,8 +21,6 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from atif.adapters._common._helpers import parse_json_safe
-
 from .flavors import (
     extract_indexed_messages,
     extract_vercel_ai_input,
@@ -31,7 +29,14 @@ from .flavors import (
 from .msg_norm import extract_system_text, normalize_genai_message, normalize_message_list
 from .pydantic_ai import extract_pydantic_ai_messages
 from .reasoning import allows_implicit_adk_reasoning
-from .salvage import attr_get, attr_str, decode_payload, is_empty_json_literal
+from .salvage import (
+    attr_get,
+    attr_str,
+    decode_payload,
+    is_empty_json_literal,
+    parse_json_strict_safe,
+    sanitize_json_value,
+)
 from .span_model import OtelSpan, ParsedOtelLogRecord
 
 REF_ATTR_PAIRS: tuple[tuple[str, str], ...] = (
@@ -76,14 +81,18 @@ FALLBACK_OUTPUT_KEYS: tuple[str, ...] = ("output.value", "traceloop.entity.outpu
 def extract_details_payload(obj: Any) -> dict[str, Any]:
     """Extracts GenAI fields from `gen_ai.client.inference.operation.details` payloads."""
     if isinstance(obj, str):
-        parsed = parse_json_safe(obj)
+        parsed = parse_json_strict_safe(obj)
         if isinstance(parsed, Mapping):
-            return dict(parsed)
+            return sanitize_json_value(dict(parsed))
         dec = decode_payload(obj)
-        return dict(dec.value) if (dec is not None and isinstance(dec.value, Mapping)) else {}
+        return (
+            sanitize_json_value(dict(dec.value))
+            if (dec is not None and isinstance(dec.value, Mapping))
+            else {}
+        )
     if not isinstance(obj, Mapping):
         return {}
-    return dict(obj)
+    return sanitize_json_value(dict(obj))
 
 
 def _absorb_attrs(merged: dict[str, Any], src: Mapping[str, Any], *, prefer: bool) -> None:
@@ -115,10 +124,16 @@ def _merge_event_into(merged: dict[str, Any], ev: Mapping[str, Any]) -> None:
         )
     elif ev_name in ("gen_ai.assistant.message", "gen_ai.choice"):
         raw_msg = ev_attrs.get("message")
+        if isinstance(raw_msg, str):
+            dec_msg = decode_payload(raw_msg)
+            if dec_msg is not None and isinstance(dec_msg.value, Mapping):
+                raw_msg = dec_msg.value
         msg_payload: dict[str, Any] = (
             dict(raw_msg) if isinstance(raw_msg, Mapping) else dict(ev_attrs)
         )
         msg_payload.setdefault("role", "assistant")
+        if "finish_reason" in ev_attrs and "finish_reason" not in msg_payload:
+            msg_payload["finish_reason"] = ev_attrs["finish_reason"]
         merged.setdefault("_event_outputs", []).append(msg_payload)
     elif ev_name == "gen_ai.tool.message":
         merged.setdefault("_event_inputs", []).append(
@@ -146,21 +161,34 @@ def _merge_log_into(merged: dict[str, Any], rec: ParsedOtelLogRecord) -> None:
         _absorb_attrs(merged, body_map, prefer=True)
     elif ev_name in ("gen_ai.user.message", "gen_ai.system.message"):
         role = "system" if "system" in ev_name else "user"
+        body_nonempty = (
+            rec.body
+            if rec.body is not None
+            and rec.body != {}
+            and not (isinstance(rec.body, str) and is_empty_json_literal(rec.body))
+            else None
+        )
         content_val = (
             body_map.get("content")
             if "content" in body_map
-            else (rec.body if rec.body is not None else rec.attrs.get("content"))
+            else (body_nonempty if body_nonempty is not None else rec.attrs.get("content"))
         )
         merged.setdefault("_event_inputs", []).append({"role": role, "content": content_val})
     elif ev_name in ("gen_ai.assistant.message", "gen_ai.choice"):
         raw_msg = body_map or rec.attrs
         nested_msg = raw_msg.get("message")
+        if isinstance(nested_msg, str):
+            dec_nested = decode_payload(nested_msg)
+            if dec_nested is not None and isinstance(dec_nested.value, Mapping):
+                nested_msg = dec_nested.value
         src_msg: dict[str, Any] = (
             dict(nested_msg) if isinstance(nested_msg, Mapping) else dict(raw_msg)
         )
         src_msg.setdefault("role", "assistant")
         if "finish_reason" in raw_msg and "finish_reason" not in src_msg:
             src_msg["finish_reason"] = raw_msg["finish_reason"]
+        elif "finish_reason" in rec.attrs and "finish_reason" not in src_msg:
+            src_msg["finish_reason"] = rec.attrs["finish_reason"]
         merged.setdefault("_event_outputs", []).append(src_msg)
     elif ev_name == "gen_ai.tool.message":
         src_tool = body_map or rec.attrs
@@ -341,5 +369,7 @@ def message_fingerprint(msg: Mapping[str, Any]) -> str:
         or ([msg["tool_response"]] if msg.get("tool_response") else []),
     }
     return hashlib.sha256(
-        json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode(
+            "utf-8", errors="replace"
+        )
     ).hexdigest()

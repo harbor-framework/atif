@@ -21,7 +21,7 @@ from collections.abc import Mapping
 
 from atif.adapters._common import clean_mcp_server_name
 
-from ..parse.classify import is_llm_span, is_tool_span
+from ..parse.classify import is_llm_span, is_merged_tool_span, is_tool_span
 from ..parse.messages import merge_span_details
 from ..parse.salvage import attr_str
 from ..parse.span_model import OtelSpan
@@ -65,11 +65,15 @@ def suppress_gateway_mcp_spans(
     suppressed_ids: set[str] = set()
     lifted_mcp: dict[str, dict[str, str]] = {}
     for sp in trace_spans_sorted:
-        if not is_tool_span(sp) or (sp.span_id and sp.span_id in suppressed_ids):
+        if (
+            not is_tool_span(sp)
+            or is_merged_tool_span(sp)
+            or (sp.span_id and sp.span_id in suppressed_ids)
+        ):
             continue
         sp_tid = span_traj.get(sp.span_id, root_traj_id)
         queue: deque[OtelSpan] = deque(children_map.get(sp.span_id, []) if sp.span_id else [])
-        visited: set[str] = set()
+        visited: set[str] = {sp.span_id} if sp.span_id else set()
         while queue:
             ch = queue.popleft()
             if ch.span_id:
@@ -77,6 +81,8 @@ def suppress_gateway_mcp_spans(
                     continue
                 visited.add(ch.span_id)
             if span_traj.get(ch.span_id, root_traj_id) != sp_tid:
+                continue
+            if is_llm_span(ch):
                 continue
             if _is_gateway_mcp_child(ch, sp):
                 if ch.span_id:

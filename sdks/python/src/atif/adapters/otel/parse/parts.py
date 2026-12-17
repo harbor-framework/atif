@@ -19,11 +19,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from atif.adapters._common._helpers import parse_json_safe
 from atif.adapters._common.normalize import parse_optional_bool
 
-from .reasoning import build_media_content_part, looks_like_base64_media, sniff_base64_mime
-from .salvage import decode_payload
+from .reasoning import (
+    build_media_content_part,
+    data_uri_mime,
+    looks_like_base64_media,
+    sniff_base64_mime,
+)
+from .salvage import decode_payload, parse_json_strict_safe, sanitize_json_value
 
 _ROLE_MAP: dict[str, str] = {
     "system": "system",
@@ -45,8 +49,27 @@ _REASONING_PART_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"}
 _TOOL_CALL_PART_TYPES = frozenset({"tool_call", "function_call", "tool_use"})
 _TOOL_RESP_PART_TYPES = frozenset({"tool_call_response", "tool_result", "function_response"})
 _MEDIA_PART_TYPES = frozenset(
-    {"blob", "uri", "file", "image", "image_url", "input_image", "audio", "video", "document"}
+    {
+        "blob",
+        "uri",
+        "file",
+        "image",
+        "image_url",
+        "input_image",
+        "audio",
+        "input_audio",
+        "video",
+        "document",
+    }
 )
+_DEFAULT_MEDIA_MIME_BY_TYPE: Mapping[str, str] = {
+    "image": "image/png",
+    "image_url": "image/png",
+    "input_image": "image/png",
+    "audio": "audio/mpeg",
+    "input_audio": "audio/mpeg",
+    "video": "video/mp4",
+}
 RECOGNIZED_PART_TYPES = (
     _TEXT_PART_TYPES
     | _REASONING_PART_TYPES
@@ -78,7 +101,7 @@ def is_content_part_list(items: list[Any]) -> bool:
             return False
         ptype = x.get("type")
         if isinstance(ptype, str):
-            if ptype.lower() not in RECOGNIZED_PART_TYPES:
+            if ptype.lower().replace("-", "_") not in RECOGNIZED_PART_TYPES:
                 return False
         elif "type" in x or not set(x).issubset(RECOGNIZED_UNTYPED_PART_KEYS):
             return False
@@ -94,15 +117,15 @@ def normalize_role(raw: Any, default: str = "user") -> str:
 def parse_tool_args(raw_args: Any) -> dict[str, Any]:
     """Parses raw string or mapping tool arguments into a `dict`."""
     if isinstance(raw_args, Mapping):
-        return dict(raw_args)
+        return sanitize_json_value(dict(raw_args))
     if isinstance(raw_args, str):
-        parsed = parse_json_safe(raw_args)
+        parsed = parse_json_strict_safe(raw_args)
         if isinstance(parsed, Mapping):
-            return dict(parsed)
+            return sanitize_json_value(dict(parsed))
         dec = decode_payload(raw_args)
         if dec is not None and isinstance(dec.value, Mapping):
-            return dict(dec.value)
-        return {"raw": raw_args} if raw_args else {}
+            return sanitize_json_value(dict(dec.value))
+        return {"raw": sanitize_json_value(raw_args)} if raw_args else {}
     return {}
 
 
@@ -110,10 +133,13 @@ def append_text_or_b64(content_parts: list[dict[str, Any]], text: str) -> None:
     """Appends `text` as a text part or sniffed base64 media part."""
     if not text:
         return
-    if looks_like_base64_media(text):
-        content_parts.append(build_media_content_part(sniff_base64_mime(text), data=text))
+    clean_text = sanitize_json_value(text)
+    if looks_like_base64_media(clean_text):
+        content_parts.append(
+            build_media_content_part(sniff_base64_mime(clean_text), data=clean_text)
+        )
     else:
-        content_parts.append({"text": text})
+        content_parts.append({"text": clean_text})
 
 
 def _extract_media_part(part: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -127,6 +153,10 @@ def _extract_media_part(part: Mapping[str, Any]) -> dict[str, Any] | None:
         iu = inner["image_url"]
         uri_raw = iu.get("url") if isinstance(iu, Mapping) else iu
     uri_str = str(uri_raw).strip() if isinstance(uri_raw, str) and uri_raw.strip() else None
+    if data_str and data_str.lower().startswith("data:"):
+        if not uri_str:
+            uri_str = data_str
+        data_str = None
     digest_raw = inner.get("digest") or part.get("digest")
     digest_str = (
         str(digest_raw).strip() if isinstance(digest_raw, str) and digest_raw.strip() else None
@@ -136,6 +166,18 @@ def _extract_media_part(part: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     mime_raw = inner.get("mime_type") or inner.get("mimeType") or inner.get("media_type")
     mime_str = str(mime_raw).strip() if isinstance(mime_raw, str) and mime_raw.strip() else ""
+    if not mime_str:
+        inferred_uri_mime = data_uri_mime(uri_str) if uri_str else None
+        inferred_b64_mime = (
+            sniff_base64_mime(data_str)
+            if data_str and sniff_base64_mime(data_str) != "application/octet-stream"
+            else None
+        )
+        if not inferred_uri_mime and not inferred_b64_mime:
+            ptype = str(part.get("type") or "").lower().replace("-", "_")
+            if not ptype and "image_url" in part:
+                ptype = "image_url"
+            mime_str = _DEFAULT_MEDIA_MIME_BY_TYPE.get(ptype, "")
     return build_media_content_part(mime_str, data=data_str, uri=uri_str, digest=digest_str)
 
 
@@ -222,13 +264,11 @@ def _handle_typed_part(
         append_tool_call(tool_calls, part)
         return True
     if ptype in _TOOL_RESP_PART_TYPES:
-        resp_val = part.get("response")
-        if resp_val is None:
-            resp_val = (
-                part.get("content")
-                if part.get("content") is not None
-                else (part.get("result") if part.get("result") is not None else "")
-            )
+        resp_val: Any = ""
+        for rkey in ("response", "content", "result", "output"):
+            if part.get(rkey) is not None:
+                resp_val = part[rkey]
+                break
         tool_responses.append(
             {
                 "id": str(
@@ -239,14 +279,16 @@ def _handle_typed_part(
                     or ""
                 ).strip(),
                 "name": str(part.get("name") or part.get("toolName") or "").strip(),
-                "response": resp_val,
+                "response": sanitize_json_value(resp_val),
                 "errored": _is_err_flag(part),
             }
         )
         return True
     if ptype in _MEDIA_PART_TYPES:
         media = _extract_media_part(part)
-        content_parts.append(media if media is not None else {"data": dict(part)})
+        content_parts.append(
+            media if media is not None else {"data": sanitize_json_value(dict(part))}
+        )
         return True
     return False
 
@@ -257,7 +299,7 @@ def _handle_part_dict(
     tool_calls: list[dict[str, Any]],
     tool_responses: list[dict[str, Any]],
 ) -> None:
-    ptype = str(part.get("type") or "").lower()
+    ptype = str(part.get("type") or "").lower().replace("-", "_")
     if _handle_typed_part(ptype, part, content_parts, tool_calls, tool_responses):
         return
     if isinstance(part.get("function_call"), Mapping):
@@ -292,12 +334,12 @@ def _handle_part_dict(
         return
     meaningful = {k: v for k, v in part.items() if v is not None and k != "thought_signature"}
     if any(k != "type" for k in meaningful):
-        content_parts.append({"data": meaningful})
+        content_parts.append({"data": sanitize_json_value(meaningful)})
 
 
 def _coerce_parts_sequence(raw_parts: Any, content_parts: list[dict[str, Any]]) -> list[Any] | None:
     if isinstance(raw_parts, str):
-        parsed = parse_json_safe(raw_parts)
+        parsed = parse_json_strict_safe(raw_parts)
         if isinstance(parsed, list):
             return parsed
         if raw_parts:

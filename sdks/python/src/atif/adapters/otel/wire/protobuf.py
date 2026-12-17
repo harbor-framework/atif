@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import struct
-from typing import Any
+from typing import Any, Literal
 
 from atif.adapters._common._proto_wire import WIRE_FIXED64, WIRE_LEN, WIRE_VARINT, decode_str
 
@@ -280,3 +280,84 @@ def decode_pb_export_logs_request(
             budget.take_container()
             resource_logs.append(_decode_pb_resource_logs(raw, budget))
     return {"resource_logs": resource_logs}
+
+
+_PB_SPAN_ONLY_FIELDS = frozenset(
+    {
+        (1, WIRE_LEN),
+        (2, WIRE_LEN),
+        (6, WIRE_VARINT),
+        (7, WIRE_FIXED64),
+        (8, WIRE_FIXED64),
+        (11, WIRE_LEN),
+        (15, WIRE_LEN),
+    }
+)
+_PB_LOG_ONLY_FIELDS = frozenset(
+    {
+        (1, WIRE_FIXED64),
+        (2, WIRE_VARINT),
+        (6, WIRE_LEN),
+        (10, WIRE_LEN),
+        (11, WIRE_FIXED64),
+        (12, WIRE_LEN),
+    }
+)
+
+
+def _classify_pb_inner_record(
+    buf: bytes | memoryview, budget: Budget
+) -> Literal["traces", "logs"] | None:
+    saw_span = False
+    saw_log = False
+    for fnum, wtype, _raw in iter_pb(buf, budget):
+        pair = (fnum, wtype)
+        if pair in _PB_SPAN_ONLY_FIELDS:
+            saw_span = True
+        elif pair in _PB_LOG_ONLY_FIELDS:
+            saw_log = True
+        if saw_span and saw_log:
+            return None
+    if saw_span:
+        return "traces"
+    if saw_log:
+        return "logs"
+    return None
+
+
+def detect_pb_otlp_kind(buf: bytes | bytearray | memoryview) -> Literal["traces", "logs"] | None:
+    """Sniff whether a binary protobuf buffer is an OTLP traces or logs export request."""
+    raw_bytes = bytes(buf)
+    if not raw_bytes:
+        return None
+    budget = Budget()
+    saw_traces = False
+    saw_logs = False
+    try:
+        for fnum, wtype, res_raw in iter_pb(raw_bytes, budget):
+            if fnum != 1 or wtype != WIRE_LEN:
+                return None
+            for rfnum, rwtype, scope_raw in iter_pb(res_raw, budget):
+                if rfnum not in (1, 2, 3) or rwtype != WIRE_LEN:
+                    return None
+                if rfnum != 2:
+                    continue
+                for sfnum, swtype, rec_raw in iter_pb(scope_raw, budget):
+                    if sfnum not in (1, 2, 3) or swtype != WIRE_LEN:
+                        return None
+                    if sfnum != 2:
+                        continue
+                    kind = _classify_pb_inner_record(rec_raw, budget)
+                    if kind == "traces":
+                        saw_traces = True
+                    elif kind == "logs":
+                        saw_logs = True
+                    if saw_traces and saw_logs:
+                        return None
+    except Exception:
+        return None
+    if saw_traces:
+        return "traces"
+    if saw_logs:
+        return "logs"
+    return None

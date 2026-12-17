@@ -110,6 +110,8 @@ class TrajectoryState:
     seen_system_hash: str | None = None
     seen_msg_fingerprints: list[str] = field(default_factory=list)
     call_to_action_id: dict[str, str] = field(default_factory=dict)
+    used_action_ids: set[str] = field(default_factory=set)
+    completed_action_ids: set[str] = field(default_factory=set)
 
 
 def flatten_spans(req: Mapping[str, Any]) -> list[OtelSpan]:
@@ -130,9 +132,12 @@ def flatten_spans(req: Mapping[str, Any]) -> list[OtelSpan]:
             for sp in ss.get("spans") or []:
                 if not isinstance(sp, Mapping):
                     continue
-                start_ns = parse_nano_int(sp.get("start_time_unix_nano"))
+                raw_start_ns = parse_nano_int(sp.get("start_time_unix_nano"))
                 raw_end_ns = parse_nano_int(sp.get("end_time_unix_nano"))
-                end_ns = raw_end_ns or start_ns
+                start_ns = raw_start_ns or raw_end_ns
+                end_ns = max(raw_end_ns, start_ns)
+                start_ts = ns_to_rfc3339(start_ns)
+                end_ts = start_ts if end_ns == start_ns else ns_to_rfc3339(end_ns)
                 status = sp.get("status") or {}
                 spans.append(
                     OtelSpan(
@@ -143,8 +148,8 @@ def flatten_spans(req: Mapping[str, Any]) -> list[OtelSpan]:
                         kind=sp.get("kind", 0),
                         start_ns=start_ns,
                         end_ns=end_ns,
-                        start_ts=ns_to_rfc3339(start_ns),
-                        end_ts=ns_to_rfc3339(end_ns),
+                        start_ts=start_ts,
+                        end_ts=end_ts,
                         resource_attrs=res_attrs,
                         scope_name=scope_name,
                         scope_version=scope_version,
@@ -192,8 +197,8 @@ def flatten_logs(req: Mapping[str, Any]) -> list[ParsedOtelLogRecord]:
             for rec in sl.get("log_records") or []:
                 if not isinstance(rec, Mapping):
                     continue
-                t_ns = parse_nano_int(
-                    rec.get("time_unix_nano") or rec.get("observed_time_unix_nano")
+                t_ns = parse_nano_int(rec.get("time_unix_nano")) or parse_nano_int(
+                    rec.get("observed_time_unix_nano")
                 )
                 attrs = dict(rec.get("attributes") or {})
                 event_name = (

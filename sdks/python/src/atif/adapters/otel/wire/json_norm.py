@@ -335,13 +335,23 @@ def is_protobuf_payload(payload: bytes | bytearray, content_type: str | None) ->
             return True
         if "json" in ct:
             return False
-    return not bytes(payload).lstrip().startswith((b"{", b"["))
+    raw = bytes(payload)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return not raw.lstrip().startswith((b"{", b"["))
 
 
 def load_json_object(text: str | bytes, what: str) -> Mapping[str, Any]:
     """Parses `text` into a JSON object mapping, mapping deep nesting to `OtlpLimitError`."""
+    if isinstance(text, (bytes, bytearray)):
+        raw_bytes = bytes(text)
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raw_bytes = raw_bytes[3:]
+        clean: str | bytes = raw_bytes
+    else:
+        clean = text.lstrip("\ufeff")
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(clean)
     except RecursionError as exc:
         raise OtlpLimitError(f"OTLP {what} payload JSON nesting is too deep") from exc
     if not isinstance(parsed, Mapping):

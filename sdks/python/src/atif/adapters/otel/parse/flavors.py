@@ -20,10 +20,12 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .msg_norm import normalize_genai_message, normalize_message_list
-from .parts import parse_tool_args
-from .reasoning import build_media_content_part, data_uri_mime
-from .salvage import attr_get, attr_str, decode_payload, is_pure_digits
+from atif.adapters._common.normalize import parse_optional_bool
+
+from .msg_norm import normalize_genai_message, normalize_message_list, parts_to_tool_response
+from .parts import normalize_role, parse_tool_args
+from .reasoning import build_media_content_part, data_uri_mime, promote_implicit_reasoning
+from .salvage import attr_get, attr_str, decode_payload, is_pure_digits, sanitize_json_value
 
 
 def _collect_openinference_multimodal(slot: Mapping[str, Any], parts: list[dict[str, Any]]) -> None:
@@ -118,11 +120,42 @@ def parse_indexed_messages(
         tcs = _collect_indexed_tool_calls(slot)
         if tcs:
             msg_raw["tool_calls"] = tcs
-        norm = normalize_genai_message(msg_raw, implicit_reasoning=implicit_reasoning)
-        if norm is None:
-            continue
+        oi_parts: list[dict[str, Any]] = []
         if strip_message:
-            _collect_openinference_multimodal(slot, norm["parts"])
+            _collect_openinference_multimodal(slot, oi_parts)
+        norm_opt = normalize_genai_message(msg_raw, implicit_reasoning=implicit_reasoning)
+        if norm_opt is None:
+            if not oi_parts:
+                continue
+            norm: dict[str, Any] = {
+                "role": normalize_role(role, default=default_role),
+                "parts": list(oi_parts),
+                "tool_calls": [],
+                "tool_responses": [],
+                "tool_response": None,
+                "finish_reason": slot.get("finish_reason"),
+            }
+            if implicit_reasoning:
+                promote_implicit_reasoning(norm)
+        else:
+            norm = norm_opt
+            if oi_parts:
+                norm["parts"].extend(oi_parts)
+        if norm["role"] == "tool" and not norm["tool_responses"] and norm["parts"]:
+            raw_err = (
+                slot.get("is_error") if slot.get("is_error") is not None else slot.get("errored")
+            )
+            parsed_err = parse_optional_bool(raw_err)
+            norm["tool_responses"].append(
+                {
+                    "id": str(slot.get("tool_call_id") or slot.get("id") or "").strip(),
+                    "name": str(slot.get("name") or "").strip(),
+                    "response": sanitize_json_value(parts_to_tool_response(norm["parts"], "")),
+                    "errored": parsed_err if parsed_err is not None else bool(raw_err),
+                }
+            )
+            norm["tool_response"] = norm["tool_responses"][0]
+            norm["parts"] = []
         if norm["parts"] or norm["tool_calls"] or norm["tool_responses"]:
             messages.append(norm)
     return messages

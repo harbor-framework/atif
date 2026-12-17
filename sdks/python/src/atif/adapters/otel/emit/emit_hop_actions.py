@@ -26,6 +26,7 @@ from atif.adapters._common.events import make_atif_event
 
 from ..graph.descendant_errors import find_tool_descendant_error
 from ..graph.hop import Hop
+from ..graph.hop_grouping import timing_span
 from ..graph.prompt_index import ScopePromptIndex, responses_from_later_prompts_indexed
 from ..graph.scope import ScopeMap
 from ..graph.tool_binding import DeclaredToolCall, allocate_action_id
@@ -71,7 +72,7 @@ def emit_system_if_changed(
     """Emits a system step when the hop's system instructions differ from the previous hash."""
     if not hop.content.system_text:
         return
-    sys_hash = hashlib.sha256(hop.content.system_text.encode("utf-8")).hexdigest()
+    sys_hash = hashlib.sha256(hop.content.system_text.encode("utf-8", errors="replace")).hexdigest()
     if sys_hash == t_state.seen_system_hash:
         return
     t_state.seen_system_hash = sys_hash
@@ -185,6 +186,7 @@ def declare_hop_actions(
                 name=extract_tool_name(ts),
                 arguments=_merged_tool_args(ts),
                 tool_span=ts,
+                from_model=False,
             )
         )
         extra_refs.append({"type": "action", "action_id": aid})
@@ -233,9 +235,11 @@ def emit_hop_action_completions(  # noqa: PLR0913 - structured completion emitte
     hop_ids_by_scope: Mapping[int, Sequence[int]] | None = None,
     children_map: Mapping[str, Sequence[OtelSpan]] | None = None,
     kind_cache: dict[int, SpanKind] | None = None,
+    timing_end_ns: int | None = None,
 ) -> None:
     """Emits clamped action-result events for all declared tool calls of a hop."""
     primary = hop.primary
+    eff_timing_end_ns = timing_end_ns if timing_end_ns is not None else timing_span(hop).end_ns
     history: dict[str, tuple[int, Any, bool]] | None = None
     min_ev_ns = primary.start_ns + 1_000
     cache = kind_cache if kind_cache is not None else {}
@@ -300,11 +304,13 @@ def emit_hop_action_completions(  # noqa: PLR0913 - structured completion emitte
         if hist_hit is not None:
             res_ns, res_val, res_err = hist_hit
             ev_ns = max(res_ns - 1, min_ev_ns)
+            action_start_ns = d.tool_span.start_ns if d.tool_span is not None else eff_timing_end_ns
+            end_ns = max(ev_ns, action_start_ns)
             res_act: dict[str, Any] = {
                 "action_id": d.action_id,
                 "errored": res_err,
                 "output": build_tool_output_parts(res_val) or [{"text": ""}],
-                "end_time": ns_to_rfc3339(ev_ns),
+                "end_time": ns_to_rfc3339(end_ns),
             }
             if res_err:
                 res_act["error"] = build_error_info(

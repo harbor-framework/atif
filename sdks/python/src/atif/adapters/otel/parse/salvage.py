@@ -26,6 +26,52 @@ from typing import Any
 _MAX_SALVAGE_ATTEMPTS = 64
 _MAX_SALVAGE_DEPTH = 64
 _EMPTY_JSON_LITERALS = frozenset({"", "{}", "[]", "null", "n/a", '""'})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_str(text: str) -> str:
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+    return text
+
+
+def sanitize_json_value(val: Any) -> Any:
+    """Strip lone UTF-16 surrogates and non-finite floats recursively."""
+    if isinstance(val, str):
+        return _sanitize_str(val)
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, list):
+        return [sanitize_json_value(x) for x in val]
+    if isinstance(val, Mapping):
+        return {
+            _sanitize_str(str(k)): sanitize_json_value(v)
+            for k, v in val.items()
+            if not (isinstance(v, float) and not math.isfinite(v))
+        }
+    return val
+
+
+def loads_strict_json(text: str) -> Any:
+    """Parse JSON rejecting NaN/Infinity and stripping any lone UTF-16 surrogates."""
+    return sanitize_json_value(json.loads(text, parse_constant=_reject_non_finite))
+
+
+def parse_json_strict_safe(val: Any) -> Any:
+    """Parse a JSON string rejecting non-finite constants and lone surrogates."""
+    if not isinstance(val, str):
+        return sanitize_json_value(val)
+    s = val.strip()
+    if not s:
+        return _sanitize_str(val)
+    try:
+        return loads_strict_json(s)
+    except (ValueError, TypeError, RecursionError):
+        return _sanitize_str(val)
 
 
 def is_empty_json_literal(text: str) -> bool:
@@ -117,26 +163,34 @@ def is_pure_digits(text: str) -> bool:
     return bool(s) and s.isascii() and s.isdigit()
 
 
+def _has_even_backslashes(text: str, pos: int) -> bool:
+    bs_count = 0
+    idx = pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        bs_count += 1
+        idx -= 1
+    return bs_count % 2 == 0
+
+
 def _trim_partial_unicode_escape(text: str) -> str:
     pos = text.rfind("\\u")
-    if pos >= 0:
-        bs_count = 0
-        idx = pos - 1
-        while idx >= 0 and text[idx] == "\\":
-            bs_count += 1
-            idx -= 1
-        if bs_count % 2 == 0:
-            tail = text[pos + 2 :]
-            if len(tail) < 4 and all(ch in "0123456789abcdefABCDEF" for ch in tail):
-                return text[:pos]
+    if pos >= 0 and _has_even_backslashes(text, pos):
+        tail = text[pos + 2 :]
+        if len(tail) < 4 and all(ch in _HEX_DIGITS for ch in tail):
+            text = text[:pos]
+    # Also strip a now-trailing unpaired high surrogate (\uD800..\uDBFF).
+    if len(text) >= 6 and text[-6:-4] == "\\u" and _has_even_backslashes(text, len(text) - 6):
+        hex4 = text[-4:]
+        if all(ch in _HEX_DIGITS for ch in hex4) and 0xD800 <= int(hex4, 16) <= 0xDBFF:
+            text = text[:-6]
     return text
 
 
 def _try_close_json(prefix: str, stack: Sequence[str]) -> Any | None:
     candidate = prefix.rstrip().removesuffix(",") + "".join(reversed(stack))
     try:
-        return json.loads(candidate)
-    except (json.JSONDecodeError, RecursionError):
+        return loads_strict_json(candidate)
+    except (ValueError, RecursionError):
         return None
 
 
@@ -173,8 +227,8 @@ def _scan_json_boundaries(
 def parse_json_lenient(text: str) -> Any | None:
     """Parses `text` as JSON, repairing a truncated tail up to 64 element boundaries."""
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+        return loads_strict_json(text)
+    except (ValueError, RecursionError):
         pass
 
     scanned = _scan_json_boundaries(text)
@@ -208,8 +262,8 @@ def parse_jsonl_array(text: str) -> list[Any] | None:
         if not line:
             continue
         try:
-            items.append(json.loads(line))
-        except (json.JSONDecodeError, RecursionError):
+            items.append(loads_strict_json(line))
+        except (ValueError, RecursionError):
             return None
     return items if len(items) > 1 else None
 
@@ -218,10 +272,10 @@ def _decode_str_payload(stripped: str) -> DecodedPayload | None:
     if is_empty_json_literal(stripped):
         return None
     if not stripped.startswith(("{", "[")):
-        return DecodedPayload(value=stripped, truncated=False)
+        return DecodedPayload(value=_sanitize_str(stripped), truncated=False)
     try:
-        return DecodedPayload(value=json.loads(stripped), truncated=False)
-    except (json.JSONDecodeError, RecursionError):
+        return DecodedPayload(value=loads_strict_json(stripped), truncated=False)
+    except (ValueError, RecursionError):
         pass
     jsonl = parse_jsonl_array(stripped)
     if jsonl is not None:
@@ -242,7 +296,7 @@ def decode_payload(val: Any) -> DecodedPayload | None:
         return _decode_str_payload(val.strip())
     if isinstance(val, (Mapping, list)) and not val:
         return None
-    return DecodedPayload(value=val, truncated=False)
+    return DecodedPayload(value=sanitize_json_value(val), truncated=False)
 
 
 def unwrap_tool_envelope(val: Any) -> Any | None:

@@ -50,6 +50,7 @@ class DeclaredToolCall:
     name: str
     arguments: dict[str, Any]
     tool_span: OtelSpan | None = None
+    from_model: bool = True
 
 
 def allocate_action_id(base: str, span_id: str, used_action_ids: set[str]) -> str:

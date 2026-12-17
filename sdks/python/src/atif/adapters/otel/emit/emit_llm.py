@@ -252,6 +252,7 @@ def emit_hop_step(  # noqa: PLR0913 - structured hop emitter carrying trace/scop
     compaction: Mapping[str, Any] | None = None,
     children_map: Mapping[str, Sequence[OtelSpan]] | None = None,
     kind_cache: dict[int, SpanKind] | None = None,
+    step_event_of_tool: dict[str, str] | None = None,
 ) -> str:
     """Emits system (if changed), agent step, and clamped action completion events for one hop."""
     _ = hi
@@ -320,6 +321,14 @@ def emit_hop_step(  # noqa: PLR0913 - structured hop emitter carrying trace/scop
         )
     )
     t_state.last_step_event_id = ag_eid
+    if step_event_of_tool is not None:
+        for d in declared:
+            if d.tool_span is not None and d.tool_span.span_id:
+                step_event_of_tool[d.tool_span.span_id] = ag_eid
+        for c_idx in unpaired_children:
+            c_span = scopes.scopes[c_idx].invoke
+            if c_span is not None and c_span.span_id:
+                step_event_of_tool[c_span.span_id] = ag_eid
 
     emit_hop_action_completions(
         hop=hop,
@@ -340,5 +349,6 @@ def emit_hop_step(  # noqa: PLR0913 - structured hop emitter carrying trace/scop
         hop_ids_by_scope=hop_ids_by_scope,
         children_map=children_map,
         kind_cache=kind_cache,
+        timing_end_ns=timing.end_ns,
     )
     return ag_eid

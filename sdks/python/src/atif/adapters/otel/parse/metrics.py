@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -56,10 +57,12 @@ _SEMCONV_REASONING_KEYS = (
     "gen_ai.usage.reasoning.output_tokens",
     "gen_ai.usage.text.output_tokens",
 )
+_INT64_MAX = (1 << 63) - 1
 _GOOGLE_GEMINI_PROVIDERS = frozenset(
     {
         "google",
         "google_genai",
+        "google_vertex",
         "vertex_ai",
         "gcp.vertex_ai",
         "gcp.gen_ai",
@@ -107,7 +110,7 @@ _RESPONSE_ID_KEYS = ("gen_ai.response.id", "llm.response.id", "ai.response.id")
 
 
 def _clamp_non_neg(val: int | None) -> int | None:
-    return max(0, val) if val is not None else None
+    return min(_INT64_MAX, max(0, val)) if val is not None else None
 
 
 def extract_step_metrics(
@@ -150,11 +153,13 @@ def extract_step_metrics(
 
     cost_usd = attr_float(eff_attrs, _COST_KEYS)
     ttft_sec = attr_float(eff_attrs, _TTFT_SECS_KEYS)
-    ttft_ms = (
-        round(ttft_sec * 1000.0, 3)
-        if ttft_sec is not None and ttft_sec >= 0
-        else attr_float(eff_attrs, _TTFT_MS_KEYS)
-    )
+    ttft_ms: float | None = None
+    if ttft_sec is not None and ttft_sec >= 0:
+        scaled_ttft = ttft_sec * 1000.0
+        if math.isfinite(scaled_ttft):
+            ttft_ms = round(scaled_ttft, 3)
+    if ttft_ms is None:
+        ttft_ms = attr_float(eff_attrs, _TTFT_MS_KEYS)
     eff_resp_id = response_id or attr_str(eff_attrs, _RESPONSE_ID_KEYS)
 
     base_in: int | None = raw_in if raw_in is not None else inclusive_in
@@ -171,7 +176,9 @@ def extract_step_metrics(
     )
     has_semconv_cache = attr_int(eff_attrs, _SEMCONV_CACHE_KEYS) is not None
     has_legacy_cache = attr_int(eff_attrs, _LEGACY_CACHE_KEYS) is not None
-    cache_sum = (cache_read or 0) + (cache_write or 0)
+    if cache_write is not None and (cache_read or 0) + cache_write > _INT64_MAX:
+        cache_write = max(0, _INT64_MAX - (cache_read or 0))
+    cache_sum = min(_INT64_MAX, (cache_read or 0) + (cache_write or 0))
     additive_cache = (
         base_in is not None
         and cache_sum > 0
@@ -189,7 +196,8 @@ def extract_step_metrics(
     has_semconv_reasoning = attr_int(eff_attrs, _SEMCONV_REASONING_KEYS) is not None
     has_inclusive_reasoning = attr_int(eff_attrs, _INCLUSIVE_REASONING_KEYS) is not None
     is_google_or_gemini = not is_anthropic_or_bedrock and (
-        provider in _GOOGLE_GEMINI_PROVIDERS or (not provider and "gemini" in model)
+        provider in _GOOGLE_GEMINI_PROVIDERS
+        or (provider in ("", "google_cloud") and "gemini" in model)
     )
     out_from_exclusive_source = raw_out is not None or out_from_adk
     additive_reasoning = (
@@ -218,12 +226,21 @@ def extract_step_metrics(
             additive_reasoning=additive_reasoning,
         )
     )
+    for tok_k in (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    ):
+        if tok_k in metrics:
+            metrics[tok_k] = min(_INT64_MAX, metrics[tok_k])
     if cost_usd is not None and cost_usd >= 0:
         metrics["cost_usd"] = cost_usd
         metrics["cost_source"] = "reported"
-    if ttft_ms is not None and ttft_ms >= 0:
+    if ttft_ms is not None and math.isfinite(ttft_ms) and ttft_ms >= 0:
         metrics["time_to_first_token_ms"] = ttft_ms
-    if duration_ms is not None and duration_ms >= 0:
+    if duration_ms is not None and math.isfinite(duration_ms) and duration_ms >= 0:
         metrics["duration_ms"] = round(duration_ms, 3)
     if eff_resp_id:
         metrics["response_id"] = eff_resp_id

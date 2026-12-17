@@ -229,7 +229,7 @@ def error_info_category(err_info: Mapping[str, Any] | None) -> str | None:
 
 def _has_non_cancellation_signal(sp: OtelSpan, attrs: Mapping[str, Any]) -> bool:
     http_code = extract_http_status_code(attrs)
-    if http_code is not None and http_code >= 400:
+    if http_code is not None and http_code >= 400 and http_code != 499:
         return True
     grpc_code = extract_grpc_status_code(attrs)
     if grpc_code is not None and grpc_code != "CANCELLED":

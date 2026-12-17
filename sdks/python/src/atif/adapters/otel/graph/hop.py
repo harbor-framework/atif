@@ -319,7 +319,7 @@ def resolve_hop(group: Sequence[OtelSpan]) -> HopContent:
         if ev_sys and hop.system_text is None:
             hop.system_text = ev_sys
 
-    hop.finish_reason = extract_finish_reason(span_maps, log_maps, logs)
+    hop.finish_reason = extract_finish_reason(span_maps, log_maps, logs, spans=inner_first)
 
     resolved_bases = {
         base_key

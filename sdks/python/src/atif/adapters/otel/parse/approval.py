@@ -21,7 +21,10 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
-from .salvage import attr_str
+from atif._json_utils import ts_key
+from atif.adapters._common._helpers import normalize_timestamp
+
+from .salvage import attr_get, attr_str
 from .span_model import OtelSpan
 
 _DECISION_KEYS: tuple[str, ...] = (
@@ -133,7 +136,20 @@ def extract_span_approval(sp: OtelSpan) -> dict[str, Any] | None:
     reviewer = attr_str(attrs, _REVIEWER_KEYS)
     if reviewer:
         out["reviewer"] = reviewer
-    decision_time = attr_str(attrs, _TIME_KEYS)
+    decision_time = ""
+    for key in _TIME_KEYS:
+        raw_time = attr_get(attrs, key)
+        if raw_time is None or raw_time == "":
+            continue
+        norm_ts = normalize_timestamp(raw_time)
+        if not norm_ts:
+            continue
+        try:
+            ts_key(norm_ts)
+        except ValueError:
+            continue
+        decision_time = norm_ts
+        break
     if decision_time:
         out["decision_time"] = decision_time
     elif sp.has_end_time and sp.end_ts:

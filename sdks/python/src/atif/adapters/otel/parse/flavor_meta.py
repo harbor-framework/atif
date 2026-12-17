@@ -37,6 +37,7 @@ _INVOCATION_PARAM_KEYS = frozenset(
 
 
 _KNOWN_MODALITIES = frozenset({"image", "audio", "video", "document"})
+_INT64_MAX = (1 << 63) - 1
 
 
 def _adk_usage_mapping(amap: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -113,9 +114,9 @@ def extract_adk_granular_usage(
             if model_name:
                 entry["model_name"] = model_name
             if in_t > 0:
-                entry["input_tokens"] = in_t
+                entry["input_tokens"] = min(_INT64_MAX, in_t)
             if out_t > 0:
-                entry["output_tokens"] = out_t
+                entry["output_tokens"] = min(_INT64_MAX, out_t)
             out.append(entry)
         return out
     return []

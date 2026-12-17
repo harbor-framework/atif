@@ -41,6 +41,7 @@ def build_scope_header_patch(  # noqa: PLR0913 - structured trajectory header bu
     known_trajs: Mapping[str, TrajectoryState],
     action_of_tool: Mapping[str, tuple[str, dict[str, Any]]],
     cwd: str,
+    step_event_of_tool: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Builds the ATIF v2.0 trajectory header patch and default environment name for a scope."""
     agent_meta = build_agent_meta_from_spans(
@@ -94,10 +95,18 @@ def build_scope_header_patch(  # noqa: PLR0913 - structured trajectory header bu
             parent_aid = action_of_tool[sc.invoke.span_id][0]
         if parent_aid:
             patch["parent_action_id"] = parent_aid
-        if (
-            sc.parent_tool is None
-            and parent_tid in known_trajs
-            and known_trajs[parent_tid].last_step_event_id
-        ):
-            patch["parent_event_id"] = known_trajs[parent_tid].last_step_event_id
+        if sc.parent_tool is None:
+            spawn_eid = (
+                step_event_of_tool.get(sc.invoke.span_id)
+                if (step_event_of_tool is not None and sc.invoke is not None)
+                else None
+            )
+            if spawn_eid:
+                patch["parent_event_id"] = spawn_eid
+            elif (
+                not parent_aid
+                and parent_tid in known_trajs
+                and known_trajs[parent_tid].last_step_event_id
+            ):
+                patch["parent_event_id"] = known_trajs[parent_tid].last_step_event_id
     return patch, env_name

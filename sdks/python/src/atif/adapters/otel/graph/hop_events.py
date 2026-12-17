@@ -72,8 +72,14 @@ def _extract_span_event_messages(
         )
     elif ev_name in ("gen_ai.assistant.message", "gen_ai.choice"):
         raw_msg = ev_attrs.get("message")
+        if isinstance(raw_msg, str):
+            dec_msg = decode_payload(raw_msg)
+            if dec_msg is not None and isinstance(dec_msg.value, Mapping):
+                raw_msg = dec_msg.value
         payload = dict(raw_msg) if isinstance(raw_msg, Mapping) else dict(ev_attrs)
         payload.setdefault("role", "assistant")
+        if "finish_reason" in ev_attrs and "finish_reason" not in payload:
+            payload["finish_reason"] = ev_attrs["finish_reason"]
         target = legacy_in if (ev_name == "gen_ai.assistant.message" and asst_to_in) else legacy_out
         target.extend(
             normalize_message_list(
@@ -125,7 +131,16 @@ def collect_event_and_log_messages(
     for rec in logs:
         ev_name = log_event_name(rec)
         dec_body = decode_payload(rec.body) if rec.body is not None else None
-        body_val = dec_body.value if dec_body is not None else rec.body
+        if dec_body is not None:
+            body_val: Any = dec_body.value
+        elif (
+            rec.body is None
+            or rec.body == {}
+            or (isinstance(rec.body, str) and is_empty_json_literal(rec.body))
+        ):
+            body_val = None
+        else:
+            body_val = rec.body
         payload = body_val if body_val is not None else _log_attr_payload(rec.attrs)
         if ev_name == "gen_ai.system.message":
             txt = extract_system_text(
@@ -147,6 +162,12 @@ def collect_event_and_log_messages(
         elif ev_name == "gen_ai.tool.message" and payload is not None:
             legacy_in.extend(normalize_message_list(payload, default_role="tool"))
         elif ev_name == "gen_ai.choice" and payload is not None:
+            if (
+                isinstance(payload, Mapping)
+                and "finish_reason" in rec.attrs
+                and "finish_reason" not in payload
+            ):
+                payload = {**payload, "finish_reason": rec.attrs["finish_reason"]}
             legacy_out.extend(
                 normalize_message_list(
                     payload, default_role="assistant", implicit_reasoning=implicit_reasoning
@@ -185,6 +206,7 @@ def extract_finish_reason(
     span_maps: Sequence[Mapping[str, Any]],
     log_maps: Sequence[Mapping[str, Any]],
     logs: Sequence[ParsedOtelLogRecord],
+    spans: Sequence[OtelSpan] = (),
 ) -> str | None:
     """Extracts the first finish reason across span attrs, log attrs, ADK response, and choices."""
     all_maps = (*span_maps, *log_maps)
@@ -200,12 +222,28 @@ def extract_finish_reason(
             fr = dec.value.get("finish_reason")
             if isinstance(fr, str) and fr.strip() and not is_empty_json_literal(fr):
                 return fr.strip()
+    for sp in spans:
+        for ev in sp.events:
+            if str(ev.get("name") or "") != "gen_ai.choice":
+                continue
+            raw_a = ev.get("attributes")
+            if isinstance(raw_a, Mapping):
+                fr = raw_a.get("finish_reason")
+                if isinstance(fr, str) and fr.strip() and not is_empty_json_literal(fr):
+                    return fr.strip()
     for rec in logs:
         if log_event_name(rec) == "gen_ai.choice":
             dec_b = decode_payload(rec.body) if rec.body is not None else None
-            bval: Any = dec_b.value if dec_b is not None else (rec.body or rec.attrs)
+            bval: Any = (
+                dec_b.value
+                if dec_b is not None
+                else (rec.body if isinstance(rec.body, Mapping) and rec.body else rec.attrs)
+            )
             if isinstance(bval, Mapping):
                 fr = bval.get("finish_reason")
                 if isinstance(fr, str) and fr.strip() and not is_empty_json_literal(fr):
                     return fr.strip()
+            fr_attr = rec.attrs.get("finish_reason")
+            if isinstance(fr_attr, str) and fr_attr.strip() and not is_empty_json_literal(fr_attr):
+                return fr_attr.strip()
     return None

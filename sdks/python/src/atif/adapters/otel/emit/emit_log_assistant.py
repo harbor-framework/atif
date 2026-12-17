@@ -19,7 +19,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from atif.adapters._common._helpers import parse_json_safe
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.events import make_atif_event
 
@@ -31,7 +30,7 @@ from ..parse.metrics import extract_step_metrics
 from ..parse.msg_norm import normalize_genai_message
 from ..parse.parts import is_content_part_list, parse_parts_with_thought_flag
 from ..parse.reasoning import allows_implicit_adk_reasoning
-from ..parse.salvage import attr_str
+from ..parse.salvage import attr_str, decode_payload, parse_json_strict_safe, sanitize_json_value
 from ..parse.semconv import extract_model_meta_from_attrs, map_otel_stop_reason
 from ..parse.span_model import ParsedOtelLogRecord, TrajectoryState
 
@@ -39,17 +38,17 @@ from ..parse.span_model import ParsedOtelLogRecord, TrajectoryState
 def log_content_parts(raw_c: Any, *, allow_empty_text: bool = False) -> list[dict[str, Any]]:
     """Normalizes scalar, mapping, or list OTLP log content into ATIF content parts."""
     if isinstance(raw_c, str):
-        parsed = parse_json_safe(raw_c)
+        parsed = parse_json_strict_safe(raw_c)
         if isinstance(parsed, list) and is_content_part_list(parsed):
             raw_c = parsed
     if isinstance(raw_c, list):
         parts, _, _, _ = parse_parts_with_thought_flag(raw_c)
-        return parts or [{"data": {"items": raw_c}}]
+        return parts or [{"data": {"items": sanitize_json_value(raw_c)}}]
     if isinstance(raw_c, Mapping):
-        return [{"data": dict(raw_c)}]
+        return [{"data": sanitize_json_value(dict(raw_c))}]
     if raw_c is None:
         return [{"text": ""}] if allow_empty_text else []
-    return [{"text": str(raw_c)}]
+    return [{"text": sanitize_json_value(str(raw_c))}]
 
 
 def emit_log_assistant(
@@ -63,8 +62,14 @@ def emit_log_assistant(
 ) -> None:
     """Emits an ATIF agent step for a standalone assistant/choice OTLP log record."""
     raw_msg = merged.get("message")
+    if isinstance(raw_msg, str):
+        dec_msg = decode_payload(raw_msg)
+        if dec_msg is not None and isinstance(dec_msg.value, Mapping):
+            raw_msg = dec_msg.value
     src: dict[str, Any] = dict(raw_msg) if isinstance(raw_msg, Mapping) else dict(merged)
     src["role"] = "assistant"
+    if "finish_reason" in merged and "finish_reason" not in src:
+        src["finish_reason"] = merged["finish_reason"]
     norm = normalize_genai_message(
         src, implicit_reasoning=allows_implicit_adk_reasoning(merged, rec.scope_name)
     )

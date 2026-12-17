@@ -34,8 +34,9 @@ from typing import Any
 from .reconstruct import reconstruct_otlp_requests_from_staged
 from .records import OtelLogRecord, OtelSpanRecord
 from .staging import extract_otel_log_records, extract_otel_span_records
-from .translator import OtlpAtifTranslator, _fill_missing_action_names
+from .translator import OtlpAtifTranslator
 from .wire.limits import OtlpLimits
+from .wire.protobuf import detect_pb_otlp_kind
 
 _TRACE_KEYS = frozenset({"resourceSpans", "resource_spans"})
 _LOG_KEYS = frozenset({"resourceLogs", "resource_logs"})
@@ -81,25 +82,87 @@ def _iter_json_objects(text: str) -> Iterable[Mapping[str, Any]]:
             yield obj
 
 
-def looks_like_otel(raw_data: str | bytes, *, filename: str = "") -> bool:
-    """Return ``True`` when ``raw_data`` holds OTLP JSON/JSONL traces or logs."""
-    del filename
-    if isinstance(raw_data, (bytes, bytearray)):
-        head = bytes(raw_data).lstrip(b"\xef\xbb\xbf \t\r\n")
-        if not head.startswith((b"{", b"[")):
+def _looks_like_truncated_otlp_prefix(text: str) -> bool:
+    """Inspect a truncated pretty-printed OTLP JSON prefix for top-level OTLP array keys."""
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if stripped.startswith("["):
+        stripped = stripped[1:].lstrip(" \t\r\n")
+    if not stripped.startswith("{"):
+        return False
+    decoder = json.JSONDecoder()
+    pos = 1
+    n = len(stripped)
+    saw_otlp = False
+    for _ in range(32):
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n or stripped[pos] == "}":
+            break
+        try:
+            key, end = decoder.raw_decode(stripped, pos)
+        except (json.JSONDecodeError, RecursionError, ValueError):
+            break
+        if not isinstance(key, str):
+            break
+        if key in _EXCLUDED_KEYS:
             return False
+        pos = end
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n or stripped[pos] != ":":
+            break
+        pos += 1
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if key in _OTLP_KEYS and stripped[pos] == "[":
+            saw_otlp = True
+        try:
+            _, end = decoder.raw_decode(stripped, pos)
+        except (json.JSONDecodeError, RecursionError, ValueError):
+            break
+        pos = end
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n or stripped[pos] != ",":
+            break
+        pos += 1
+    return saw_otlp
+
+
+def looks_like_otel(
+    raw_data: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
+    *,
+    filename: str = "",
+) -> bool:
+    """Return ``True`` when ``raw_data`` holds OTLP JSON/JSONL/protobuf traces or logs."""
+    del filename
+    if isinstance(raw_data, Mapping):
+        return _is_otlp_mapping(raw_data)
+    if isinstance(raw_data, (bytes, bytearray)):
+        raw_bytes = bytes(raw_data)
+        head = raw_bytes.lstrip(b"\xef\xbb\xbf \t\r\n")
+        if not head:
+            return False
+        if not head.startswith((b"{", b"[")):
+            return detect_pb_otlp_kind(raw_bytes) is not None
         text = head.decode("utf-8", errors="replace")
-    else:
+    elif isinstance(raw_data, str):
         text = raw_data.lstrip("\ufeff \t\r\n")
         if not text.startswith(("{", "[")):
             return False
+    elif isinstance(raw_data, Sequence):
+        return any(_is_otlp_mapping(item) for item in raw_data[:_MAX_DETECT_LINES])
+    else:
+        return False
 
     for seen, obj in enumerate(_iter_json_objects(text), start=1):
         if _is_otlp_mapping(obj):
             return True
         if seen >= _MAX_DETECT_LINES:
             break
-    return False
+    return _looks_like_truncated_otlp_prefix(text)
 
 
 class OtlpBuffer:
@@ -205,6 +268,11 @@ class OtlpBuffer:
             head = bytes(raw_data).lstrip(b"\xef\xbb\xbf \t\r\n")
             is_proto = bool(head) and not head.startswith((b"{", b"["))
         if is_proto:
+            pb_kind = (
+                detect_pb_otlp_kind(raw_data) if isinstance(raw_data, (bytes, bytearray)) else None
+            )
+            if pb_kind == "logs":
+                return 0, self.add_logs(raw_data, content_type=content_type, limits=eff_limits)
             return self.add_traces(raw_data, content_type=content_type, limits=eff_limits), 0
 
         text = (
@@ -234,14 +302,13 @@ class OtlpBuffer:
         traces_req, logs_req = reconstruct_otlp_requests_from_staged(spans, logs)
         if traces_req is None and logs_req is None:
             return []
-        events = OtlpAtifTranslator().translate(
+        return OtlpAtifTranslator().translate(
             traces=traces_req,
             logs=logs_req,
             session_id_override=session_id_override,
             agent_name_override=agent_name_override,
             limits=limits or self._limits,
         )
-        return _fill_missing_action_names(events)
 
     def flush(
         self,

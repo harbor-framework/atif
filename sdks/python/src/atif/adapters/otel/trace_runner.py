@@ -149,6 +149,7 @@ def translate_single_trace(
         tools_by_scope.setdefault(scopes.of(t.span_id), []).append(t)
 
     action_of_tool: dict[str, tuple[str, dict[str, Any]]] = {}
+    step_event_of_tool: dict[str, str] = {}
     kind_cache: dict[int, SpanKind] = {}
     for idx in range(len(scopes.scopes)):
         scope_spans = spans_by_scope.get(idx)
@@ -194,6 +195,7 @@ def translate_single_trace(
                 known_trajs=known_trajs,
                 action_of_tool=action_of_tool,
                 cwd=cwd,
+                step_event_of_tool=step_event_of_tool,
             )
             scope_out.append(
                 (
@@ -208,7 +210,7 @@ def translate_single_trace(
                 )
             )
 
-        used_action_ids: set[str] = set()
+        used_action_ids = t_state.used_action_ids
         title_set = [False]
         scope_hops = [hops[hi] for hi in hop_ids]
         compaction_by_hop, unmatched_compactions = collect_scope_compactions(
@@ -287,6 +289,7 @@ def translate_single_trace(
                     compaction=compaction_by_hop.get(hops[hi].primary.span_id),
                     children_map=children_map,
                     kind_cache=kind_cache,
+                    step_event_of_tool=step_event_of_tool,
                 )
         else:
             emit_modelless_or_tool_only_scope(
@@ -312,6 +315,7 @@ def translate_single_trace(
                 nested_tools_by_parent=nested_tools_by_parent,
                 children_map=children_map,
                 kind_cache=kind_cache,
+                step_event_of_tool=step_event_of_tool,
             )
 
         scope_out.sort(key=lambda item: item[0])

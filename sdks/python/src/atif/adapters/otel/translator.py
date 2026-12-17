@@ -115,7 +115,7 @@ class OtlpAtifTranslator:
                 session_id_override=session_id_override,
                 agent_name_override=agent_name_override,
             )
-        return events
+        return _fill_missing_action_names(events)
 
 
 @reject_malformed

@@ -36,6 +36,7 @@ from ..parse.salvage import (
     attr_get,
     decode_payload,
     is_empty_json_literal,
+    sanitize_json_value,
     unwrap_tool_envelope,
     value_to_plain_text,
 )
@@ -108,29 +109,37 @@ def tool_span_result(
 
 def _strip_inline_media_value(val: Any, depth: int = 0) -> Any:
     if depth > 16:
-        return val
+        return sanitize_json_value(val)
     if isinstance(val, str):
-        if val.lower().startswith("data:") and len(val) > MAX_INLINE_MEDIA_CHARS:
-            return build_media_content_part(data_uri_mime(val) or "", uri=val).get("source", val)
-        if len(val) > MAX_INLINE_MEDIA_CHARS and looks_like_base64_media(val):
-            return build_media_content_part(sniff_base64_mime(val), data=val).get("source", val)
-        return val
+        clean_val = sanitize_json_value(val)
+        if clean_val.lower().startswith("data:") and len(clean_val) > MAX_INLINE_MEDIA_CHARS:
+            return build_media_content_part(data_uri_mime(clean_val) or "", uri=clean_val).get(
+                "source", clean_val
+            )
+        if len(clean_val) > MAX_INLINE_MEDIA_CHARS and looks_like_base64_media(clean_val):
+            return build_media_content_part(sniff_base64_mime(clean_val), data=clean_val).get(
+                "source", clean_val
+            )
+        return clean_val
     if isinstance(val, Mapping):
-        return {k: _strip_inline_media_value(v, depth + 1) for k, v in val.items()}
+        return sanitize_json_value(
+            {k: _strip_inline_media_value(v, depth + 1) for k, v in val.items()}
+        )
     if isinstance(val, list):
-        return [_strip_inline_media_value(item, depth + 1) for item in val]
-    return val
+        return sanitize_json_value([_strip_inline_media_value(item, depth + 1) for item in val])
+    return sanitize_json_value(val)
 
 
 def _coerce_str_result_part(val: str) -> dict[str, Any]:
-    if val.lower().startswith("data:") and len(val) > MAX_INLINE_MEDIA_CHARS:
-        return build_media_content_part(data_uri_mime(val) or "", uri=val)
-    if len(val) > MAX_INLINE_MEDIA_CHARS and looks_like_base64_media(val):
-        return build_media_content_part(sniff_base64_mime(val), data=val)
-    dec = decode_payload(val)
+    clean_val = sanitize_json_value(val)
+    if clean_val.lower().startswith("data:") and len(clean_val) > MAX_INLINE_MEDIA_CHARS:
+        return build_media_content_part(data_uri_mime(clean_val) or "", uri=clean_val)
+    if len(clean_val) > MAX_INLINE_MEDIA_CHARS and looks_like_base64_media(clean_val):
+        return build_media_content_part(sniff_base64_mime(clean_val), data=clean_val)
+    dec = decode_payload(clean_val)
     if dec is not None and isinstance(dec.value, Mapping):
         return {"data": _strip_inline_media_value(dec.value)}
-    return {"text": val}
+    return {"text": clean_val}
 
 
 def _coerce_tool_result_part(val: Any) -> dict[str, Any]:

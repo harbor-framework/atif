@@ -148,6 +148,7 @@ def emit_modelless_or_tool_only_scope(  # noqa: PLR0913 - structured scope fallb
     nested_tools_by_parent: Mapping[str, Sequence[OtelSpan]],
     children_map: Mapping[str, Sequence[OtelSpan]] | None = None,
     kind_cache: dict[int, SpanKind] | None = None,
+    step_event_of_tool: dict[str, str] | None = None,
 ) -> None:
     """Emits steps for a scope without LLM hops (2-step subagents, routers, or tool-only traces)."""
     cache = kind_cache if kind_cache is not None else {}
@@ -258,6 +259,14 @@ def emit_modelless_or_tool_only_scope(  # noqa: PLR0913 - structured scope fallb
             )
         )
         t_state.last_step_event_id = eid
+        if step_event_of_tool is not None:
+            for ts in scope_tools:
+                if ts.span_id:
+                    step_event_of_tool[ts.span_id] = eid
+            for c_idx in unpaired_children:
+                c_span = scopes.scopes[c_idx].invoke
+                if c_span is not None and c_span.span_id:
+                    step_event_of_tool[c_span.span_id] = eid
         return
 
     for ts in scope_tools:
@@ -298,3 +307,5 @@ def emit_modelless_or_tool_only_scope(  # noqa: PLR0913 - structured scope fallb
             )
         )
         t_state.last_step_event_id = eid
+        if step_event_of_tool is not None and ts.span_id:
+            step_event_of_tool[ts.span_id] = eid

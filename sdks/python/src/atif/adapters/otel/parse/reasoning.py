@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -32,6 +33,7 @@ OTEL_EVAL_EXT_NS = "com.harborframework.otel.evaluations"
 # Inline base64 payloads up to 64 KiB travel as `data:` URIs; larger payloads are
 # stripped to content-addressed `MediaSource` digests + sizes so traces stay compact.
 MAX_INLINE_MEDIA_CHARS = 64 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _EXPLICIT_BOLD_THOUGHT_HEADINGS = frozenset(
     {
@@ -215,14 +217,29 @@ def data_uri_mime(uri: str) -> str | None:
     return _common_data_uri_mime(uri, default="") or None
 
 
+def _normalize_sha256_digest(digest: str | None) -> str | None:
+    if not isinstance(digest, str):
+        return None
+    s = digest.strip().lower()
+    if not s:
+        return None
+    if s.startswith("urn:sha256:"):
+        hex_part = s[len("urn:sha256:") :]
+    elif s.startswith("sha256:"):
+        hex_part = s[len("sha256:") :]
+    else:
+        hex_part = s
+    return f"urn:sha256:{hex_part}" if _SHA256_HEX_RE.fullmatch(hex_part) else None
+
+
 def _decode_media_bytes(data: str) -> bytes:
     compact = "".join(data.split())
     if not compact:
-        return data.encode("utf-8")
+        return data.encode("utf-8", errors="replace")
     try:
         return base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError):
-        return data.encode("utf-8")
+        return data.encode("utf-8", errors="replace")
 
 
 def _attach_stripped_digest(source: dict[str, Any], raw_bytes: bytes) -> None:
@@ -239,6 +256,9 @@ def build_media_content_part(
     digest: str | None = None,
 ) -> dict[str, Any]:
     """Builds a valid ATIF v2.0 media `ContentPart`, stripping >64 KiB inline blobs."""
+    if uri is None and data is not None and data.lower().startswith("data:"):
+        uri = data
+        data = None
     eff_mime = (
         (mime_type or "").strip()
         or (data_uri_mime(uri) if uri else None)
@@ -251,15 +271,16 @@ def build_media_content_part(
             break
 
     source: dict[str, Any] = {"media_type": eff_mime}
-    if digest:
-        source["digest"] = digest
+    norm_digest = _normalize_sha256_digest(digest)
+    if norm_digest:
+        source["digest"] = norm_digest
     if uri:
         if uri.lower().startswith("data:") and len(uri) > MAX_INLINE_MEDIA_CHARS:
             hdr, _, payload = uri.partition(",")
             raw_bytes = (
                 _decode_media_bytes(payload)
                 if ";base64" in hdr.lower()
-                else payload.encode("utf-8")
+                else payload.encode("utf-8", errors="replace")
             )
             _attach_stripped_digest(source, raw_bytes)
         else:
