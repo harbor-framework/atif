@@ -180,14 +180,16 @@ def extract_leading_frontmatter_name(text: str) -> str:
 def parse_user_turn(content_text: str) -> tuple[str, str, list[str]]:
     """Parses user envelope into `(clean_prompt, session_tag, context_summaries)`."""
     raw = content_text or ""
-    req_body = extract_tag_block(raw, "<USER_REQUEST>", "</USER_REQUEST>")
-    if req_body is not None:
-        body = req_body
-    else:
-        body, _ = _strip_closed_blocks(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>")
-    without_summary, summaries = _strip_closed_blocks(
-        body, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>", ignore_case=True
+    raw_no_summary, summaries = _strip_closed_blocks(
+        raw, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>", ignore_case=True
     )
+    req_body = extract_tag_block(raw_no_summary, "<USER_REQUEST>", "</USER_REQUEST>")
+    if req_body is not None:
+        without_summary = req_body
+    else:
+        without_summary, _ = _strip_closed_blocks(
+            raw_no_summary, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"
+        )
     fallback_tag = ""
     for sb in summaries:
         m = _SESSION_TAG_INLINE_RE.search(sb)

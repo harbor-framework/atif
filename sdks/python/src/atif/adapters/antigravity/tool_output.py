@@ -98,6 +98,7 @@ _POLICY_DENIAL_RE = re.compile(
 _STEP_ERROR_PREFIX = "Encountered error in step execution:"
 # The user answered a permission prompt with "deny": a user rejection.
 _USER_DENIED_RE = re.compile(r"\buser denied permission\b", re.IGNORECASE)
+_STANDALONE_USER_REJECTED_RE = re.compile(r"^user rejected the tool call\.?$", re.IGNORECASE)
 _BACKGROUND_TASK_RE = re.compile(r"^Tool is running as a background task with task id:\s*(\S+)")
 _TASK_FINISHED_HEAD_RE = re.compile(r'Task id "([^"]+)" finished with result:')
 _TASK_LOG_TAIL_LINE_RE = re.compile(r"^Log: \S+$")
@@ -175,6 +176,8 @@ def parse_tool_output(raw_content: str) -> dict[str, Any]:
         body[:_POLICY_SCAN_MAX_CHARS]
     ):
         user_denied = body.split(":", 1)[1].strip() if ":" in body else body
+    elif _STANDALONE_USER_REJECTED_RE.fullmatch(body):
+        user_denied = body
     bg_match = _BACKGROUND_TASK_RE.match(body)
     background_task = bg_match.group(1) if bg_match else ""
     is_err = (

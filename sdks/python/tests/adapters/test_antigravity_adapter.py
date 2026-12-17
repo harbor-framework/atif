@@ -220,3 +220,33 @@ def test_antigravity_midturn_subagent_callback_does_not_hijack_parent_and_compan
     )
     assert sub_events
     assert sub_doc.trajectories[0].trajectory.parent_trajectory_id == parent_uuid
+
+
+def test_antigravity_sibling_context_summary_and_standalone_user_rejection() -> None:
+    from atif.adapters.antigravity.parser import parse_user_turn
+    from atif.adapters.antigravity.tool_output import build_approval_from_parsed
+
+    raw = (
+        "<CONTEXT_SUMMARY>\nPrior work.\n[Current session: helper-agent]\n</CONTEXT_SUMMARY>\n"
+        "<USER_REQUEST>\nContinue.\n</USER_REQUEST>"
+    )
+    prompt, session_tag, summaries = parse_user_turn(raw)
+    assert prompt == "Continue."
+    assert session_tag == "helper-agent"
+    assert len(summaries) == 1 and "Prior work." in summaries[0]
+
+    # Standalone user rejection records user-authority approval rejection without errored=True.
+    rejected = parse_tool_output("User rejected the tool call.")
+    assert rejected["errored"] is False
+    assert build_approval_from_parsed(rejected) == {
+        "decision": "rejected",
+        "authority": "user",
+        "reason": "User rejected the tool call.",
+    }
+    # Command stdout containing the phrase is not misclassified as a standalone rejection.
+    stdout_only = parse_tool_output(
+        "Created At: 2026-10-10T12:00:00Z\n"
+        "User rejected the tool call.\n"
+        "The command exited with code 0"
+    )
+    assert build_approval_from_parsed(stdout_only) is None
