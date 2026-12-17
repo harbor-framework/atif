@@ -25,6 +25,7 @@ import pytest
 
 import atif
 from atif import adapters
+from atif.adapters import discovery
 from atif.adapters.discovery import DiscoveredSession
 from atif.cli import main
 from atif.errors import MissingExtraError
@@ -397,3 +398,28 @@ def test_cli_validate_inspect_and_diff(
     cc_mod.write_text(cc_mod.read_text(encoding="utf-8").replace(mod_tid, cc_tid), encoding="utf-8")
     assert main(["diff", str(cc_atif), str(cc_mod)]) == 0
     assert "~ " in capsys.readouterr().out
+
+
+def test_cli_convert_latest_repeated_skips_generated_atif(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proj = tmp_path / "projects" / "repo"
+    native = _copy_fixture(proj, "claude_code/minimal.jsonl", "sess.jsonl")
+    monkeypatch.setitem(discovery.DEFAULT_LOG_ROOTS, "claude-code", (str(tmp_path),))
+
+    assert main(["convert", "--latest", "--agent", "claude-code", "--events"]) == 0
+    capsys.readouterr()
+    out_atif = proj / "sess.atif.jsonl"
+    out_ev = proj / "sess.atif-e.jsonl"
+    assert out_atif.exists() and out_ev.exists()
+    first_steps = len(atif.load_trajectories(out_atif).trajectories[0].steps)
+    assert first_steps > 0
+
+    # A second consecutive run selects the native session again instead of the newer ATIF output.
+    assert main(["convert", "--latest", "--agent", "claude-code"]) == 0
+    capsys.readouterr()
+    second_steps = len(atif.load_trajectories(out_atif).trajectories[0].steps)
+    assert second_steps == first_steps
+    assert [s.path for s in discovery.discover_sessions("claude-code", roots=(tmp_path,))] == [
+        native
+    ]
