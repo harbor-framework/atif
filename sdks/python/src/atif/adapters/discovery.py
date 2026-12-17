@@ -58,7 +58,7 @@ def _walk_jsonl(
         else:
             dirnames[:] = [d for d in dirnames if not (cur / d).is_symlink()]
         for fn in filenames:
-            if not fn.endswith(".jsonl"):
+            if not fn.endswith(".jsonl") or fn.endswith((".atif.jsonl", ".atif-e.jsonl")):
                 continue
             fp = cur / fn
             try:

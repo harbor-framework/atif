@@ -203,7 +203,12 @@ class CodexTranslator:
             out.extend(self._emit_action(ts, act, reset_dedup=True))
         elif rtype in ("function_call_output", "custom_tool_call_output"):
             upd = cx_steps.build_tool_output_action(
-                ts, data, next_id, ctypes, unpaired_call_ids=unpaired
+                ts,
+                data,
+                next_id,
+                ctypes,
+                unpaired_call_ids=unpaired,
+                known_call_ids=self._trunk.declared_actions,
             )
             out.extend(self._emit_action(ts, upd))
         return out
@@ -293,6 +298,7 @@ class CodexTranslator:
                 self._next_call_id,
                 self._action_canonical_types,
                 pending_chat_calls=self._pending_chat_calls,
+                known_call_ids=self._trunk.declared_actions,
             )
             out.extend(self._emit_action(ts, act))
         return out

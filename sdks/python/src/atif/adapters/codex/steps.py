@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from atif.adapters._common import canonicalize_action
@@ -172,6 +172,7 @@ def build_tool_output_action(
     action_canonical_types: Mapping[str, str],
     *,
     unpaired_call_ids: deque[str] | None = None,
+    known_call_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Builds an ATIF tool action completion payload from a Codex output item."""
     cid = str(data.get("call_id") or data.get("id") or "").strip()
@@ -192,6 +193,9 @@ def build_tool_output_action(
         "errored": errored,
         "end_time": ts,
     }
+    if known_call_ids is not None and cid not in known_call_ids:
+        act_update["type"] = "tool"
+        act_update["name"] = str(data.get("name") or data.get("tool_name") or "tool_output")
     if out_text:
         act_update["output"] = [{"text": out_text}]
     if errored and out_text:
@@ -288,6 +292,7 @@ def build_chat_tool_action(
     action_canonical_types: Mapping[str, str] | None = None,
     *,
     pending_chat_calls: deque[tuple[str, str]] | None = None,
+    known_call_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Builds an ATIF tool outcome payload from a chat-format tool/function message."""
     explicit_cid = str(data.get("tool_call_id") or data.get("id") or "").strip()
@@ -310,6 +315,9 @@ def build_chat_tool_action(
         "output": [{"text": out_str}] if out_str else [],
         "end_time": ts,
     }
+    if known_call_ids is not None and cid not in known_call_ids:
+        act_update["type"] = "tool"
+        act_update["name"] = fname or str(data.get("tool_name") or "tool_output")
     if errored:
         err_msg = str(data.get("error") or out_str or "").strip()
         if err_msg:

@@ -299,6 +299,42 @@ def test_prefixed_skill_script_tool_populates_script_name(tmp_path: Path) -> Non
     assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
 
 
+def test_codex_orphan_tool_outputs_supply_fallback_name(tmp_path: Path) -> None:
+    """Orphan Codex rollout and chat tool outputs get fallback ``name`` for strict validation."""
+    rollout = (
+        '{"timestamp":"2026-10-30T11:00:00Z","type":"session_meta","payload":{"id":"cx-orph"}}\n'
+        '{"timestamp":"2026-10-30T11:00:01Z","type":"response_item",'
+        '"payload":{"type":"function_call_output","call_id":"missing-1","output":"ok"}}\n'
+    )
+    doc = adapters.convert(rollout, agent="codex")
+    out_path = tmp_path / "orphan.atif.jsonl"
+    atif.dump(doc, out_path)
+    assert [f for f in atif.validate(out_path) if f.severity == Severity.ERROR] == []
+    actions = [a for s in doc.trajectories[0].steps for a in s.actions]
+    assert len(actions) == 1
+    assert actions[0].action_id == "missing-1"
+    assert actions[0].name == "tool_output"
+
+    chat = '{"timestamp":"2026-10-30T11:00:01Z","role":"tool","tool_call_id":"m2","content":"hi"}\n'
+    chat_doc = adapters.convert(chat, agent="codex")
+    chat_path = tmp_path / "chat_orphan.atif.jsonl"
+    atif.dump(chat_doc, chat_path)
+    assert [f for f in atif.validate(chat_path) if f.severity == Severity.ERROR] == []
+    assert chat_doc.trajectories[0].steps[0].actions[0].name == "tool_output"
+
+
+def test_discover_sessions_skips_generated_atif_files(tmp_path: Path) -> None:
+    """``discover_sessions`` excludes ``.atif.jsonl`` and ``.atif-e.jsonl`` outputs."""
+    proj = tmp_path / "projects" / "demo"
+    proj.mkdir(parents=True)
+    native = proj / "sess.jsonl"
+    native.write_text('{"type":"user"}\n', encoding="utf-8")
+    (proj / "sess.atif.jsonl").write_text('{"type":"meta"}\n', encoding="utf-8")
+    (proj / "sess.atif-e.jsonl").write_text('{"type":"meta"}\n', encoding="utf-8")
+    found = adapters.discover_sessions("claude-code", roots=(tmp_path,))
+    assert [s.path for s in found] == [native]
+
+
 def test_unified_diff_preserves_line_boundaries_without_trailing_newline() -> None:
     """``compute_unified_diff`` separates deletion/addition lines lacking trailing newlines."""
     from atif.adapters._common._helpers import compute_unified_diff

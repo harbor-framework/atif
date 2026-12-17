@@ -205,6 +205,11 @@ class CodexTrunkTracker:
             del self._chain[idx + 1 :]
             self._active_actions = {aid for aids in self._decls_by_ev.values() for aid in aids}
 
+    @property
+    def declared_actions(self) -> set[str]:
+        """Action IDs ever declared across active or rolled-back turns."""
+        return self._ever_declared
+
     def is_displaced_action_update(self, action: Mapping[str, Any]) -> bool:
         """Returns True when `action` updates an action whose declaration was rolled back."""
         aid = str(action.get("action_id") or "")
