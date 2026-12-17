@@ -16,11 +16,9 @@
 
 from __future__ import annotations
 
-import importlib
+import subprocess
 import sys
 from typing import Any
-
-import pytest
 
 from atif.adapters.otel import extract_otel_log_records, extract_otel_span_records
 from atif.adapters.otel.reconstruct import translate_staged_otel_to_bundles
@@ -275,20 +273,20 @@ def test_otlp_genai_semconv_v2_adk_nested_llm_parallel_tools_and_staging() -> No
 
 
 def test_adapters_init_lazy_loads_otlp_receiver() -> None:
-    saved = dict(sys.modules)
-    try:
-        for mod_name in list(sys.modules):
-            if mod_name == "atif.adapters" or mod_name.startswith("atif.adapters."):
-                sys.modules.pop(mod_name, None)
-        adapters_mod = importlib.import_module("atif.adapters")
-        assert "atif.adapters.otel" not in sys.modules
-        assert "OtelAdapter" in dir(adapters_mod)
-        assert "OtlpBuffer" not in adapters_mod.__all__
-        resolved = adapters_mod.OtelAdapter
-        assert "atif.adapters.otel" in sys.modules
-        assert resolved.__name__ == "OtelAdapter"
-        with pytest.raises(AttributeError):
-            _ = adapters_mod.NoSuchAdapterSymbol
-    finally:
-        sys.modules.clear()
-        sys.modules.update(saved)
+    code = (
+        "import importlib, sys\n"
+        "adapters_mod = importlib.import_module('atif.adapters')\n"
+        "assert 'atif.adapters.otel' not in sys.modules\n"
+        "assert 'OtelAdapter' in dir(adapters_mod)\n"
+        "assert 'OtlpBuffer' not in adapters_mod.__all__\n"
+        "resolved = adapters_mod.OtelAdapter\n"
+        "assert 'atif.adapters.otel' in sys.modules\n"
+        "assert resolved.__name__ == 'OtelAdapter'\n"
+        "try:\n"
+        "    _ = adapters_mod.NoSuchAdapterSymbol\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('expected AttributeError')\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
