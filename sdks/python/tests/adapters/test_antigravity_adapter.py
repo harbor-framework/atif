@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from atif import adapters
-from atif.adapters.antigravity import (
-    looks_like_antigravity,
+from atif.adapters.antigravity.parser import looks_like_antigravity
+from atif.adapters.antigravity.runner import (
     translate_antigravity,
     translate_antigravity_to_atif_events,
 )
@@ -317,11 +317,11 @@ def test_antigravity_detection_exclusions_and_discovery_dedup(tmp_path: Path) ->
     )
     assert looks_like_antigravity({"schema_version": "ATIF-v1.6", "steps": []}) is False
     assert looks_like_antigravity({"resourceSpans": []}) is False
-    # detect_mapper does not misclassify Claude/Cursor logs with a "thinking" field as antigravity.
+    # detect_adapter does not misclassify Claude/Cursor logs with a "thinking" field as antigravity.
     cursor_with_thinking = json.dumps(
         {"role": "assistant", "thinking": "x", "message": {"content": "hi"}}
     )
-    assert adapters.detect_mapper(cursor_with_thinking) == "cursor"
+    assert adapters.detect_adapter(cursor_with_thinking) == "cursor"
     claude_with_thinking = json.dumps(
         {
             "sessionId": "cc-1",
@@ -330,7 +330,7 @@ def test_antigravity_detection_exclusions_and_discovery_dedup(tmp_path: Path) ->
             "message": {"role": "assistant", "content": "hi"},
         }
     )
-    assert adapters.detect_mapper(claude_with_thinking) == "claude-code"
+    assert adapters.detect_adapter(claude_with_thinking) == "claude-code"
 
     # discover_sessions deduplicates transcript_full vs transcript for root=brain/ and agent=None.
     uid = "11111111-2222-4333-8444-555555555555"

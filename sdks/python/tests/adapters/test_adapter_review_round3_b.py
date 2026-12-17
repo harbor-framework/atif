@@ -20,7 +20,7 @@ import json
 from typing import Any
 
 from atif.adapters.antigravity import events as ag_events
-from atif.adapters.antigravity import translate_antigravity
+from atif.adapters.antigravity.runner import translate_antigravity
 from atif.v2 import AtifTrajectoriesDocument
 
 _CID_1 = "11111111-1111-4111-8111-111111111111"

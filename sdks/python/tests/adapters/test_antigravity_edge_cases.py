@@ -19,15 +19,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import pytest
-
 from atif.adapters.antigravity import events as ag_events
-from atif.adapters.antigravity import (
-    looks_like_antigravity,
+from atif.adapters.antigravity.parser import looks_like_antigravity
+from atif.adapters.antigravity.runner import (
     translate_antigravity,
     translate_antigravity_to_atif_events,
 )
-from atif.adapters.antigravity import translator as ag_translator
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 _CHILD_TID = "33333333-3333-4333-8333-333333333333"
@@ -89,10 +86,7 @@ def test_extract_entry_metrics_gemini_minimal_and_prenormalized() -> None:
     assert min_counts == {"input_tokens": 7, "output_tokens": 3}
 
 
-def test_antigravity_summary_only_user_empty_user_checkpoint_and_ephemeral(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ag_translator, "utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+def test_antigravity_summary_only_user_empty_user_checkpoint_and_ephemeral() -> None:
     calls = [
         {
             "model_id": "companion-flash",
@@ -148,10 +142,7 @@ def test_antigravity_summary_only_user_empty_user_checkpoint_and_ephemeral(
     assert checkpoints[1].metrics.input_tokens == 55
 
 
-def test_antigravity_tool_matching_orphans_inline_results_and_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ag_translator, "utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+def test_antigravity_tool_matching_orphans_inline_results_and_errors() -> None:
     calls = [
         {
             "model_id": "companion-pro",

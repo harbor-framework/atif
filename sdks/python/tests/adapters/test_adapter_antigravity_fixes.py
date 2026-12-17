@@ -22,7 +22,10 @@ from typing import Any
 from atif.adapters.antigravity import companion as ag_companion
 from atif.adapters.antigravity import metadata as ag_metadata
 from atif.adapters.antigravity import parser as ag_parser
-from atif.adapters.antigravity import translate_antigravity, translate_antigravity_to_atif_events
+from atif.adapters.antigravity.runner import (
+    translate_antigravity,
+    translate_antigravity_to_atif_events,
+)
 from atif.adapters.antigravity.tool_output import parse_tool_output
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 

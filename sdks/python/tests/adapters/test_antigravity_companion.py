@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from atif.adapters.antigravity import companion as ag_companion
-from atif.adapters.antigravity import translate_antigravity
+from atif.adapters.antigravity.runner import translate_antigravity
 from atif.v2 import AtifTrajectoriesDocument
 
 _TID = "12345678-1234-4123-8123-123456789abc"

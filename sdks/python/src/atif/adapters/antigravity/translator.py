@@ -26,7 +26,7 @@ import atif.adapters.antigravity.parser as ag_parser
 import atif.adapters.antigravity.steps as ag_steps
 import atif.adapters.antigravity.tool_actions as ag_tool_actions
 from atif.adapters._common import make_atif_event
-from atif.adapters._common._helpers import first_present, normalize_timestamp, utc_now_iso
+from atif.adapters._common._helpers import EPOCH_ISO, first_present, normalize_timestamp
 
 
 class AntigravityTranslator:
@@ -407,7 +407,7 @@ class AntigravityTranslator:
         """Emits closing trajectory metadata, multi-model summary, and status patch."""
         if not self._init_emitted:
             return []
-        ts = self._last_ts or self._first_ts or utc_now_iso()
+        ts = self._last_ts or self._first_ts or EPOCH_ISO
         if self._empty_ts_events or not self._first_ts:
             self._backfill_empty_ts(ts)
             self._last_ts = ts

@@ -97,12 +97,7 @@ class AntigravityAdapter:
 
     def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
         del filename
-        text = (
-            raw_data.decode("utf-8", errors="replace")
-            if isinstance(raw_data, (bytes, bytearray))
-            else raw_data
-        )
-        return bool(looks_like_antigravity(text))
+        return bool(looks_like_antigravity(raw_data))
 
     def convert(
         self,
@@ -123,7 +118,7 @@ class AntigravityAdapter:
         return apply_hints(events, model=model, agent_version=agent_version)
 
     def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
-        """Discover Antigravity logs, preferring ``transcript_full.jsonl`` under ``brain/<uuid>``."""
+        """Discover Antigravity logs, preferring ``transcript_full.jsonl`` in ``brain/<uuid>``."""
         scan_roots = (
             _dedup_roots(roots)
             if roots is not None

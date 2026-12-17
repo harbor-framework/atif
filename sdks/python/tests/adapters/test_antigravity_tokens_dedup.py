@@ -21,8 +21,8 @@ import sqlite3
 import time
 from pathlib import Path
 
-from atif.adapters.antigravity import translate_antigravity
 from atif.adapters.antigravity.metadata import is_serving_error
+from atif.adapters.antigravity.runner import translate_antigravity
 from atif.v2 import AtifTrajectoriesDocument
 
 

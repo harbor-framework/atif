@@ -23,7 +23,7 @@ import pytest
 
 from atif.adapters._common._helpers import UUID_FULL_RE
 from atif.adapters.antigravity import parser as ag_parser
-from atif.adapters.antigravity import translate_antigravity_to_atif_events
+from atif.adapters.antigravity.runner import translate_antigravity_to_atif_events
 
 _TID = "12345678-1234-4123-8123-123456789abc"
 _PARENT = "11111111-1111-4111-8111-111111111111"
