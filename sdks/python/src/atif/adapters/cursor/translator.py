@@ -20,7 +20,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from atif.adapters._common import consolidate_events
 from atif.adapters._common._helpers import normalize_timestamp, utc_now_rfc3339
@@ -34,8 +34,11 @@ from .blocks import (
     map_cursor_stop_reason,
     non_empty_str,
 )
-from .meta import derive_cursor_ids, ensure_cursor_header, handle_cursor_meta_or_control
+from .meta import _ts_ge, derive_cursor_ids, ensure_cursor_header, handle_cursor_meta_or_control
 from .norm import DEFAULT_MAX_LINE_BYTES, coerce_cursor_text, derive_cursor_session_id
+
+if TYPE_CHECKING:
+    from atif.v2 import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,11 @@ def _apply_ts(ev: dict[str, Any], ts: str) -> None:
     act = ev["event"].get("action")
     if isinstance(act, dict) and not act.get("end_time"):
         act["end_time"] = ts
+    step = ev["event"].get("step")
+    if isinstance(step, dict):
+        for s_act in step.get("actions") or ():
+            if isinstance(s_act, dict) and not s_act.get("start_time"):
+                s_act["start_time"] = ts
 
 
 class CursorTranslator:
@@ -220,6 +228,7 @@ class CursorTranslator:
             if raw_content.strip():
                 content.append({"text": raw_content})
         elif isinstance(raw_content, list):
+            act_ts = ts or self._last_ts or self._first_ts or ""
             for block in raw_content:
                 part, act_obj = build_cursor_assistant_block(
                     block,
@@ -227,6 +236,7 @@ class CursorTranslator:
                     canonicalize_fn=canonicalize_action,
                     action_canonical_types=self._action_canonical_types,
                     cwd=self._cwd or "",
+                    timestamp=act_ts,
                     unpaired_call_ids=self._unpaired_call_ids,
                     seen_call_ids=self._seen_call_ids,
                     active_call_ids=self._active_call_ids,
@@ -237,18 +247,31 @@ class CursorTranslator:
                 if act_obj is not None:
                     actions.append(act_obj)
 
-        stop_reason = "tools" if actions else map_cursor_stop_reason(obj, msg)
+        explicit_stop = map_cursor_stop_reason(obj, msg)
+        if explicit_stop and explicit_stop not in ("completed", "tools"):
+            stop_reason: str | None = explicit_stop
+        elif actions:
+            stop_reason = "tools"
+        else:
+            stop_reason = explicit_stop
         if not content and not actions:
             if not stop_reason:
                 return
+            self._ensure_header(ts)
             if self._open_agent_idx is not None:
-                open_step = self._events[self._open_agent_idx]["event"].get("step")
+                open_ev = self._events[self._open_agent_idx]["event"]
+                open_step = open_ev.get("step")
                 if isinstance(open_step, dict) and "stop_reason" not in open_step:
                     open_step["stop_reason"] = stop_reason
+                    if step_model and not open_step.get("model"):
+                        open_step["model"] = {"name": step_model}
+                    eff_ts = ts or self._last_ts or self._first_ts or ""
+                    open_ts = str(open_ev.get("timestamp") or "")
+                    if eff_ts and _ts_ge(eff_ts, open_ts):
+                        open_step["end_time"] = eff_ts
                     self._open_agent_idx = None
                     return
                 self._open_agent_idx = None
-            self._ensure_header(ts)
             step_patch: dict[str, Any] = {"source": "agent", "stop_reason": stop_reason}
             if eff_model := (step_model or self._model):
                 step_patch["model"] = {"name": eff_model}
@@ -321,11 +344,7 @@ class CursorTranslator:
             self._empty_ts_indices.clear()
         return list(self._events)
 
-    def translate_text(self, text: str) -> list[dict[str, Any]]:
-        """Translates a Cursor JSONL or JSON transcript string into ATIF v2.0 EventRecords."""
-        coerced = coerce_cursor_text(
-            text, max_doc_bytes=max(self._max_line_bytes, DEFAULT_MAX_LINE_BYTES)
-        )
+    def _translate_coerced_text(self, coerced: str) -> list[dict[str, Any]]:
         for line_num, raw_line in enumerate(coerced.splitlines(), start=1):
             if len(raw_line.encode("utf-8", errors="ignore")) > self._max_line_bytes:
                 logger.warning(
@@ -346,6 +365,15 @@ class CursorTranslator:
                 self._feed_object(obj)
         return self._finalize_timestamps()
 
+    def translate_text(self, text: str) -> list[dict[str, Any]]:
+        """Translates a Cursor JSONL or JSON transcript string into ATIF v2.0 EventRecords."""
+        coerced = coerce_cursor_text(
+            text,
+            max_doc_bytes=max(self._max_line_bytes, DEFAULT_MAX_LINE_BYTES),
+            filename=self._filename,
+        )
+        return self._translate_coerced_text(coerced)
+
 
 def translate_cursor_to_atif_events(
     raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
@@ -356,14 +384,18 @@ def translate_cursor_to_atif_events(
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
 ) -> list[dict[str, Any]]:
     """Translates a Cursor JSONL or JSON transcript into validated ATIF v2.0 event records."""
-    text = coerce_cursor_text(raw_data, max_doc_bytes=max(max_line_bytes, DEFAULT_MAX_LINE_BYTES))
+    text = coerce_cursor_text(
+        raw_data,
+        max_doc_bytes=max(max_line_bytes, DEFAULT_MAX_LINE_BYTES),
+        filename=filename,
+    )
     return CursorTranslator(
         filename=filename,
         session_id=session_id,
         trajectory_id=trajectory_id,
         content_hint=text,
         max_line_bytes=max_line_bytes,
-    ).translate_text(text)
+    )._translate_coerced_text(text)
 
 
 def translate_cursor(
@@ -375,8 +407,12 @@ def translate_cursor(
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     bundle: bool = True,
     self_contained: bool = False,
-) -> dict[str, Any]:
-    """Translates a Cursor JSONL or JSON transcript into a consolidated ATIF v2.0 bundle."""
+) -> AtifTrajectoriesDocument | TrajectoryWithSteps:
+    """Translates a Cursor JSONL or JSON transcript into a consolidated ATIF v2.0 document.
+
+    Returns an :class:`~atif.v2.AtifTrajectoriesDocument` when ``bundle=True``, or
+    a single :class:`~atif.v2.TrajectoryWithSteps` when ``bundle=False``.
+    """
     events = translate_cursor_to_atif_events(
         raw_data,
         filename=filename,

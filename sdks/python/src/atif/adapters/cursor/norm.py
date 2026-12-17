@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -36,6 +37,8 @@ from .blocks import (
     parse_cursor_args,
 )
 from .meta import is_cursor_meta_line, is_cursor_sts_line
+
+logger = logging.getLogger(__name__)
 
 __all_reexports__ = (
     build_cursor_assistant_block,
@@ -67,7 +70,13 @@ _GENERIC_CURSOR_DIRS = frozenset({"agent-transcripts", "logs", ".system_generate
 
 
 def is_excluded_cursor_line(obj: Mapping[str, Any]) -> bool:
-    """Reject OTLP, Claude Code, Codex, and indexed-step lines so Cursor detection never collides."""
+    """Reject ATIF, OTLP, Claude Code, Codex, and indexed-step lines so detection never collides."""
+    if "schema_version" in obj or isinstance(obj.get("steps"), list):
+        return True
+    if obj.get("type") in ("meta", "event", "header", "footer") and (
+        "event" in obj or "meta" in obj or "trajectory" in obj
+    ):
+        return True
     if any(k in obj for k in ("resourceSpans", "resource_spans", "resourceLogs", "resource_logs")):
         return True
     if non_empty_str(obj, "sessionId") is not None and isinstance(obj.get("type"), str):
@@ -91,14 +100,18 @@ def is_cursor_line(obj: Mapping[str, Any]) -> bool:
     return isinstance(msg.get("content"), (list, str))
 
 
-def _parse_cursor_json_doc(text: str, *, max_bytes: int = DEFAULT_MAX_LINE_BYTES) -> Any | None:
+def _parse_cursor_json_doc(
+    text: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_LINE_BYTES,
+    filename: str = "",
+    warn_oversized: bool = False,
+) -> Any | None:
     """Parses a bounded JSON array or multi-line JSON object; returns `None` for JSONL/invalid."""
     trimmed = text.lstrip("\ufeff").strip()
     is_array = trimmed.startswith("[") and trimmed.endswith("]")
     is_multiline_obj = trimmed.startswith("{") and trimmed.endswith("}") and "\n" in trimmed
     if not (is_array or is_multiline_obj):
-        return None
-    if len(trimmed.encode("utf-8", errors="ignore")) > max_bytes:
         return None
     if is_multiline_obj:
         first_line = trimmed.split("\n", 1)[0].strip()
@@ -108,6 +121,16 @@ def _parse_cursor_json_doc(text: str, *, max_bytes: int = DEFAULT_MAX_LINE_BYTES
                 return None
             except (json.JSONDecodeError, RecursionError):
                 pass
+    size_bytes = len(trimmed.encode("utf-8", errors="ignore"))
+    if size_bytes > max_bytes:
+        if warn_oversized:
+            logger.warning(
+                "Skipping oversized Cursor JSON document (%d bytes > %d) in %s",
+                size_bytes,
+                max_bytes,
+                filename or "<memory>",
+            )
+        return None
     try:
         parsed = json.loads(trimmed)
     except (json.JSONDecodeError, RecursionError):
@@ -230,13 +253,26 @@ def _decode_truncated_obj_prefix(trimmed: str) -> dict[str, Any] | None:
     return fields or None
 
 
-def looks_like_cursor(sample_text: str) -> bool:
+def looks_like_cursor(
+    sample_text: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
+) -> bool:
     """Detects whether `sample_text` is a Cursor JSONL or JSON transcript."""
-    doc = _parse_cursor_json_doc(sample_text)
+    if isinstance(sample_text, Mapping):
+        return _matches_cursor_items([sample_text])
+    if isinstance(sample_text, (bytes, bytearray)):
+        text = bytes(sample_text).decode("utf-8", errors="replace")
+    elif isinstance(sample_text, str):
+        text = sample_text
+    elif isinstance(sample_text, Sequence):
+        return _matches_cursor_items(sample_text[:10])
+    else:
+        return False
+
+    doc = _parse_cursor_json_doc(text)
     if doc is not None:
         return _matches_cursor_items(doc[:10] if isinstance(doc, list) else [doc])
 
-    trimmed_doc = sample_text.lstrip("\ufeff").strip()
+    trimmed_doc = text.lstrip("\ufeff").strip()
     if trimmed_doc.startswith("["):
         prefix_items = _decode_array_prefix(trimmed_doc)
         if prefix_items:
@@ -244,12 +280,15 @@ def looks_like_cursor(sample_text: str) -> bool:
     if trimmed_doc.startswith("{") and "\n" in trimmed_doc:
         prefix_obj = _decode_truncated_obj_prefix(trimmed_doc)
         if prefix_obj is not None:
-            return _matches_cursor_items([prefix_obj])
+            if is_excluded_cursor_line(prefix_obj):
+                return False
+            if _matches_cursor_items([prefix_obj]):
+                return True
 
     non_empty = 0
     total = 0
     saw_cursor = False
-    for raw_line in sample_text.splitlines():
+    for raw_line in text.splitlines():
         if non_empty >= 10 or total >= 64:
             break
         total += 1
@@ -301,7 +340,9 @@ def derive_cursor_session_id(filename: str, content: str = "") -> str:
     return f"cursor-{uuid.uuid4().hex[:16]}"
 
 
-def coerce_cursor_text(raw_data: Any, *, max_doc_bytes: int = DEFAULT_MAX_LINE_BYTES) -> str:
+def coerce_cursor_text(
+    raw_data: Any, *, max_doc_bytes: int = DEFAULT_MAX_LINE_BYTES, filename: str = ""
+) -> str:
     """Coerces str/bytes (JSONL, JSON array, pretty JSON), Mapping, or Sequence into JSONL text."""
     if isinstance(raw_data, (bytes, bytearray)):
         text = bytes(raw_data).decode("utf-8", errors="replace")
@@ -313,7 +354,9 @@ def coerce_cursor_text(raw_data: Any, *, max_doc_bytes: int = DEFAULT_MAX_LINE_B
         return "\n".join(
             json.dumps(dict(x), ensure_ascii=False) for x in raw_data if isinstance(x, Mapping)
         )
-    doc = _parse_cursor_json_doc(text, max_bytes=max_doc_bytes)
+    doc = _parse_cursor_json_doc(
+        text, max_bytes=max_doc_bytes, filename=filename, warn_oversized=True
+    )
     if isinstance(doc, Mapping):
         return json.dumps(dict(doc), ensure_ascii=False)
     if isinstance(doc, list):

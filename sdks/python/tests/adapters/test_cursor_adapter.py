@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from atif import adapters
 from atif.adapters.cursor import (
@@ -26,7 +29,8 @@ from atif.adapters.cursor import (
     translate_cursor,
     translate_cursor_to_atif_events,
 )
-from atif.v2 import AtifTrajectoriesDocument, EventRecord
+from atif.adapters.cursor import translator as cur_translator
+from atif.v2 import AtifTrajectoriesDocument, EventRecord, TrajectoryWithSteps
 
 from ._compat import validate_events_strict, validate_trajectories_document_strict
 
@@ -344,3 +348,216 @@ def test_cursor_orphan_tool_results_supply_name_or_fallback() -> None:
     by_id = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
     assert by_id["orph-named"].name == "bash"
     assert by_id["orph-anon"].name == "tool_output"
+
+
+def test_cursor_self_parenting_guard_and_detection_edges() -> None:
+    sample = _jsonl(
+        [
+            {"role": "user", "timestamp": "2026-06-01T10:00:00Z", "message": {"content": "hi"}},
+            {
+                "role": "assistant",
+                "timestamp": "2026-06-01T10:00:01Z",
+                "message": {"content": "ok"},
+            },
+        ]
+    )
+    doc = translate_cursor(sample, filename="p-root__subagent__c1.jsonl", trajectory_id="p-root")
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    validate_trajectories_document_strict(doc)
+    assert doc.trajectories[0].trajectory_id == "p-root"
+    assert doc.trajectories[0].trajectory.parent_trajectory_id is None
+    assert doc.trajectories[0].trajectory.parent_reason is None
+    assert isinstance(translate_cursor(sample, bundle=False), TrajectoryWithSteps)
+
+    # looks_like_cursor accepts bytes, Mapping, Sequence, and recovers from corrupt line 1.
+    assert looks_like_cursor(sample.encode("utf-8")) is True
+    assert looks_like_cursor({"role": "user", "message": {"content": "hi"}}) is True
+    assert looks_like_cursor([{"role": "user", "message": {"content": "hi"}}]) is True
+    corrupt_first = '{"role": "user", "broken": \n' + sample
+    assert looks_like_cursor(corrupt_first) is True
+
+    # Broad STS-v3 rejection & ATIF document exclusion.
+    assert looks_like_cursor('{"type":"message","message":{"role":"user"}}\n') is False
+    assert (
+        looks_like_cursor('{"type":"message","message":{"role":"user","content":"no id"}}\n')
+        is False
+    )
+    assert (
+        looks_like_cursor('{"type":"message","id":"m1","message":{"role":"user","content":"ok"}}\n')
+        is True
+    )
+    assert looks_like_cursor('{"schema_version":"ATIF-v1.6","steps":[]}\n') is False
+    assert (
+        looks_like_cursor('{"type":"event","trajectory_id":"t1","event":{"event_id":"e1"}}\n')
+        is False
+    )
+
+
+def test_cursor_stop_reasons_closing_timestamps_late_meta_and_start_time() -> None:
+    t1, t2, t3 = "2026-06-01T10:00:00Z", "2026-06-01T10:00:05Z", "2026-06-01T10:00:09Z"
+    # Explicit non-completed stop_reason wins over synthetic "tools" when actions are present.
+    trunc_tools = _jsonl(
+        [
+            {"role": "user", "timestamp": t1, "message": {"content": "go"}},
+            {
+                "role": "assistant",
+                "timestamp": t2,
+                "stop_reason": "max_tokens",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "c1", "name": "bash", "input": {"cmd": "ls"}}
+                    ]
+                },
+            },
+            {
+                "role": "user",
+                "timestamp": t3,
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]
+                },
+            },
+        ]
+    )
+    doc = translate_cursor(trunc_tools, filename="trunc-tools.jsonl")
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    validate_trajectories_document_strict(doc)
+    agent_step = next(s for s in doc.trajectories[0].steps if s.source == "agent")
+    assert agent_step.stop_reason == "max_tokens"
+    assert agent_step.actions[0].start_time == t2
+    assert agent_step.actions[0].end_time == t3
+
+    # Empty closing assistant record backfills model onto header + open step and advances end_time.
+    closing_doc = translate_cursor(
+        _jsonl(
+            [
+                {"role": "user", "timestamp": t1, "message": {"content": "hi"}},
+                {"role": "assistant", "timestamp": t1, "message": {"content": "part"}},
+                {
+                    "role": "assistant",
+                    "timestamp": t2,
+                    "model": "claude-sonnet-4-6",
+                    "message": {"content": [], "stop_reason": "max_tokens"},
+                },
+                {"type": "cursor_session_meta", "cwd": "/late/ws"},
+            ]
+        ),
+        filename="closing.jsonl",
+    )
+    assert isinstance(closing_doc, AtifTrajectoriesDocument)
+    validate_trajectories_document_strict(closing_doc)
+    tws = closing_doc.trajectories[0]
+    assert tws.trajectory.agent is not None
+    assert tws.trajectory.agent.model is not None
+    assert tws.trajectory.agent.model.name == "claude-sonnet-4-6"
+    assert tws.trajectory.environments and tws.trajectory.environments[0].cwd == "/late/ws"
+    a_step = next(s for s in tws.steps if s.source == "agent")
+    assert a_step.stop_reason == "max_tokens"
+    assert a_step.model is not None and a_step.model.name == "claude-sonnet-4-6"
+    assert a_step.end_time == t2
+
+    # turn_ended(status="success") preserves completion timestamp on open step.
+    te_doc = translate_cursor(
+        _jsonl(
+            [
+                {"role": "user", "timestamp": t1, "message": {"content": "hi"}},
+                {"role": "assistant", "timestamp": t2, "message": {"content": "done"}},
+                {"type": "turn_ended", "status": "success", "timestamp": t3},
+                {"type": "session", "agent": "cursor", "id": "late-sts", "cwd": "/sts/ws"},
+            ]
+        ),
+        filename="te.jsonl",
+    )
+    assert isinstance(te_doc, AtifTrajectoriesDocument)
+    validate_trajectories_document_strict(te_doc)
+    te_tws = te_doc.trajectories[0]
+    assert te_tws.steps[-1].end_time == t3
+    assert te_tws.trajectory.environments and te_tws.trajectory.environments[0].cwd == "/sts/ws"
+
+
+def test_cursor_tool_result_media_out_of_order_pair_and_oversized_warn(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t1, t2 = "2026-06-01T10:00:00Z", "2026-06-01T10:00:02Z"
+    # Media blocks inside tool_result.content become structured media ContentParts.
+    media_doc = translate_cursor(
+        _jsonl(
+            [
+                {
+                    "role": "assistant",
+                    "timestamp": t1,
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "shot-1", "name": "screenshot", "input": {}}
+                        ]
+                    },
+                },
+                {
+                    "role": "user",
+                    "timestamp": t2,
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "shot-1",
+                                "content": [
+                                    {"type": "text", "text": "Captured:"},
+                                    {"type": "image_url", "image_url": "https://example.com/a.png"},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            ]
+        ),
+        filename="media.jsonl",
+    )
+    assert isinstance(media_doc, AtifTrajectoriesDocument)
+    validate_trajectories_document_strict(media_doc)
+    out_parts = media_doc.trajectories[0].steps[0].actions[0].output
+    assert len(out_parts) == 2
+    assert out_parts[0].text == "Captured:"
+    assert (
+        out_parts[1].source is not None and out_parts[1].source.uri == "https://example.com/a.png"
+    )
+
+    # Out-of-order tool_result before matching tool_use merges into one action (not c1#2).
+    ooo_doc = translate_cursor(
+        _jsonl(
+            [
+                {
+                    "role": "user",
+                    "timestamp": t1,
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "c1", "content": "result"}
+                        ]
+                    },
+                },
+                {
+                    "role": "assistant",
+                    "timestamp": t2,
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "c1", "name": "bash", "input": {"cmd": "id"}}
+                        ]
+                    },
+                },
+            ]
+        ),
+        filename="ooo.jsonl",
+    )
+    assert isinstance(ooo_doc, AtifTrajectoriesDocument)
+    validate_trajectories_document_strict(ooo_doc)
+    acts = [a for s in ooo_doc.trajectories[0].steps for a in (s.actions or ())]
+    assert [a.action_id for a in acts] == ["c1"]
+    assert acts[0].name == "bash"
+    assert acts[0].output_text == "result"
+
+    # Oversized pretty-printed JSON / JSON array logs a warning instead of dropping silently.
+    monkeypatch.setattr(cur_translator, "DEFAULT_MAX_LINE_BYTES", 256)
+    big_json = json.dumps([{"role": "user", "message": {"content": "a" * 600}}], indent=2)
+    with caplog.at_level(logging.WARNING, logger="atif.adapters.cursor.norm"):
+        evs = translate_cursor_to_atif_events(big_json, filename="big.json", max_line_bytes=256)
+    assert evs == []
+    assert any("oversized Cursor JSON document" in rec.message for rec in caplog.records)

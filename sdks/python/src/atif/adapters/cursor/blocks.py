@@ -87,6 +87,48 @@ def extract_tool_result_text(val: Any) -> str:
         return str(val)
 
 
+def extract_tool_result_output_parts(val: Any) -> list[dict[str, Any]]:
+    """Converts Cursor `tool_result.content` into structured ATIF `ContentPart` dicts."""
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [{"text": val}] if val else []
+    if isinstance(val, list):
+        parts: list[dict[str, Any]] = []
+        text_buf: list[str] = []
+
+        def _flush_text() -> None:
+            if text_buf:
+                joined = "\n".join(text_buf)
+                if joined:
+                    parts.append({"text": joined})
+                text_buf.clear()
+
+        for item in val:
+            if isinstance(item, str):
+                text_buf.append(item)
+            elif isinstance(item, Mapping):
+                btype = str(item.get("type") or "").strip().lower()
+                if btype in MEDIA_BLOCK_TYPES:
+                    media = extract_cursor_media_part(item)
+                    if media is not None:
+                        _flush_text()
+                        parts.append(media)
+                        continue
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    text_buf.append(txt)
+                else:
+                    try:
+                        text_buf.append(json.dumps(dict(item), ensure_ascii=False, sort_keys=True))
+                    except TypeError:
+                        text_buf.append(str(item))
+        _flush_text()
+        return parts
+    text = extract_tool_result_text(val)
+    return [{"text": text}] if text else []
+
+
 def extract_cursor_media_part(block: Mapping[str, Any]) -> dict[str, Any] | None:
     """Converts a Cursor `image`/`document` block into an ATIF media `ContentPart`."""
     part = convert_media_block(block)
@@ -168,7 +210,8 @@ def build_cursor_tool_result_action(
     parsed_err = parse_optional_bool(raw_err)
     errored = bool(parsed_err)
     raw_out = block.get("content") if "content" in block else block.get("output")
-    output_text = extract_tool_result_text(raw_out)
+    output_parts = extract_tool_result_output_parts(raw_out)
+    output_text = "\n".join(p["text"] for p in output_parts if isinstance(p.get("text"), str))
     raw_ec = next(
         (
             src.get(k)
@@ -191,9 +234,8 @@ def build_cursor_tool_result_action(
             or non_empty_str(fb, "tool_name")
             or "tool_output"
         )
-        seen_call_ids.add(tool_id)
-    if output_text:
-        act["output"] = [{"text": output_text}]
+    if output_parts:
+        act["output"] = output_parts
     exit_canon = exit_code_canonical(action_canonical_types.get(tool_id), exit_code)
     if exit_canon is not None:
         act["canonical"] = exit_canon
@@ -275,6 +317,7 @@ def build_cursor_assistant_block(
     canonicalize_fn: Any,
     action_canonical_types: dict[str, str],
     cwd: str = "",
+    timestamp: str = "",
     unpaired_call_ids: deque[str] | None = None,
     seen_call_ids: set[str] | None = None,
     active_call_ids: dict[str, deque[str]] | None = None,
@@ -323,6 +366,8 @@ def build_cursor_assistant_block(
         "name": name,
         "arguments": args,
     }
+    if timestamp:
+        act_obj["start_time"] = timestamp
     if canon is not None:
         act_obj["canonical"] = canon
         for vkey in canon:

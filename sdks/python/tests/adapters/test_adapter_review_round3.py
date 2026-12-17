@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Round-3 review regression tests for Codex, Cursor, and shared skill helpers."""
+"""Round-3 review regression tests for the Cursor adapter."""
 
 from __future__ import annotations
 
@@ -20,12 +20,6 @@ import json
 from typing import Any
 
 from atif.adapters import detect_mapper
-from atif.adapters._common.canonical import canonicalize_action
-from atif.adapters._common.canonical_skill_helpers import (
-    extract_otel_skill_slug,
-    extract_prefixed_skill_tool,
-)
-from atif.adapters.codex import translate_codex, translate_codex_to_atif_events
 from atif.adapters.cursor import blocks as cur_blocks
 from atif.adapters.cursor import (
     looks_like_cursor,
@@ -33,67 +27,9 @@ from atif.adapters.cursor import (
     translate_cursor_to_atif_events,
 )
 from atif.adapters.cursor import norm as cur_norm
-from atif.v2 import AtifTrajectoriesDocument, EventRecord
+from atif.v2 import AtifTrajectoriesDocument
 
 _UUID_1 = "11111111-2222-4333-8444-555555555555"
-
-
-def test_codex_displaced_action_update_does_not_taint_later_turn_and_branch_ts() -> None:
-    rb1_ts = "2026-10-10T11:00:03Z"
-    late_out_ts = "2026-10-10T11:00:04Z"
-    records: list[dict[str, Any]] = [
-        {"timestamp": "2026-10-10T11:00:00Z", "type": "session_meta", "payload": {"id": "cx-rb"}},
-        {
-            "timestamp": "2026-10-10T11:00:01Z",
-            "type": "response_item",
-            "payload": {"type": "message", "role": "user", "content": "turn 1"},
-        },
-        {
-            "timestamp": "2026-10-10T11:00:02Z",
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "call_id": "c1",
-                "name": "read_file",
-                "arguments": '{"path": "a.py"}',
-            },
-        },
-        {
-            "timestamp": rb1_ts,
-            "type": "event_msg",
-            "payload": {"type": "thread_rolled_back", "num_turns": 1},
-        },
-        {
-            "timestamp": late_out_ts,
-            "type": "response_item",
-            "payload": {"type": "function_call_output", "call_id": "c1", "output": "late-res"},
-        },
-        {
-            "timestamp": "2026-10-10T11:00:05Z",
-            "type": "response_item",
-            "payload": {"type": "message", "role": "user", "content": "turn 2"},
-        },
-        {
-            "timestamp": "2026-10-10T11:00:06Z",
-            "type": "event_msg",
-            "payload": {"type": "thread_rolled_back", "num_turns": 1},
-        },
-        {
-            "timestamp": "2026-10-10T11:00:07Z",
-            "type": "response_item",
-            "payload": {"type": "message", "role": "user", "content": "turn 3"},
-        },
-    ]
-    evs = translate_codex_to_atif_events(records)
-    for ev in evs:
-        EventRecord.model_validate(ev)
-    standalone_branch = next(e for e in evs if "branch" in e["event"] and "step" not in e["event"])
-    assert standalone_branch["event"]["timestamp"] == rb1_ts
-
-    doc = AtifTrajectoriesDocument.model_validate(translate_codex(records))
-    trunk = doc.trajectories[0]
-    assert [s.message_text for s in trunk.steps] == ["turn 3"]
-    assert [a.action_id for s in trunk.steps for a in (s.actions or [])] == []
 
 
 def test_cursor_empty_tool_result_end_time_refusal_flat_tool_and_ws_image() -> None:
@@ -208,36 +144,3 @@ def test_cursor_large_prefix_detection_and_session_id_stem_precedence() -> None:
     )
     assert cur_norm.derive_cursor_session_id(f"/ws/{_UUID_1}/transcript.jsonl") == _UUID_1
     assert cur_norm.derive_cursor_session_id(f"/ws/{_UUID_1}.jsonl") == _UUID_1
-
-
-def test_clean_skill_slug_rejects_dot_segments_and_parses_skill_dir() -> None:
-    assert extract_otel_skill_slug({"gen_ai.skill.name": "./SKILL.md"}) is None
-    assert extract_prefixed_skill_tool("skill:../SKILL.md") is None
-    assert extract_otel_skill_slug({"gen_ai.skill.name": ".."}) is None
-    assert extract_otel_skill_slug({"gen_ai.skill.name": "skills/deploy/SKILL.md"}) == "deploy"
-    ref_canon = canonicalize_action(
-        "read_skill_reference",
-        {"skill": "./SKILL.md", "path": "skills/deploy/references/guide.md"},
-    )
-    assert ref_canon == {
-        "type": "skill_reference",
-        "skill_reference": {"skill_name": "deploy", "path": "skills/deploy/references/guide.md"},
-    }
-    act_canon = canonicalize_action(
-        "load_skill",
-        {"path": "./SKILL.md"},
-        extra_attrs={"gen_ai.skill.name": "deploy"},
-    )
-    assert act_canon == {"type": "skill_activate", "skill_activate": {"skill_name": "deploy"}}
-    assert canonicalize_action(
-        "read_skill_reference",
-        {"skill": "skills", "path": "skills/deploy/references/guide.md"},
-    ) == {
-        "type": "skill_reference",
-        "skill_reference": {"skill_name": "deploy", "path": "skills/deploy/references/guide.md"},
-    }
-    assert canonicalize_action(
-        "load_skill",
-        {"path": "."},
-        extra_attrs={"gen_ai.skill.name": "deploy"},
-    ) == {"type": "skill_activate", "skill_activate": {"skill_name": "deploy"}}

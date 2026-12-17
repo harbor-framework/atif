@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +65,9 @@ def derive_cursor_ids(
             parent_id, child_id = sub
             eff_sid = exp_sid or parent_id
             eff_tid = exp_tid or f"{eff_sid}#sub-{child_id}"
-            return eff_sid, eff_tid, parent_id, "subagent", False
+            parent_tid = parent_id if parent_id != eff_tid else None
+            parent_reason = "subagent" if parent_tid is not None else None
+            return eff_sid, eff_tid, parent_tid, parent_reason, False
     derived = exp_sid or derive_sid_fn(filename, content_hint)
     eff_tid = exp_tid or derived
     from_fallback = (not exp_sid) and (not filename or extract_last_uuid(filename) is None)
@@ -85,10 +88,16 @@ def is_cursor_sts_line(obj: Mapping[str, Any]) -> bool:
         tp == "message"
         and "parentUuid" not in obj
         and "sessionId" not in obj
+        and non_empty_str(obj, "id") is not None
         and isinstance(obj.get("message"), Mapping)
     ):
-        role = non_empty_str(obj["message"], "role")
-        return role is not None and role.lower() in _CURSOR_STS_ROLES
+        msg = obj["message"]
+        role = non_empty_str(msg, "role")
+        return (
+            role is not None
+            and role.lower() in _CURSOR_STS_ROLES
+            and isinstance(msg.get("content"), (list, str))
+        )
     return False
 
 
@@ -130,14 +139,28 @@ def map_cursor_turn_ended(status_raw: str) -> tuple[str, str] | None:
     return _TURN_ENDED_MAP.get(status_raw.strip().lower())
 
 
+def _ts_ge(later: str, earlier: str) -> bool:
+    if not earlier:
+        return True
+    try:
+        dt_l = datetime.fromisoformat(later.replace("Z", "+00:00"))
+        dt_e = datetime.fromisoformat(earlier.replace("Z", "+00:00"))
+    except ValueError:
+        return later >= earlier
+    return dt_l >= dt_e
+
+
 def ensure_cursor_header(translator: Any, ts: str) -> None:
     """Emits or backfills the Cursor trajectory header event with model, tools, cwd, and parent."""
     if translator._header_idx is not None:
-        if translator._model is not None:
-            hdr_traj = translator._events[translator._header_idx]["event"].get("trajectory")
-            agent = hdr_traj.get("agent") if isinstance(hdr_traj, dict) else None
-            if isinstance(agent, dict) and not (agent.get("model") or {}).get("name"):
-                agent["model"] = {"name": translator._model}
+        hdr_traj = translator._events[translator._header_idx]["event"].get("trajectory")
+        if isinstance(hdr_traj, dict):
+            if translator._model is not None:
+                agent = hdr_traj.get("agent")
+                if isinstance(agent, dict) and not (agent.get("model") or {}).get("name"):
+                    agent["model"] = {"name": translator._model}
+            if translator._cwd is not None and not hdr_traj.get("environments"):
+                hdr_traj["environments"] = [{"cwd": translator._cwd}]
         return
     agent_obj: dict[str, Any] = {"name": "cursor"}
     if translator._model:
@@ -153,14 +176,16 @@ def ensure_cursor_header(translator: Any, ts: str) -> None:
     translator._header_idx = translator._push("cur-hdr", ts, trajectory=traj_patch)
 
 
-def _apply_cursor_session_meta(translator: Any, obj: Mapping[str, Any]) -> None:
+def _apply_cursor_session_meta(translator: Any, obj: Mapping[str, Any], ts: str) -> None:
     if (m := non_empty_str(obj, "model")) and translator._model is None:
         translator._model = m
     if (cwd_v := non_empty_str(obj, "cwd")) and translator._cwd is None:
         translator._cwd = cwd_v
+    if translator._header_idx is not None:
+        ensure_cursor_header(translator, ts)
+        return
     if (
-        translator._header_idx is None
-        and translator._sid_from_fallback
+        translator._sid_from_fallback
         and not translator._explicit_sid
         and (sid := non_empty_str(obj, "session_id"))
     ):
@@ -170,10 +195,13 @@ def _apply_cursor_session_meta(translator: Any, obj: Mapping[str, Any]) -> None:
         translator._sid_from_fallback = False
 
 
-def _apply_cursor_sts_session(translator: Any, obj: Mapping[str, Any]) -> None:
+def _apply_cursor_sts_session(translator: Any, obj: Mapping[str, Any], ts: str) -> None:
     if (cwd_v := non_empty_str(obj, "cwd")) and translator._cwd is None:
         translator._cwd = cwd_v
-    if translator._header_idx is not None or not (raw_id := non_empty_str(obj, "id")):
+    if translator._header_idx is not None:
+        ensure_cursor_header(translator, ts)
+        return
+    if not (raw_id := non_empty_str(obj, "id")):
         return
     if sub := parse_cursor_subagent_id(raw_id):
         if not translator._explicit_tid:
@@ -197,9 +225,13 @@ def _apply_cursor_turn_ended(translator: Any, obj: Mapping[str, Any], ts: str) -
         return
     has_open = translator._open_agent_idx is not None
     if has_open:
-        st = translator._events[translator._open_agent_idx]["event"].get("step")
+        open_ev = translator._events[translator._open_agent_idx]["event"]
+        st = open_ev.get("step")
         if isinstance(st, dict):
             st["stop_reason"] = ended[0]
+            open_ts = str(open_ev.get("timestamp") or "")
+            if ts and _ts_ge(ts, open_ts):
+                st["end_time"] = ts
         translator._open_agent_idx = None
     if (
         not has_open
@@ -215,7 +247,7 @@ def handle_cursor_meta_or_control(translator: Any, obj: Mapping[str, Any], ts: s
     """Handles Cursor metadata, STS-v3 `session`, and `turn_ended` lines on `translator`."""
     tp = str(obj.get("type") or "").strip().lower()
     if tp == "cursor_session_meta":
-        _apply_cursor_session_meta(translator, obj)
+        _apply_cursor_session_meta(translator, obj, ts)
         return True
     if tp == "cursor_available_tools":
         if parsed := parse_cursor_tools(obj.get("tools")):
@@ -226,7 +258,7 @@ def handle_cursor_meta_or_control(translator: Any, obj: Mapping[str, Any], ts: s
                 )
         return True
     if tp == "session" and str(obj.get("agent") or "").lower() == "cursor":
-        _apply_cursor_sts_session(translator, obj)
+        _apply_cursor_sts_session(translator, obj, ts)
         return True
     if tp == "turn_ended":
         _apply_cursor_turn_ended(translator, obj, ts)
