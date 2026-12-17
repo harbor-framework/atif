@@ -19,12 +19,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.otel import (
-    OtlpAtifTranslator,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
-    translate_otlp_traces_to_atif_events,
-)
+from atif.adapters.otel.translator import OtlpAtifTranslator, translate_otlp_traces_to_atif_events
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
 
 from .helpers_otlp_pb import (
     TRACE_ID,

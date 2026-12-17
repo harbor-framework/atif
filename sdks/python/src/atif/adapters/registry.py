@@ -53,6 +53,7 @@ _BUILTIN_ADAPTERS: dict[str, tuple[str, str]] = {
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeAdapter"),
     "codex": ("atif.adapters.codex", "CodexAdapter"),
     "cursor": ("atif.adapters.cursor", "CursorAdapter"),
+    "otel": ("atif.adapters.otel", "OtelAdapter"),
 }
 _BUILTIN_STORES: dict[str, tuple[str, str]] = {
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeStore"),

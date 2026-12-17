@@ -27,17 +27,8 @@ import pytest
 
 import atif
 from atif.adapters import detect_adapter
-from atif.adapters.otel import (
-    OtlpAtifTranslator,
-    OtlpBuffer,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
-    looks_like_otel,
-    translate_otel_to_atif_events,
-    translate_otlp_logs_to_atif_events,
-    translate_otlp_traces,
-    translate_otlp_traces_to_atif_events,
-)
+from atif.adapters.otel import OtlpBuffer
+from atif.adapters.otel.buffer import looks_like_otel, translate_otel_to_atif_events
 from atif.adapters.otel.emit.emit_hop_actions import emit_system_if_changed
 from atif.adapters.otel.emit.emit_logs import _apply_native_overrides, _try_native_atif_log
 from atif.adapters.otel.graph.hop import Hop, HopContent
@@ -71,6 +62,13 @@ from atif.adapters.otel.parse.span_model import (
     flatten_logs,
     flatten_spans,
 )
+from atif.adapters.otel.translator import (
+    OtlpAtifTranslator,
+    translate_otlp_logs_to_atif_events,
+    translate_otlp_traces,
+    translate_otlp_traces_to_atif_events,
+)
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
 from atif.v2 import AtifEventsDocument
 
 from .helpers_otel_flavors import wrap_spans
@@ -1401,7 +1399,7 @@ def test_compaction_helper_tools_excluded_and_prompt_index_mixed_ids() -> None:
 def test_readme_quickstart_uses_path() -> None:
     readme = Path(__file__).resolve().parents[2] / "README.md"
     text = readme.read_text(encoding="utf-8")
-    assert 'Path("session.jsonl")' in text
-    assert 'adapters.detect_adapter("session.jsonl")' not in text
+    assert 'adapters.iter_events("session.jsonl")' in text
+    assert 'adapters.convert("session.jsonl")' in text
+    assert "adapters.convert_to_events(" not in text
     assert 'adapters.detect_mapper("session.jsonl")' not in text
-    assert 'adapters.convert("session.jsonl")' not in text

@@ -22,17 +22,16 @@ import time
 from typing import Any
 
 from atif.adapters._common._helpers import sha256_urn_for_bytes
-from atif.adapters.otel import (
-    OtlpAtifTranslator,
-    consolidate_otlp_events_to_bundles,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
-    translate_otlp_logs_to_atif_events,
-    translate_otlp_traces_to_atif_events,
-)
 from atif.adapters.otel.parse.metrics import extract_step_metrics
 from atif.adapters.otel.parse.reasoning import build_media_content_part
 from atif.adapters.otel.parse.salvage import parse_json_lenient
+from atif.adapters.otel.translator import (
+    OtlpAtifTranslator,
+    consolidate_otlp_events_to_bundles,
+    translate_otlp_logs_to_atif_events,
+    translate_otlp_traces_to_atif_events,
+)
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
 from atif.v2 import AtifTrajectoriesDocument, EventRecord, StepMetrics
 
 from .helpers_otel_flavors import wrap_spans

@@ -19,12 +19,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.otel import (
-    OtlpAtifTranslator,
-    decode_otlp_traces_payload,
-    extract_otel_log_records,
-    translate_otlp_logs_to_atif_events,
-)
+from atif.adapters.otel import extract_otel_log_records
 from atif.adapters.otel.emit.emit_llm_standalone import emit_llm_span, log_content_parts
 from atif.adapters.otel.graph.hop import Hop, HopContent, resolve_hop
 from atif.adapters.otel.graph.hop_grouping import _orphan_asst_slot, collect_hops
@@ -32,6 +27,8 @@ from atif.adapters.otel.graph.scope import ScopeMap
 from atif.adapters.otel.parse.messages import extract_llm_messages
 from atif.adapters.otel.parse.parts import is_content_part_list
 from atif.adapters.otel.parse.span_model import OtelSpan, TrajectoryState
+from atif.adapters.otel.translator import OtlpAtifTranslator, translate_otlp_logs_to_atif_events
+from atif.adapters.otel.wire.decode import decode_otlp_traces_payload
 
 from .helpers_otlp_pb import (
     TRACE_ID,

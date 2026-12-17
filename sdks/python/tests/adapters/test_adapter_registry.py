@@ -177,20 +177,25 @@ def test_unknown_adapter_and_undetectable_input_raise() -> None:
 def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
-    assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.ENTRY_POINT_GROUP])
+    assert {"claude-code", "codex", "cursor", "otel"} <= set(ep_groups[adapters.ENTRY_POINT_GROUP])
     assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.STORE_ENTRY_POINT_GROUP])
 
-    for name in ("claude-code", "codex", "cursor"):
+    for name in ("claude-code", "codex", "cursor", "otel"):
         adapter = adapters.get_adapter(name)
         assert isinstance(adapter, adapters.StreamAdapter)
         assert adapter.info.name == name
         assert adapter.info.source == "builtin"
         assert adapters.get_adapter(name) is adapter
 
+    for name in ("claude-code", "codex", "cursor"):
         store = adapters.get_session_store(name)
         assert isinstance(store, adapters.SessionStore)
-        assert store.info == adapter.info
+        assert store.info == adapters.get_adapter(name).info
         assert store.default_locations
+
+    assert adapters.find_session_store("otel") is None
+    assert "OtlpBuffer" not in adapters.__all__
+    assert "OtelAdapter" in adapters.__all__
 
     listed = {a.name: a for a in adapters.list_adapters()}
     assert adapters.ClaudeCodeAdapter.info == listed["claude-code"]

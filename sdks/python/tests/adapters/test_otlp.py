@@ -19,7 +19,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
-from atif.adapters.otel import (
+from atif.adapters.otel.translator import (
     consolidate_otlp_events_to_bundles,
     translate_otlp_traces_to_atif_events,
 )

@@ -22,22 +22,23 @@ from typing import Any
 import pytest
 
 from atif.adapters.otel import (
-    ATTRIBUTE_BYTES_PER_BODY_BYTE,
-    MAX_LOG_RECORDS_PER_REQUEST,
-    MAX_SPANS_PER_REQUEST,
-    MIN_ATTRIBUTE_BYTES_BUDGET,
-    OtlpAtifTranslator,
     OtlpLimitError,
     OtlpLimits,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
     extract_otel_log_records,
     extract_otel_span_records,
+)
+from atif.adapters.otel.translator import (
+    OtlpAtifTranslator,
     translate_otlp_traces,
     translate_otlp_traces_to_atif_events,
 )
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
 from atif.adapters.otel.wire.limits import (
+    ATTRIBUTE_BYTES_PER_BODY_BYTE,
     MAX_ATTRIBUTE_VALUES_PER_REQUEST,
+    MAX_LOG_RECORDS_PER_REQUEST,
+    MAX_SPANS_PER_REQUEST,
+    MIN_ATTRIBUTE_BYTES_BUDGET,
     Budget,
 )
 

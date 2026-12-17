@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from atif.adapters.otel import translate_otlp_traces
+from atif.adapters.otel.translator import translate_otlp_traces
 from atif.v2 import AtifTrajectoriesDocument
 
 from .helpers_otlp_pb import kv_json, kv_str, kv_str_arr

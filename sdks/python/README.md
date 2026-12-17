@@ -189,18 +189,16 @@ enriched_doc = atif.normalize_document_actions(v2_doc, chain, overwrite=False)
 ### Convert Native Agent Logs (`atif.adapters`)
 
 ```python
-from pathlib import Path
-
 from atif import adapters
 
-# Harness auto-detected from the file name and first lines; pass agent="codex" etc. to override.
-events = adapters.convert_to_events(Path("session.jsonl"))  # plain ATIF-E dicts, zero dependencies
-doc = adapters.convert(
-    Path("session.jsonl")
-)  # consolidated AtifTrajectoriesDocument (atif[pydantic])
+# Paths (str | Path) or open streams match atif.load / atif.validate.
+# Harness is auto-detected from the file name and first lines; pass agent="codex" to override.
+events = list(adapters.iter_events("session.jsonl"))  # plain ATIF-E dicts, zero dependencies
+doc = adapters.convert("session.jsonl")  # consolidated AtifTrajectoriesDocument (atif[pydantic])
 
+# In-memory raw payloads use iter_events_bytes() / convert_bytes().
 for info in adapters.list_adapters():
-    print(info.name, info.label, info.log_roots)
+    print(info.name, info.label)
 ```
 
 The same conversions are available from the command line:

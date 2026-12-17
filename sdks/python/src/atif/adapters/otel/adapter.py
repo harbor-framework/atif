@@ -12,66 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Built-in ATIF v2.0 adapter wrapper for OpenTelemetry OTLP traces and logs."""
+"""Built-in ATIF v2.0 stream adapter wrapper for OpenTelemetry OTLP traces and logs."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters import AdapterInfo
-from atif.adapters._common import apply_hints
-from atif.adapters.discovery import DiscoveredSession, discover_in_roots
+from atif.adapters.protocol import AdapterInfo, ConvertOptions
 
 from .buffer import looks_like_otel, translate_otel_to_atif_events
 
 
 class OtelAdapter:
-    """Built-in ATIF v2.0 adapter for OpenTelemetry OTLP traces and GenAI logs."""
+    """Built-in ATIF v2.0 stream adapter for OpenTelemetry OTLP traces and GenAI logs.
 
-    _applies_hints = True
+    OpenTelemetry exports have no default local session directory, so ``otel`` registers
+    as a :class:`~atif.adapters.StreamAdapter` only (not a :class:`~atif.adapters.SessionStore`).
 
-    @property
-    def info(self) -> AdapterInfo:
-        return AdapterInfo(
-            name="otel",
-            label="OpenTelemetry",
-            version=__version__,
-            log_roots=(),
-            description="OpenTelemetry OTLP traces and GenAI logs (JSON, JSONL, protobuf).",
-            source="builtin",
+    Supported ``ConvertOptions.adapter_options`` keys:
+
+    - ``limits`` (:class:`~atif.adapters.otel.OtlpLimits`): payload decode/output bounds.
+    - ``logs`` (``bytes | bytearray | str | Mapping[str, Any]``): companion OTLP logs payload.
+    - ``content_type`` (``str``): explicit MIME type for the primary payload.
+    - ``logs_content_type`` (``str``): explicit MIME type for ``logs``.
+    """
+
+    info: ClassVar[AdapterInfo] = AdapterInfo(
+        name="otel",
+        label="OpenTelemetry",
+        version=__version__,
+        description="OpenTelemetry OTLP traces and GenAI logs (JSON, JSONL, protobuf).",
+        source="builtin",
+    )
+
+    def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
+        return bool(looks_like_otel(sample, filename=filename or ""))
+
+    def iter_events(
+        self, stream: BinaryIO, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        opts = options or ConvertOptions()
+        extra = opts.adapter_options
+        raw = stream.read()
+        yield from translate_otel_to_atif_events(
+            raw,
+            session_id=opts.session_id or "",
+            trajectory_id=opts.trajectory_id or "",
+            filename=opts.filename or "",
+            model=opts.model or "",
+            agent_version=opts.agent_version or "",
+            logs=extra.get("logs"),
+            content_type=extra.get("content_type"),
+            logs_content_type=extra.get("logs_content_type"),
+            limits=extra.get("limits"),
         )
-
-    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
-        return bool(looks_like_otel(raw_data, filename=filename))
-
-    def convert(
-        self,
-        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
-        *,
-        session_id: str = "",
-        trajectory_id: str = "",
-        filename: str = "",
-        model: str = "",
-        agent_version: str = "",
-    ) -> list[dict[str, Any]]:
-        events = translate_otel_to_atif_events(
-            raw_data,
-            session_id=session_id,
-            trajectory_id=trajectory_id,
-            filename=filename,
-            model=model,
-            agent_version=agent_version,
-        )
-        return apply_hints(events, model=model, agent_version=agent_version)
-
-    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
-        """Discover OTLP JSONL exports only when explicit ``roots`` are supplied."""
-        if roots is None:
-            return []
-        return discover_in_roots(self.info.name, roots, self.info.log_roots)
 
 
 __all__ = ["OtelAdapter"]

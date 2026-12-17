@@ -24,17 +24,15 @@ import pytest
 
 from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.otel import (
-    MAX_ANYVALUE_DEPTH,
-    OtlpAtifTranslator,
     OtlpLimitError,
     OtlpLimits,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
     extract_otel_span_records,
-    translate_otlp_traces,
 )
 from atif.adapters.otel import OtlpLimitError as FacadeOtlpLimitError
 from atif.adapters.otel.graph import mcp_lift
+from atif.adapters.otel.translator import OtlpAtifTranslator, translate_otlp_traces
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
+from atif.adapters.otel.wire.limits import MAX_ANYVALUE_DEPTH
 
 from .helpers_otlp_pb import (
     JSON_CT,

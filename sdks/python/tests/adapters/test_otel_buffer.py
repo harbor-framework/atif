@@ -24,15 +24,14 @@ from typing import Any
 import pytest
 
 from atif import Finding, adapters, consolidate
-from atif.adapters.otel import (
-    OtlpBuffer,
-    consolidate_otlp_events_to_bundles,
-    looks_like_otel,
-    translate_otel_to_atif_events,
-)
+from atif.adapters.otel import OtlpBuffer
+from atif.adapters.otel.buffer import looks_like_otel, translate_otel_to_atif_events
 from atif.adapters.otel.emit.emit_logs import _try_native_atif_log
 from atif.adapters.otel.parse.span_model import ParsedOtelLogRecord
-from atif.adapters.otel.translator import _fill_missing_action_names
+from atif.adapters.otel.translator import (
+    _fill_missing_action_names,
+    consolidate_otlp_events_to_bundles,
+)
 from atif.cli import main as cli_main
 from atif.v2 import EventRecord
 
@@ -710,3 +709,100 @@ def test_log_session_id_override_not_clobbered_after_eval_log() -> None:
     )
     events = buf.flush(session_id_override="forced-sess")
     assert events and all(e["session_id"] == "forced-sess" for e in events)
+
+
+def test_otel_adapter_untimestamped_determinism_options_and_public_all() -> None:
+    """OTel untimestamped spans use epoch fallback; adapter_options plumbs limits and logs."""
+    import atif.adapters.otel as otel_mod
+    from atif.adapters._common import EPOCH_ISO
+    from atif.adapters.otel import OtlpLimitError, OtlpLimits
+
+    # 1. Public __all__ is trimmed to the intentional OTel API (no MAX_* constants).
+    assert not any(name.startswith("MAX_") for name in otel_mod.__all__)
+    assert {
+        "OtelAdapter",
+        "OtlpBuffer",
+        "OtlpLimits",
+        "OtlpLimitError",
+        "DEFAULT_OTLP_LIMITS",
+    } <= set(otel_mod.__all__)
+    assert "OtlpBuffer" not in adapters.__all__
+
+    # 2. Untimestamped span falls back deterministically to EPOCH_ISO (never wall-clock).
+    otlp_zero = json.dumps(
+        {
+            "resourceSpans": [
+                {
+                    "scopeSpans": [
+                        {
+                            "spans": [
+                                {
+                                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                                    "spanId": "1111111111111111",
+                                    "name": "chat gemini-4-neon",
+                                    "attributes": [
+                                        kv_str("gen_ai.operation.name", "chat"),
+                                        kv_str("gen_ai.request.model", "gemini-4-neon"),
+                                        kv_str(
+                                            "gen_ai.output.messages",
+                                            '[{"role":"assistant","parts":[{"type":"text","content":"hi"}]}]',
+                                        ),
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    e1 = list(adapters.iter_events_bytes(otlp_zero, agent="otel"))
+    e2 = list(adapters.iter_events_bytes(otlp_zero, agent="otel"))
+    assert e1 == e2
+    assert e1 and e1[0]["event"]["timestamp"] == EPOCH_ISO
+
+    # 3. ConvertOptions.adapter_options plumbs limits and companion logs through OtelAdapter.
+    tight = OtlpLimits(max_spans=0)
+    with pytest.raises(OtlpLimitError):
+        list(
+            adapters.iter_events_bytes(
+                otlp_zero,
+                agent="otel",
+                options=adapters.ConvertOptions(adapter_options={"limits": tight}),
+            )
+        )
+
+    companion_logs = {
+        "resourceLogs": [
+            {
+                "scopeLogs": [
+                    {
+                        "logRecords": [
+                            {
+                                "traceId": "0102030405060708090a0b0c0d0e0f10",
+                                "spanId": "1111111111111111",
+                                "timeUnixNano": "1760000000000000000",
+                                "eventName": "gen_ai.evaluation.result",
+                                "attributes": [
+                                    kv_str("gen_ai.evaluation.name", "correctness"),
+                                    kv_str("gen_ai.evaluation.score.label", "pass"),
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+    with_logs = list(
+        adapters.iter_events_bytes(
+            otlp_zero,
+            agent="otel",
+            options=adapters.ConvertOptions(adapter_options={"logs": companion_logs}),
+        )
+    )
+    assert any(
+        ev.get("type") == "extension"
+        and ev.get("extension", {}).get("namespace") == "io.opentelemetry.evaluations"
+        for ev in with_logs
+    )

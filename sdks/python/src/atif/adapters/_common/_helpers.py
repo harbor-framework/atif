@@ -352,15 +352,19 @@ def utc_now_rfc3339() -> str:
     return utc_now_iso()
 
 
-def ns_to_rfc3339(ns: int, fallback_raw: Any = None) -> str:
-    """Convert Unix epoch nanoseconds (or ``fallback_raw``) into an RFC 3339 UTC string."""
+def ns_to_rfc3339(ns: int, fallback_raw: Any = None, *, fallback: str = EPOCH_ISO) -> str:
+    """Convert Unix epoch nanoseconds (or ``fallback_raw``) into an RFC 3339 UTC string.
+
+    Falls back deterministically to ``fallback`` (default :data:`EPOCH_ISO`) instead of
+    wall-clock time when neither ``ns`` nor ``fallback_raw`` carries a valid timestamp.
+    """
     if not isinstance(ns, bool) and ns > 0:
         parsed = _ns_to_utc_datetime(int(ns))
         if parsed is not None:
             return format_iso(parsed)
     if isinstance(fallback_raw, str) and fallback_raw.strip():
-        return normalize_timestamp(fallback_raw, fallback=utc_now_iso())
-    return utc_now_iso()
+        return normalize_timestamp(fallback_raw, fallback=fallback)
+    return fallback
 
 
 def normalize_timestamp(val: Any, fallback: str = "") -> str:

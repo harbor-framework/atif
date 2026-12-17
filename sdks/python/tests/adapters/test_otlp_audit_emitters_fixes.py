@@ -19,10 +19,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.otel import (
-    translate_otlp_traces,
-    translate_otlp_traces_to_atif_events,
-)
 from atif.adapters.otel.emit.emit_hop_actions import declare_hop_actions
 from atif.adapters.otel.emit.emit_llm_standalone import emit_llm_span
 from atif.adapters.otel.emit.emit_logs import emit_standalone_logs
@@ -47,6 +43,10 @@ from atif.adapters.otel.parse.span_model import (
     OtelSpan,
     ParsedOtelLogRecord,
     TrajectoryState,
+)
+from atif.adapters.otel.translator import (
+    translate_otlp_traces,
+    translate_otlp_traces_to_atif_events,
 )
 
 from .helpers_otlp_pb import kv_str

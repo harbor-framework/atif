@@ -22,11 +22,8 @@ from typing import Any
 
 import pytest
 
-from atif.adapters.otel import (
-    extract_otel_log_records,
-    extract_otel_span_records,
-    translate_staged_otel_to_bundles,
-)
+from atif.adapters.otel import extract_otel_log_records, extract_otel_span_records
+from atif.adapters.otel.reconstruct import translate_staged_otel_to_bundles
 from atif.v2 import AtifTrajectoriesDocument
 
 from .helpers_otlp_pb import kv_double, kv_int, kv_json, kv_str
@@ -286,7 +283,7 @@ def test_adapters_init_lazy_loads_otlp_receiver() -> None:
         adapters_mod = importlib.import_module("atif.adapters")
         assert "atif.adapters.otel" not in sys.modules
         assert "OtelAdapter" in dir(adapters_mod)
-        assert "OtlpBuffer" in adapters_mod.__all__
+        assert "OtlpBuffer" not in adapters_mod.__all__
         resolved = adapters_mod.OtelAdapter
         assert "atif.adapters.otel" in sys.modules
         assert resolved.__name__ == "OtelAdapter"

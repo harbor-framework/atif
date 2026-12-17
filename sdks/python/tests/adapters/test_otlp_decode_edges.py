@@ -22,10 +22,7 @@ from typing import Any
 
 import pytest
 
-from atif.adapters.otel import (
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
-)
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
 from atif.adapters.otel.wire.json_norm import (
     approx_serialized_size,
     charge_native,

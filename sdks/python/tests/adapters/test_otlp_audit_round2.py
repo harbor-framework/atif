@@ -21,16 +21,11 @@ from typing import Any
 import pytest
 
 from atif.adapters.otel import (
-    MAX_CONTAINERS_PER_REQUEST,
     OtlpLimitError,
     OtlpLimits,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
     extract_otel_log_records,
     extract_otel_span_records,
     reconstruct_otlp_requests_from_staged,
-    translate_otlp_logs_to_atif_events,
-    translate_otlp_traces_to_atif_events,
 )
 from atif.adapters.otel.graph.mcp_lift import suppress_gateway_mcp_spans
 from atif.adapters.otel.parse.classify import (
@@ -42,7 +37,12 @@ from atif.adapters.otel.parse.classify import (
 from atif.adapters.otel.parse.messages import extract_llm_messages
 from atif.adapters.otel.parse.semconv import extract_tool_definitions_from_attrs
 from atif.adapters.otel.parse.span_model import OtelSpan
-from atif.adapters.otel.wire.limits import Budget
+from atif.adapters.otel.translator import (
+    translate_otlp_logs_to_atif_events,
+    translate_otlp_traces_to_atif_events,
+)
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
+from atif.adapters.otel.wire.limits import MAX_CONTAINERS_PER_REQUEST, Budget
 from atif.adapters.otel.wire.protobuf import (
     decode_pb_export_logs_request,
     decode_pb_export_trace_request,

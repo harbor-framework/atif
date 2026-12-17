@@ -16,13 +16,12 @@
 
 from __future__ import annotations
 
-from atif.adapters.otel import (
+from atif.adapters.otel.translator import (
     consolidate_otlp_events_to_bundles,
-    decode_otlp_logs_payload,
-    decode_otlp_traces_payload,
     translate_otlp_logs_to_atif_events,
     translate_otlp_traces,
 )
+from atif.adapters.otel.wire.decode import decode_otlp_logs_payload, decode_otlp_traces_payload
 from atif.v2 import AtifTrajectoriesDocument
 
 from .helpers_otlp_pb import (

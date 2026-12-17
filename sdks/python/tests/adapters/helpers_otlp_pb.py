@@ -20,10 +20,8 @@ import json
 import struct
 from typing import Any
 
-from atif.adapters.otel import (
-    OtlpAtifTranslator,
-    decode_otlp_traces_payload,
-)
+from atif.adapters.otel.translator import OtlpAtifTranslator
+from atif.adapters.otel.wire.decode import decode_otlp_traces_payload
 from atif.v2 import EventRecord
 
 PB = "application/x-protobuf"

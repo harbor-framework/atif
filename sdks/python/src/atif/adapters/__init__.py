@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from .claude_code import ClaudeCodeAdapter, ClaudeCodeStore
     from .codex import CodexAdapter, CodexStore
     from .cursor import CursorAdapter, CursorStore
+    from .otel import OtelAdapter
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
@@ -99,6 +100,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CodexStore": ("codex", "CodexStore"),
     "CursorAdapter": ("cursor", "CursorAdapter"),
     "CursorStore": ("cursor", "CursorStore"),
+    "OtelAdapter": ("otel", "OtelAdapter"),
 }
 
 __all__ = [
@@ -117,6 +119,7 @@ __all__ = [
     "CursorAdapter",
     "CursorStore",
     "FilesystemSessionStore",
+    "OtelAdapter",
     "PathLike",
     "SessionRef",
     "SessionStore",

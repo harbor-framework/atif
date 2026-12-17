@@ -20,7 +20,7 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `claude-code` | Claude Code | `~/.claude`, `~/.config/claude` |
 | `codex` | Codex CLI | `~/.codex` |
 | `cursor` | Cursor | `~/.cursor` |
-| `otel` | OpenTelemetry (OTLP traces and GenAI logs as JSON, JSONL, or protobuf) | None: pass exported OTLP files directly |
+| `otel` | OpenTelemetry (OTLP traces and GenAI logs as JSON, JSONL, or protobuf) | None: `StreamAdapter` only (pass exported OTLP files directly) |
 
 Top-level helpers match `atif.load` and `atif.validate` — `str` arguments are always treated as filesystem paths:
 

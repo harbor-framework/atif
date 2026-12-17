@@ -21,11 +21,9 @@ from dataclasses import replace
 from typing import Any
 
 from atif.adapters.otel import (
-    OtlpAtifTranslator,
     extract_otel_log_records,
     extract_otel_span_records,
     reconstruct_otlp_requests_from_staged,
-    translate_staged_otel_to_bundles,
 )
 from atif.adapters.otel.graph.hop_grouping import collect_hops
 from atif.adapters.otel.graph.scope import ScopeMap
@@ -53,7 +51,9 @@ from atif.adapters.otel.parse.span_model import (
     flatten_logs,
     flatten_spans,
 )
+from atif.adapters.otel.reconstruct import translate_staged_otel_to_bundles
 from atif.adapters.otel.trace_runner import translate_single_trace
+from atif.adapters.otel.translator import OtlpAtifTranslator
 
 from .helpers_otlp_pb import TRACE_ID, assert_all_events_valid, kv_str
 
