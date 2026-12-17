@@ -243,6 +243,14 @@ def get_adapter(name: str) -> StreamAdapter:
         adapter = cast(StreamAdapter, _load_symbol(*spec)())
         _adapter_cache[key] = adapter
         return adapter
+    if (
+        key in _store_cache
+        or key in _BUILTIN_STORES
+        or _find_entry_point(STORE_ENTRY_POINT_GROUP, key, plugin_only=True) is not None
+    ):
+        raise UnsupportedFormatError(
+            f"{name!r} is a SessionStore, not a StreamAdapter; use get_session_store({name!r})."
+        )
     available = ", ".join(a.name for a in list_adapters())
     raise UnsupportedFormatError(f"Unknown adapter {name!r}. Available adapters: {available}")
 

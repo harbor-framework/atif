@@ -881,3 +881,44 @@ def test_ambiguous_detection_normalization_and_dict_consolidation(
         },
     )
     assert hints["return"] is AtifTrajectoriesDocument
+
+    # 5. get_adapter() gives a targeted hint for store-only plugins without loading them.
+    class _StoreOnlyEp:
+        name = "store-only-db"
+        value = "ext_pkg.store:DbStore"
+        group = adapters.STORE_ENTRY_POINT_GROUP
+        dist = None
+
+        def load(self) -> Any:
+            raise AssertionError("get_adapter() must not load store-only entry point")
+
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda *, group="": (_StoreOnlyEp(),) if group == adapters.STORE_ENTRY_POINT_GROUP else (),
+    )
+    adapters.reset_registry_cache()
+    with pytest.raises(UnsupportedFormatError) as store_exc:
+        adapters.get_adapter("store-only-db")
+    assert "SessionStore, not a StreamAdapter" in str(store_exc.value)
+    assert "get_session_store('store-only-db')" in str(store_exc.value)
+
+    # 6. BuiltinActionNormalizer carries forward existing shell_command cwd/exit_code.
+    from atif.v2 import Action, CanonicalAction
+
+    shell_action = Action(
+        action_id="a1",
+        type="tool_call",
+        name="Bash",
+        arguments={"command": "pytest"},
+        canonical=CanonicalAction.model_validate(
+            {
+                "type": "shell_command",
+                "shell_command": {"command": "pytest", "cwd": "/repo", "exit_code": 0},
+            }
+        ),
+    )
+    renorm = BuiltinActionNormalizer().normalize(shell_action)
+    assert renorm is not None and renorm.shell_command is not None
+    assert renorm.shell_command.cwd == "/repo"
+    assert renorm.shell_command.exit_code == 0

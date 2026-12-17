@@ -65,6 +65,17 @@ class BuiltinActionNormalizer:
     callers can run, compose, or override built-in canonicalization via
     :class:`ActionNormalizerChain`, :func:`normalize_document_actions`, or the
     ``normalizer=`` argument on :func:`atif.adapters.convert`.
+
+    Note:
+        Because :class:`~atif.v2.Action` has no top-level ``cwd`` or ``exit_code`` fields
+        outside ``arguments``, passing ``normalizer=BuiltinActionNormalizer()`` to
+        :func:`atif.adapters.convert` (which disables adapter-side canonicalization first)
+        omits adapter-envelope ``cwd`` fallbacks and ``exit_code`` unless they appear in
+        ``action.arguments``. When ``action.canonical.shell_command`` is already populated
+        (for example, under ``normalize_document_actions(..., overwrite=True)``), its
+        ``cwd`` and ``exit_code`` are carried forward. To preserve adapter-enriched fields
+        alongside custom rules, convert with the default ``ConvertOptions(normalize=True)``
+        and run :func:`normalize_document_actions` afterward.
     """
 
     def normalize(self, action: Action) -> CanonicalAction | None:
@@ -72,7 +83,10 @@ class BuiltinActionNormalizer:
         from atif.adapters._common.canonical import canonicalize_action
 
         args = dict(action.arguments) if isinstance(action.arguments, Mapping) else None
-        raw = canonicalize_action(action.name or "", args)
+        shell = action.canonical.shell_command if action.canonical is not None else None
+        cwd = shell.cwd or "" if shell is not None else ""
+        exit_code = shell.exit_code if shell is not None else None
+        raw = canonicalize_action(action.name or "", args, cwd=cwd, exit_code=exit_code)
         if raw is None:
             return None
         return CanonicalAction.model_validate(raw)
