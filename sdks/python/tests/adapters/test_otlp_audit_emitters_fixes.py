@@ -313,7 +313,7 @@ def test_live_pipeline_harness_root_single_agent_header_and_empty_span_id() -> N
     assert root_hdr["agent"]["name"] == "planner"
     assert root_hdr["agent"]["system_instructions"] == "Be crisp."
     assert root_hdr["status"] == "failed" and root_hdr["error"]["message"] == "planner failed"
-    ext = root_hdr["extensions"]["com.harborframework.otel"]
+    ext = root_hdr["extensions"]["io.opentelemetry"]
     assert ext["service_name"] == "svc-demo"
     assert ext["instrumentation_scope"] == {"name": "demo.tracer", "version": "1.2.3"}
     assert root_hdr["environments"][0]["os"] == "linux"

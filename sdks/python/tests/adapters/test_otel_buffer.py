@@ -546,7 +546,7 @@ def test_multitrace_session_merges_into_single_trajectory_in_order() -> None:
     eval_evs = [e for e in events if e.get("type") == "extension"]
     assert len(eval_evs) == 1
     assert eval_evs[0]["trajectory_id"] == "conv-multi"
-    assert eval_evs[0]["extension"]["namespace"] == "com.harborframework.otel.evaluations"
+    assert eval_evs[0]["extension"]["namespace"] == "io.opentelemetry.evaluations"
 
     bundles = {
         b["trajectories"][0]["trajectory_id"]: b for b in consolidate_otlp_events_to_bundles(events)
@@ -559,7 +559,7 @@ def test_multitrace_session_merges_into_single_trajectory_in_order() -> None:
     traj = multi["trajectory"]
     assert traj["status"] == "failed"
     assert traj["error"]["message"] == "turn 2 failed"
-    otel_ext = traj["extensions"]["com.harborframework.otel"]
+    otel_ext = traj["extensions"]["io.opentelemetry"]
     assert otel_ext["trace_id"] == t1
     assert otel_ext["trace_ids"] == [t1, t2]
     assert otel_ext["service_name"] == "demo-svc"
@@ -569,7 +569,7 @@ def test_multitrace_session_merges_into_single_trajectory_in_order() -> None:
     user_texts = [s["content"][0]["text"] for s in multi["steps"] if s["source"] == "user"]
     assert user_texts == ["first", "second"]
     agent_steps = [s for s in multi["steps"] if s["source"] == "agent"]
-    assert [s["extensions"]["com.harborframework.otel"]["trace_id"] for s in agent_steps] == [
+    assert [s["extensions"]["io.opentelemetry"]["trace_id"] for s in agent_steps] == [
         t1,
         t2,
     ]
@@ -583,9 +583,7 @@ def test_multitrace_session_merges_into_single_trajectory_in_order() -> None:
     ]
     assert all(a["environment_name"] == "demo-svc" for s in agent_steps for a in s["actions"])
 
-    solo_ext = bundles[t_solo]["trajectories"][0]["trajectory"]["extensions"][
-        "com.harborframework.otel"
-    ]
+    solo_ext = bundles[t_solo]["trajectories"][0]["trajectory"]["extensions"]["io.opentelemetry"]
     assert solo_ext["trace_id"] == t_solo
     assert "trace_ids" not in solo_ext
 
@@ -673,7 +671,7 @@ def test_multitrace_session_merges_into_single_trajectory_in_order() -> None:
     pb = OtlpBuffer()
     pb.add_traces({"resourceSpans": [{"scopeSpans": [{"spans": [*p2, zero, *p1]}]}]})
     p_res = consolidate_otlp_events_to_bundles(pb.flush())[0]["trajectories"][0]
-    assert p_res["trajectory"]["extensions"]["com.harborframework.otel"]["trace_ids"] == [t1, t2]
+    assert p_res["trajectory"]["extensions"]["io.opentelemetry"]["trace_ids"] == [t1, t2]
     assert [s["content"][0]["text"] for s in p_res["steps"] if s["source"] == "user"] == [
         "turn 1",
         "turn 2",

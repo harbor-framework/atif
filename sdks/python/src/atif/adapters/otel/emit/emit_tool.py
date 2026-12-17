@@ -58,7 +58,7 @@ def enrich_mcp_and_skill(
     lifted_mcp: Mapping[str, str] | None,
     canonical: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Attaches MCP provenance, span-level skill metadata, and `com.harborframework.otel` exts."""
+    """Attaches MCP provenance, span-level skill metadata, and `io.opentelemetry` exts."""
     mcp_server = clean_mcp_server_name(
         attr_str(
             eff_attrs,

@@ -290,7 +290,7 @@ def test_content_refs_resolution_for_system_truncated_and_standalone_flavors() -
         sp=_sp("24" * 8), eff_attrs=eff, t_state=t_state, events=events, next_event_id=next_id
     )
     ag_ev = next(e for e in events if e["event"].get("step", {}).get("source") == "agent")
-    otel_ext = ag_ev["event"]["step"]["extensions"]["com.harborframework.otel"]
+    otel_ext = ag_ev["event"]["step"]["extensions"]["io.opentelemetry"]
     assert "content_refs" not in otel_ext
 
 
