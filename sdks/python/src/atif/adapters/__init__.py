@@ -327,9 +327,29 @@ def get_mapper(name: str) -> Mapper:
     raise UnsupportedFormatError(f"Unknown mapper {name!r}. Available mappers: {available}")
 
 
+_DETECT_PREFIX_BYTES = 65_536
+_DETECT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _read_detect_sample(path: Path) -> bytes:
+    """Read a complete first JSONL record or full JSON file (capped at ``_DETECT_MAX_BYTES``)."""
+    with path.open("rb") as fh:
+        if path.suffix.lower() != ".jsonl":
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = _DETECT_MAX_BYTES + 1
+            if size <= _DETECT_MAX_BYTES:
+                return fh.read(_DETECT_MAX_BYTES)
+        chunk = fh.read(_DETECT_PREFIX_BYTES)
+        if len(chunk) == _DETECT_PREFIX_BYTES and b"\n" not in chunk.lstrip(b"\r\n\t \xef\xbb\xbf"):
+            chunk += fh.readline(_DETECT_MAX_BYTES - len(chunk))
+        return chunk
+
+
 def detect_mapper(sample: str | bytes | Path, *, filename: str = "") -> str | None:
     """Return the first registered mapper name that recognizes ``sample``, or ``None``."""
-    raw = sample.read_bytes()[:65536] if isinstance(sample, Path) else sample
+    raw = _read_detect_sample(sample) if isinstance(sample, Path) else sample
     eff_name = filename or (str(sample) if isinstance(sample, Path) else "")
     for info in list_mappers():
         mapper = get_mapper(info.name)

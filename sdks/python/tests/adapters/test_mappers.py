@@ -335,6 +335,43 @@ def test_discover_sessions_skips_generated_atif_files(tmp_path: Path) -> None:
     assert [s.path for s in found] == [native]
 
 
+def test_detect_mapper_preserves_records_over_64kib(tmp_path: Path) -> None:
+    """``detect_mapper(Path)`` does not truncate >64 KiB JSON docs or first JSONL lines."""
+    import json
+
+    big_text = "x" * 70_000
+    codex_json = tmp_path / "big_codex.json"
+    codex_json.write_text(
+        json.dumps(
+            {
+                "type": "session_meta",
+                "timestamp": "2026-10-30T11:00:00Z",
+                "payload": {"id": "cx-big", "instructions": big_text},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    assert adapters.detect_mapper(codex_json) == "codex"
+
+    cc_jsonl = tmp_path / "big_cc.jsonl"
+    cc_jsonl.write_text(
+        "\n"
+        + json.dumps(
+            {
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": "cc-big",
+                "timestamp": "2026-10-30T10:00:00Z",
+                "message": {"role": "user", "content": big_text},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert adapters.detect_mapper(cc_jsonl) == "claude-code"
+
+
 def test_unified_diff_preserves_line_boundaries_without_trailing_newline() -> None:
     """``compute_unified_diff`` separates deletion/addition lines lacking trailing newlines."""
     from atif.adapters._common._helpers import compute_unified_diff
