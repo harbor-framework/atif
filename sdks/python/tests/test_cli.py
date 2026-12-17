@@ -314,13 +314,99 @@ def test_cli_batch_gzip_and_error_paths(
     capsys.readouterr()
     assert (shared / "s.trajectory.json").exists()
 
-    # MissingExtraError surfaces as exit status 2.
+    # MissingExtraError surfaces as exit status 2 with the cli extra install hint.
     def raise_missing(*_a: Any, **_kw: Any) -> Any:
         raise MissingExtraError(package="pydantic", extra="pydantic")
 
     monkeypatch.setattr(adapters, "convert_to_events", raise_missing)
     assert main(["convert", str(in_dir / "a" / "session.jsonl")]) == 2
+    missing_err = capsys.readouterr().err
+    assert "atif[cli]" in missing_err
+
+
+def test_cli_batch_skips_stray_files_and_trailing_slash_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cc_text = (FIXTURES / "claude_code" / "minimal.jsonl").read_text(encoding="utf-8")
+    in_dir = tmp_path / "mixed"
+    in_dir.mkdir()
+    stray = in_dir / "settings.json"
+    stray.write_text('{"permissions": {"allow": ["Bash"]}}', encoding="utf-8")
+    (in_dir / "session.jsonl").write_text(cc_text, encoding="utf-8")
+
+    # Auto-detect batch skips stray settings.json, warns with its filename, and converts session.
+    auto_out = tmp_path / "auto_out"
+    assert main(["convert", str(in_dir), "-o", str(auto_out)]) == 0
+    captured = capsys.readouterr()
+    assert (auto_out / "session.atif.jsonl").exists()
+    assert not (auto_out / "settings.atif.jsonl").exists()
+    assert "settings.json" in captured.err
+
+    # Explicit --agent skips stray settings.json instead of emitting header-only ATIF output.
+    for agent_name in ("claude-code", "codex", "cursor"):
+        agent_out = tmp_path / f"out_{agent_name}"
+        assert (
+            main(["convert", str(in_dir), "--agent", agent_name, "--events", "-o", str(agent_out)])
+            == 0
+        )
+        captured = capsys.readouterr()
+        assert not (agent_out / "settings.atif.jsonl").exists()
+        assert not (agent_out / "settings.atif-e.jsonl").exists()
+        assert "settings.json" in captured.err
+        if agent_name == "claude-code":
+            assert (agent_out / "session.atif.jsonl").exists()
+
+    # Batch with only stray files prints a summary and leaves output dir uncreated.
+    stray_only = tmp_path / "stray_only"
+    stray_only.mkdir()
+    (stray_only / "settings.json").write_text('{"permissions": {}}', encoding="utf-8")
+    stray_out = tmp_path / "stray_out"
+    assert main(["convert", str(stray_only), "-o", str(stray_out)]) == 0
+    stray_err = capsys.readouterr().err
+    assert "settings.json" in stray_err
+    assert "No convertible sessions found" in stray_err
+    assert not stray_out.exists()
+
+    # Empty batch directory exits 0 with a message on stderr.
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_out = tmp_path / "empty_out"
+    assert main(["convert", str(empty_dir), "-o", str(empty_out)]) == 0
+    assert "No matching input files found" in capsys.readouterr().err
+    assert not empty_out.exists()
+
+    # Unknown --agent still fails immediately in batch mode, even on an empty dir.
+    assert main(["convert", str(empty_dir), "--agent", "no-such-agent", "-o", str(empty_out)]) == 2
+    assert "Unknown mapper" in capsys.readouterr().err
+
+    # Single-file unrecognized input still exits 2 and names the file.
+    assert main(["convert", str(stray)]) == 2
+    single_err = capsys.readouterr().err
+    assert "settings.json" in single_err
+
+    # Single-file -o newdir/ with a trailing slash creates a directory and writes inside it.
+    new_dir = tmp_path / "newdir"
+    assert main(["convert", str(in_dir / "session.jsonl"), "-o", f"{new_dir}/"]) == 0
     capsys.readouterr()
+    assert new_dir.is_dir()
+    assert (new_dir / "session.atif.jsonl").exists()
+
+    # Single-file -o existing_file/ with a trailing slash exits 2.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    assert main(["convert", str(in_dir / "session.jsonl"), "-o", f"{blocker}/"]) == 2
+    assert "must be a directory" in capsys.readouterr().err
+
+    # --events warns when ignored on already-ATIF inputs (.atif.jsonl and .atif-e.jsonl).
+    ev_dir = tmp_path / "with_events"
+    assert main(["convert", str(in_dir / "session.jsonl"), "--events", "-o", f"{ev_dir}/"]) == 0
+    capsys.readouterr()
+    for atif_file in (ev_dir / "session.atif.jsonl", ev_dir / "session.atif-e.jsonl"):
+        out_copy = tmp_path / f"re_{atif_file.name.replace('.atif-e', '.atif')}"
+        assert main(["convert", str(atif_file), "--events", "-o", str(out_copy)]) == 0
+        warn_err = capsys.readouterr().err
+        assert "--events is ignored" in warn_err
+        assert atif_file.name in warn_err
 
 
 def test_cli_validate_inspect_and_diff(

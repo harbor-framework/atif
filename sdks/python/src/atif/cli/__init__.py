@@ -19,9 +19,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,14 @@ def _strip_atif_stem(path: Path) -> str:
 
 def _is_batch_input_file(path: Path) -> bool:
     return path.suffix in {".jsonl", ".json"} or path.name.endswith(_ATIF_GZ_SUFFIXES)
+
+
+def _has_trajectory_content(events: Sequence[Mapping[str, Any]]) -> bool:
+    for rec in events:
+        ev = rec.get("event")
+        if isinstance(ev, Mapping) and (ev.get("step") is not None or ev.get("action") is not None):
+            return True
+    return False
 
 
 def _cmd_agents(args: argparse.Namespace) -> int:
@@ -185,6 +194,7 @@ def _convert_single_file(
     write_events: bool,
     model: str,
     agent_version: str,
+    skip_empty: bool = False,
 ) -> list[Path]:
     stem = _strip_atif_stem(src)
     base_dir = out_dir if out_dir is not None else src.parent
@@ -198,6 +208,11 @@ def _convert_single_file(
             detected = None
 
     if detected is not None:
+        if write_events:
+            print(
+                f"warning: --events is ignored for ATIF input ({detected.kind}): {src}",
+                file=sys.stderr,
+            )
         if target_version == "v1":
             if detected.kind == "v1_trajectory":
                 loaded = atif.load(src)
@@ -231,6 +246,8 @@ def _convert_single_file(
         model=model,
         agent_version=agent_version,
     )
+    if skip_empty and not _has_trajectory_content(events):
+        return []
     if write_events:
         ev_dest = (
             out_file.with_name(f"{_strip_atif_stem(out_file)}.atif-e.jsonl")
@@ -256,7 +273,11 @@ def _convert_single_file(
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
-    out_arg = Path(args.output).expanduser() if args.output else None
+    out_raw = args.output
+    out_arg = Path(out_raw).expanduser() if out_raw else None
+    out_has_trailing_sep = bool(out_raw) and (
+        out_raw.endswith(("/", os.sep)) or (bool(os.altsep) and out_raw.endswith(os.altsep))
+    )
     sources: list[Path] = []
     batch_root: Path | None = None
     resolved_agent: str | None = args.agent
@@ -277,6 +298,9 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         if not args.input:
             print("error: provide an input path or --latest", file=sys.stderr)
             return 2
+        if args.agent:
+            resolved_agent = adapters.normalize_agent_name(args.agent)
+            adapters.get_mapper(resolved_agent)
         inp = Path(args.input).expanduser()
         if not inp.exists():
             print(f"error: input path does not exist: {inp}", file=sys.stderr)
@@ -302,15 +326,22 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         else:
             sources.append(inp)
     is_batch = len(sources) > 1 or batch_root is not None
-    if is_batch and out_arg is not None and out_arg.is_file():
-        print(f"error: batch output path must be a directory: {out_arg}", file=sys.stderr)
+    if (is_batch or out_has_trailing_sep) and out_arg is not None and out_arg.is_file():
+        kind = "batch output" if is_batch else "output"
+        print(f"error: {kind} path must be a directory: {out_arg}", file=sys.stderr)
         return 2
-    out_dir = out_arg if is_batch or (out_arg is not None and out_arg.is_dir()) else None
+    if batch_root is not None and not sources:
+        print(f"No matching input files found in {batch_root}.", file=sys.stderr)
+        return 0
+    out_dir = (
+        out_arg
+        if is_batch or (out_arg is not None and (out_arg.is_dir() or out_has_trailing_sep))
+        else None
+    )
     out_file = out_arg if out_arg is not None and out_dir is None else None
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
 
     written_paths: set[Path] = set()
+    skipped = 0
     for src in sources:
         if src.resolve() in written_paths:
             continue
@@ -319,19 +350,36 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             if out_dir is not None and batch_root is not None
             else out_dir
         )
-        written = _convert_single_file(
-            src,
-            out_dir=file_out_dir,
-            out_file=out_file,
-            agent=resolved_agent,
-            target_version=args.to,
-            write_events=args.events,
-            model=args.model,
-            agent_version=args.agent_version,
-        )
+        try:
+            written = _convert_single_file(
+                src,
+                out_dir=file_out_dir,
+                out_file=out_file,
+                agent=resolved_agent,
+                target_version=args.to,
+                write_events=args.events,
+                model=args.model,
+                agent_version=args.agent_version,
+                skip_empty=is_batch,
+            )
+        except UnsupportedFormatError as exc:
+            if not is_batch or resolved_agent is not None:
+                raise
+            skipped += 1
+            msg = str(exc)
+            detail = msg if str(src) in msg else f"{src}: {msg}"
+            print(f"warning: skipped {detail}", file=sys.stderr)
+            continue
+        if not written:
+            skipped += 1
+            print(f"warning: skipped {src}: no trajectory events found", file=sys.stderr)
+            continue
         for p in written:
             written_paths.add(p.resolve())
             print(p)
+    if is_batch and not written_paths:
+        target = f" in {batch_root}" if batch_root is not None else ""
+        print(f"No convertible sessions found{target} ({skipped} skipped).", file=sys.stderr)
     return 0
 
 
@@ -573,7 +621,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (MissingExtraError, UnsupportedFormatError, AtifError, ValueError, OSError) as exc:
+    except MissingExtraError as exc:
+        if exc.extra == "pydantic":
+            exc = MissingExtraError(
+                package=exc.package,
+                extra="cli",
+                feature=exc.feature or "this CLI command",
+            )
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (UnsupportedFormatError, AtifError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
