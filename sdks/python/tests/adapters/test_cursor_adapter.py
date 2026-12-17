@@ -229,3 +229,87 @@ def test_cursor_skips_oversized_lines_and_handles_missing_timestamps() -> None:
     for ev in events:
         EventRecord.model_validate(ev)
         assert ev["event"]["timestamp"] != ""
+
+
+def test_cursor_empty_assistant_preserves_stop_reason() -> None:
+    records = _jsonl(
+        [
+            {"role": "user", "timestamp": "2026-06-01T10:00:00Z", "message": {"content": "Write"}},
+            {
+                "role": "assistant",
+                "timestamp": "2026-06-01T10:00:01Z",
+                "message": {"content": [{"type": "text", "text": "Partial answer"}]},
+            },
+            {
+                "role": "assistant",
+                "timestamp": "2026-06-01T10:00:02Z",
+                "message": {"content": [], "stop_reason": "max_tokens"},
+            },
+        ]
+    )
+    events = translate_cursor_to_atif_events(records, filename="trunc.jsonl")
+    validate_events_strict(events)
+    doc = AtifTrajectoriesDocument.model_validate(translate_cursor(records, filename="trunc.jsonl"))
+    validate_trajectories_document_strict(doc)
+    agent_steps = [s for s in doc.trajectories[0].steps if s.source == "agent"]
+    assert len(agent_steps) == 1
+    assert agent_steps[0].stop_reason == "max_tokens"
+    assert doc.trajectories[0].trajectory.status != "completed"
+
+    # Standalone stop-only assistant record (no prior open agent step) is also preserved.
+    refusal = _jsonl(
+        [
+            {"role": "user", "timestamp": "2026-06-01T10:00:00Z", "message": {"content": "No"}},
+            {
+                "role": "assistant",
+                "timestamp": "2026-06-01T10:00:01Z",
+                "message": {"content": [], "stop_reason": "refusal"},
+            },
+        ]
+    )
+    ref_events = translate_cursor_to_atif_events(refusal, filename="ref.jsonl")
+    validate_events_strict(ref_events)
+    ref_doc = AtifTrajectoriesDocument.model_validate(
+        translate_cursor(refusal, filename="ref.jsonl")
+    )
+    validate_trajectories_document_strict(ref_doc)
+    assert ref_doc.trajectories[0].steps[-1].stop_reason == "refused"
+
+
+def test_cursor_nested_tool_message_retains_message_level_id_and_status() -> None:
+    records = _jsonl(
+        [
+            {
+                "type": "message",
+                "id": "outer-msg-1",
+                "timestamp": "2026-06-01T10:00:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "tc-nested", "name": "bash", "input": {}}
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "outer-msg-2",
+                "timestamp": "2026-06-01T10:00:01Z",
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": "tc-nested",
+                    "is_error": True,
+                    "content": [{"type": "tool_result", "content": "boom"}],
+                },
+            },
+        ]
+    )
+    events = translate_cursor_to_atif_events(records, filename="nested.jsonl")
+    validate_events_strict(events)
+    doc = AtifTrajectoriesDocument.model_validate(
+        translate_cursor(records, filename="nested.jsonl")
+    )
+    validate_trajectories_document_strict(doc)
+    act = doc.trajectories[0].steps[0].actions[0]
+    assert act.action_id == "tc-nested"
+    assert act.errored is True
+    assert act.output_text == "boom"

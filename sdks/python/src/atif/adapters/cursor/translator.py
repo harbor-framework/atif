@@ -182,8 +182,20 @@ class CursorTranslator:
                 and str(b.get("type") or "").strip().lower() == "tool_result"
             ]
             if tr_blocks:
+                block_fb: Mapping[str, Any] = obj
+                if msg is not obj:
+                    merged = dict(obj)
+                    for key in ("tool_use_id", "tool_call_id", "is_error", "exit_code", "exitCode"):
+                        if msg.get(key) is not None:
+                            merged[key] = msg[key]
+                    if str(msg.get("type") or "").strip().lower() == "message":
+                        merged["type"] = "message"
+                    elif msg.get("id") is not None:
+                        merged["id"] = msg["id"]
+                        merged.pop("type", None)
+                    block_fb = merged
                 for block in tr_blocks:
-                    self._emit_tool_result(block, ts, fallback_obj=obj)
+                    self._emit_tool_result(block, ts, fallback_obj=block_fb)
                 return
         self._emit_tool_result(msg, ts, fallback_obj=obj)
 
@@ -216,7 +228,27 @@ class CursorTranslator:
                 if act_obj is not None:
                     actions.append(act_obj)
 
+        stop_reason = "tools" if actions else map_cursor_stop_reason(obj, msg)
         if not content and not actions:
+            if not stop_reason:
+                return
+            if self._open_agent_idx is not None:
+                open_step = self._events[self._open_agent_idx]["event"].get("step")
+                if isinstance(open_step, dict) and "stop_reason" not in open_step:
+                    open_step["stop_reason"] = stop_reason
+                    self._open_agent_idx = None
+                    return
+                self._open_agent_idx = None
+            self._ensure_header(ts)
+            step_patch: dict[str, Any] = {"source": "agent", "stop_reason": stop_reason}
+            if eff_model := (step_model or self._model):
+                step_patch["model"] = {"name": eff_model}
+            elif eff_ts := (ts or self._last_ts or self._first_ts):
+                step_patch["start_time"] = eff_ts
+                step_patch["end_time"] = eff_ts
+            else:
+                step_patch["agent_name"] = "cursor"
+            self._push("cur-a", ts, step=step_patch)
             return
         self._ensure_header(ts)
         step: dict[str, Any] = {"source": "agent"}
@@ -226,7 +258,6 @@ class CursorTranslator:
             step["content"] = content
         if actions:
             step["actions"] = actions
-        stop_reason = "tools" if actions else map_cursor_stop_reason(obj, msg)
         if stop_reason:
             step["stop_reason"] = stop_reason
         idx = self._push("cur-a", ts, step=step)
