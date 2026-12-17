@@ -4,7 +4,7 @@ This directory contains the Mintlify documentation site for `atif.harborframewor
 
 ## Keeping `spec/` in sync
 
-Files under `docs-mintlify/spec/`, `docs-mintlify/schema/`, `docs-mintlify/skill.md`, and `docs-mintlify/docs.json` are generated deterministically from the canonical Markdown and schemas in [`spec/`](../spec/). Do **not** edit generated files under `docs-mintlify/spec/` directly.
+Files under `docs-mintlify/spec/`, `docs-mintlify/schema/`, `docs-mintlify/snippets/atif-explainer.jsx`, `docs-mintlify/skill.md`, and `docs-mintlify/docs.json` are generated deterministically from the canonical Markdown and schemas in [`spec/`](../spec/) and the standalone HTML explainer at `docs-mintlify/assets/atif-v2-explainer.html`. Do **not** edit generated files directly.
 
 ```bash
 # Regenerate after editing spec/

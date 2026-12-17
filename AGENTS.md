@@ -13,7 +13,7 @@ Operational guide for AI coding agents working in `harbor-framework/atif`.
 | `spec/CHANGELOG.md` | Master version timeline across all ATIF releases. |
 | `conformance/` | Language-agnostic folder-per-case test suite (`rules.json`, `v1/`, `v2/events/`, `v2/trajectories/`, `v2/consolidation/`). |
 | `scripts/` | Spec & schema verification and docs sync scripts (`validate-spec.mjs`, `validate-sql.py`, `sync-mintlify.mjs`). |
-| `docs-mintlify/` | Mintlify documentation site matching `docs.harborframework.com` (`luma` theme). `spec/`, `schema/`, `skill.md`, and `docs.json` are generated from `spec/` by `scripts/sync-mintlify.mjs`; authored pages live at `index.mdx` and `guides/*.mdx`. |
+| `docs-mintlify/` | Mintlify documentation site matching `docs.harborframework.com` (`luma` theme). `spec/`, `schema/`, `snippets/atif-explainer.jsx`, `skill.md`, and `docs.json` are generated from `spec/` and `assets/atif-v2-explainer.html` by `scripts/sync-mintlify.mjs`; authored pages live at `index.mdx`, `explainer.mdx`, and `guides/*.mdx`. |
 | `sdks/` | Official SDK packages (`sdks/python/` minimal skeleton) and multi-language roadmap (`sdks/README.md`). |
 | `rfcs/` | Specification proposal workflow (`README.md`) and `TEMPLATE.md`. |
 | `.github/workflows/` | CI pipelines: `spec-ci.yml`, `docsite-ci.yml`, `python-sdk-ci.yml`. |
@@ -31,7 +31,7 @@ Operational guide for AI coding agents working in `harbor-framework/atif`.
 
 ### 2. Single Source of Truth
 
-- `spec/` is the canonical source of truth and must remain pure, Mintlify-free CommonMark. Never edit generated files under `docs-mintlify/spec/`, `docs-mintlify/schema/`, `docs-mintlify/skill.md`, or `docs-mintlify/docs.json` by hand — regenerate them with `node scripts/sync-mintlify.mjs` (drift is enforced in CI via `--check`).
+- `spec/` is the canonical source of truth and must remain pure, Mintlify-free CommonMark. Never edit generated files under `docs-mintlify/spec/`, `docs-mintlify/schema/`, `docs-mintlify/snippets/atif-explainer.jsx`, `docs-mintlify/skill.md`, or `docs-mintlify/docs.json` by hand — regenerate them with `node scripts/sync-mintlify.mjs` (drift is enforced in CI via `--check`).
 - When modifying a `"draft"` spec version, keep normative prose (`SPEC.md`, `references/*.md`), machine-readable schemas (`atif.proto`, `warehouse.sql`, `*.schema.json`), examples, and `conformance/` fixtures strictly synchronized.
 
 ### 3. Build & Hygiene Rules

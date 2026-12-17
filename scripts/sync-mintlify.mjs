@@ -498,6 +498,7 @@ function buildDocsJson(versions, latest) {
         pages: [
           'index',
           'guides/quickstart',
+          'explainer',
           'guides/migrating-from-v1',
           'guides/sdks-and-tooling',
           'guides/opentelemetry',
@@ -568,6 +569,7 @@ function buildDocsJson(versions, latest) {
   for (const draft of drafts) {
     const pages = [`spec/${draft.dirName}/index`];
     if (draft.changelogFile) pages.push(`spec/${draft.dirName}/changelog`);
+    if (draft.major >= 2) pages.push('explainer');
     const groups = [{ group: `Working Draft (${draft.dirName})`, pages }];
     if (draft.references.length > 0) {
       groups.push({
@@ -756,6 +758,140 @@ function buildDocsJson(versions, latest) {
   return JSON.stringify(config, null, 2) + '\n';
 }
 
+function buildExplainerSnippet(htmlSource) {
+  return [
+    '// AUTO-GENERATED from docs-mintlify/assets/atif-v2-explainer.html — do not edit directly.',
+    '// Run: node scripts/sync-mintlify.mjs',
+    '',
+    `const EXPLAINER_HTML = ${JSON.stringify(htmlSource)};`,
+    '',
+    'const parseSlideHash = () => {',
+    '  if (typeof window === "undefined") return null;',
+    '  const m = window.location.hash.match(/^#(?:slide-)?(\\d+)$/i);',
+    '  if (!m) return null;',
+    '  const n = Number.parseInt(m[1], 10);',
+    '  return Number.isFinite(n) && n >= 1 ? n - 1 : null;',
+    '};',
+    '',
+    'export const AtifExplainer = () => {',
+    '  const iframeRef = useRef(null);',
+    '  const [topOffset, setTopOffset] = useState(48);',
+    '  const [isDark, setIsDark] = useState(false);',
+    '',
+    '  useEffect(() => {',
+    '    const measure = () => {',
+    '      const nav = document.querySelector("#navbar, header");',
+    '      if (!nav) return;',
+    '      const rect = nav.getBoundingClientRect();',
+    '      if (rect.bottom > 0 && rect.bottom < 200) {',
+    '        setTopOffset(Math.round(rect.bottom));',
+    '      }',
+    '    };',
+    '    measure();',
+    '    window.addEventListener("resize", measure);',
+    '',
+    '    const postToDeck = (msg) => {',
+    '      const win = iframeRef.current && iframeRef.current.contentWindow;',
+    '      if (win) win.postMessage(msg, "*");',
+    '    };',
+    '',
+    '    const readDark = () => document.documentElement.classList.contains("dark");',
+    '    setIsDark(readDark());',
+    '',
+    '    const syncTheme = () => {',
+    '      const dark = readDark();',
+    '      setIsDark(dark);',
+    '      postToDeck({ type: "atif-explainer:theme", theme: dark ? "dark" : "light" });',
+    '    };',
+    '',
+    '    let ready = false;',
+    '    const initialSlide = parseSlideHash();',
+    '',
+    '    const onMessage = (event) => {',
+    '      const win = iframeRef.current && iframeRef.current.contentWindow;',
+    '      if (!win || event.source !== win) return;',
+    '      const data = event.data;',
+    '      if (!data || typeof data !== "object") return;',
+    '      if (data.type === "atif-explainer:ready") {',
+    '        ready = true;',
+    '        const dark = readDark();',
+    '        setIsDark(dark);',
+    '        const targetSlide = parseSlideHash() ?? initialSlide;',
+    '        postToDeck({',
+    '          type: "atif-explainer:init",',
+    '          embedded: true,',
+    '          theme: dark ? "dark" : "light",',
+    '          slide: targetSlide,',
+    '        });',
+    '      } else if (ready && data.type === "atif-explainer:slide" && typeof data.index === "number") {',
+    '        const nextHash = data.index === 0 ? "" : `#slide-${data.index + 1}`;',
+    '        const nextUrl = window.location.pathname + window.location.search + nextHash;',
+    '        if (window.location.hash !== nextHash) {',
+    '          window.history.replaceState(null, "", nextUrl);',
+    '        }',
+    '      }',
+    '    };',
+    '',
+    '    const onHashChange = () => {',
+    '      const targetSlide = parseSlideHash();',
+    '      if (targetSlide !== null) {',
+    '        postToDeck({ type: "atif-explainer:go", slide: targetSlide });',
+    '      }',
+    '    };',
+    '',
+    '    const onKeyDown = (event) => {',
+    '      const tag = event.target && event.target.tagName;',
+    '      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;',
+    '      if (event.metaKey || event.ctrlKey || event.altKey) return;',
+    '      if (document.querySelector(\'[role="dialog"]\')) return;',
+    '      const forwarded = new Set([',
+    '        "ArrowRight", "ArrowLeft", "PageDown", "PageUp", "Home", "End",',
+    '        "t", "T", "Escape", "d", "D",',
+    '      ]);',
+    '      if (forwarded.has(event.key)) {',
+    '        event.preventDefault();',
+    '        postToDeck({ type: "atif-explainer:key", key: event.key });',
+    '      }',
+    '    };',
+    '',
+    '    const observer = new MutationObserver(syncTheme);',
+    '    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });',
+    '    window.addEventListener("message", onMessage);',
+    '    window.addEventListener("hashchange", onHashChange);',
+    '    window.addEventListener("keydown", onKeyDown);',
+    '',
+    '    return () => {',
+    '      window.removeEventListener("resize", measure);',
+    '      window.removeEventListener("message", onMessage);',
+    '      window.removeEventListener("hashchange", onHashChange);',
+    '      window.removeEventListener("keydown", onKeyDown);',
+    '      observer.disconnect();',
+    '    };',
+    '  }, []);',
+    '',
+    '  return (',
+    '    <div',
+    '      style={{',
+    '        width: "100%",',
+    '        height: `calc(100dvh - ${topOffset}px)`,',
+    '        overflow: "hidden",',
+    '        background: isDark ? "#09090b" : "#fafafa",',
+    '      }}',
+    '    >',
+    '      <iframe',
+    '        ref={iframeRef}',
+    '        srcDoc={EXPLAINER_HTML}',
+    '        title="ATIF v2.0 Interactive Explainer"',
+    '        sandbox="allow-scripts allow-forms allow-popups allow-presentation"',
+    '        style={{ width: "100%", height: "100%", border: 0, display: "block", background: "transparent" }}',
+    '      />',
+    '    </div>',
+    '  );',
+    '};',
+    '',
+  ].join('\n');
+}
+
 function collectGeneratedFiles() {
   const files = new Map();
   const versions = discoverVersions();
@@ -864,7 +1000,14 @@ function collectGeneratedFiles() {
   // 4. Custom Mintlify root skill.md override
   files.set('skill.md', Buffer.from(buildSkillMd(versions, latest), 'utf8'));
 
-  // 5. Generated docs.json with derived navigation.versions
+  // 5. Standalone single-file ATIF v2.0 interactive explainer wrapped as a Mintlify JSX snippet
+  const explainerHtmlPath = path.join(mintRoot, 'assets', 'atif-v2-explainer.html');
+  if (fs.existsSync(explainerHtmlPath)) {
+    const htmlSource = fs.readFileSync(explainerHtmlPath, 'utf8').replace(/\r\n/g, '\n');
+    files.set('snippets/atif-explainer.jsx', Buffer.from(buildExplainerSnippet(htmlSource), 'utf8'));
+  }
+
+  // 6. Generated docs.json with derived navigation.versions
   files.set('docs.json', Buffer.from(buildDocsJson(versions, latest), 'utf8'));
 
   return files;

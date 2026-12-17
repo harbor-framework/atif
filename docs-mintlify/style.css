@@ -123,3 +123,9 @@ table td code,
 table td a {
   overflow-wrap: break-word;
 }
+
+/* Full-bleed viewport layout for the embedded single-file ATIF v2.0 explainer */
+html[data-current-path="/explainer"],
+html[data-current-path="/explainer"] body {
+  overflow: hidden;
+}

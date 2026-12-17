@@ -175,6 +175,7 @@
                 "pages": [
                   "index",
                   "guides/quickstart",
+                  "explainer",
                   "guides/migrating-from-v1",
                   "guides/sdks-and-tooling",
                   "guides/opentelemetry",
@@ -243,7 +244,8 @@
                 "group": "Working Draft (v2.0)",
                 "pages": [
                   "spec/v2.0/index",
-                  "spec/v2.0/changelog"
+                  "spec/v2.0/changelog",
+                  "explainer"
                 ]
               },
               {
