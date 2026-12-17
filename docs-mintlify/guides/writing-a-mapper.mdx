@@ -114,7 +114,10 @@ Agent names are normalized to lowercase hyphen-separated form (`my_agent` resolv
 
 ## Required ATIF v2.0 Invariants
 
-- **Emit only `EventRecord` rows:** Each returned dict must have `"type": "event"`, `"trajectory_id"`, and `"event"` containing `"event_id"`, an RFC 3339 timestamp with explicit offset (prefer UTC trailing `Z`), and one payload key (`"session"`, `"trajectory"`, `"step"`, or `"action"`). Do not emit a `"meta"` row (`atif.EventWriter` writes it) and do not hardcode `schema_version`.
+- **Emit only `EventRecord` rows with valid envelope routing:** Each returned dict must have `"type": "event"` and `"event"` containing `"event_id"`, an RFC 3339 timestamp with explicit offset (prefer UTC trailing `Z`), and one payload key (`"session"`, `"trajectory"`, `"step"`, or `"action"`). Set top-level routing identifiers by payload type:
+  - **`"session"` events** MUST carry `"session_id"` and MUST omit `"trajectory_id"`.
+  - **`"trajectory"`, `"step"`, and `"action"` events** MUST carry `"trajectory_id"` (and MAY also include `"session_id"` to correlate runs in a session).
+  - Do not emit a `"meta"` row (`atif.EventWriter` writes it) and do not hardcode `schema_version`.
 - **Keep base runtime dependency-free:** Return plain dicts and avoid importing `pydantic` at module import time (required for in-repo mappers).
 - **Use inclusive token counts:** `input_tokens` includes `cache_read_tokens` and `cache_write_tokens`; `output_tokens` includes `reasoning_tokens`. If a native log emits exclusive counts, sum them when building `StepMetrics`.
 - **Keep late `metrics` and `stop_reason` patches minimal (R9):** When token usage or completion arrives after a tool result, emit a step patch containing **only** `"source": "agent"` plus `"metrics"` and/or `"stop_reason"`. Adding `"model"`, `"start_time"`, or `"end_time"` prevents consolidation rule R9 from attaching the patch to the preceding agent step and opens a new step instead.
