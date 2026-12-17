@@ -9,7 +9,7 @@ Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** 
 - **Lossless bidirectional `v1.x ↔ v2.0` migration:** Resolver-backed `upgrade_v1()` (forward `continued_trajectory_ref` chains, embedded & external subagents, sandboxed `media_root` SHA-256 digests, promote-by-copy `com.harborframework.v1` round-trip metadata) and multi-root `downgrade_to_v1()` guaranteed to produce valid `atif.v1.Trajectory` models.
 - **Action-scoped canonical normalization:** Opt-in `ActionNormalizer` protocol, `ActionNormalizerChain`, `NoopActionNormalizer`, `fold_tool_name`, and pure `normalize_*_actions()` helpers (built-in cross-harness mapping tables arrive in Wave 2; see [`ROADMAP.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/ROADMAP.md)).
 - **Harness adapters (`atif.adapters`):** Zero-dependency adapters that turn native agent logs into ATIF v2.0 events for Claude Code (`claude-code`), Codex CLI (`codex`), Cursor (`cursor`), and OpenTelemetry OTLP traces and GenAI logs (`otel`). Third-party packages add adapters through the `atif.adapters` entry-point group.
-- **`atif` command line tool:** `agents`, `sessions`, `convert`, `consolidate`, `validate`, `inspect`, `diff`, and `schema`.
+- **`atif` command line tool:** `agents`, `sessions`, `convert`, `sync`, `migrate`, `consolidate`, `validate`, `inspect`, and `diff`.
 - **Lazy import isolation:** Top-level `atif` uses PEP 562 lazy attribute lookup so `import atif.v1` never loads `atif.v2`, and loading ATIF v2 documents never loads `atif.v1`. Model classes live strictly under `atif.v1` and `atif.v2` (never re-exported at top level).
 - **Versioning policy:** The SDK follows SemVer independently of spec minor releases; `atif.SCHEMA_VERSION` (`"ATIF-v2.0"`) declares the supported specification version.
 
@@ -201,15 +201,17 @@ for info in adapters.list_adapters():
     print(info.name, info.label)
 ```
 
-The same conversions are available from the command line:
+The same conversions are available from the command line (`convert`, `migrate`, and `consolidate` accept `-` for stdin and write to stdout by default; pass `-o FILE` to save):
 
 ```bash
-atif agents                              # supported adapters and their log roots
-atif sessions claude-code                # recent native sessions on this machine
-atif convert session.jsonl --events      # writes session.atif.jsonl and session.atif-e.jsonl
-atif convert --agent codex --latest      # newest local Codex session
-atif convert otlp-export.jsonl           # OTLP traces and logs (JSON, JSONL, or protobuf)
-atif validate --strict session.atif.jsonl
+atif agents                                        # supported adapters and their log roots
+atif sessions claude-code                          # recent native sessions (with session IDs)
+atif convert session.jsonl -o session.atif.jsonl   # omit -o to write to stdout
+atif convert --agent codex --latest                # newest local Codex session -> stdout
+atif convert otlp-export.jsonl --format events -o run.atif-e.jsonl  # zero-dep event stream
+atif sync --agent claude-code --out ./atif-out     # sync all sessions from a SessionStore
+atif migrate trajectory.json --to v2               # ATIF v1 <-> v2 migration -> stdout
+atif validate --strict session.atif.jsonl          # files, dirs, or '-'; --json for CI
 atif inspect session.atif.jsonl
 ```
 

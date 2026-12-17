@@ -15,7 +15,7 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Conformance Suite** | `conformance/` | **Available** | Language-agnostic valid/invalid fixtures for v1.x and v2.0 plus deterministic consolidation golden pairs. |
 | **Python SDK (`atif`)** | `sdks/python/` | **Available (`2.0.0rc1` on PyPI)** | Zero-dependency core (`atif`) plus `atif[pydantic]` extra with v1/v2 models, rule-engine validation, consolidation, hydration, and lossless v1/v2 migration. |
 | **Harness Adapters (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (after `2.0.0rc1`)** | Zero-dependency adapters for Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.adapters` entry-point plugins. |
-| **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (after `2.0.0rc1`)** | `agents`, `sessions`, `convert`, `consolidate`, `validate`, `inspect`, `diff`, and `schema`. |
+| **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (after `2.0.0rc1`)** | `agents`, `sessions`, `convert`, `sync`, `migrate`, `consolidate`, `validate`, `inspect`, and `diff`. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
 
@@ -43,17 +43,21 @@ See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main
 
 ### The `atif` CLI
 
+Single-output commands (`convert`, `migrate`, `consolidate`) follow a Unix filter contract: accept `-` for stdin, write to stdout by default (or `-o FILE`), and send diagnostics to stderr. Exit codes are `0` (success), `1` (findings, data/write error, or missing extra), and `2` (usage error or missing/unreadable input).
+
 ```bash
-atif agents                                # supported adapters and their log roots
-atif sessions claude-code                  # recent native sessions on this machine
-atif convert session.jsonl                 # harness auto-detected, writes session.atif.jsonl
-atif convert --agent codex --latest        # newest local Codex session
-atif convert otlp-export.jsonl --events    # OTLP traces and logs; also writes .atif-e.jsonl
-atif convert trajectory.json               # ATIF v1 in, v2 out
-atif convert run.atif.jsonl --to v1        # v2 in, v1 out
-atif consolidate run.atif-e.jsonl          # events to trajectories
-atif validate --strict run.atif.jsonl      # non-zero exit on findings; --json for CI
-atif inspect run.atif.jsonl                # agent, model, steps, and token totals
+atif agents                                          # supported adapters and their log roots
+atif sessions claude-code                            # recent native sessions (prints session IDs)
+atif convert session.jsonl -o session.atif.jsonl     # harness auto-detected; omit -o for stdout
+atif convert --agent codex --latest                  # newest local Codex session -> stdout
+atif convert --agent claude-code --session <id>      # pull one session by ID from a SessionStore
+atif convert otlp-export.jsonl -o run.atif.jsonl --events-out run.atif-e.jsonl
+atif convert session.jsonl --format events | atif consolidate - | atif validate -
+atif sync --agent claude-code --out ./atif-out       # sync all sessions from a SessionStore
+atif migrate trajectory.json --to v2 -o run.atif.jsonl  # ATIF v1 in, v2 out
+atif migrate run.atif.jsonl --to v1                  # ATIF v2 in, v1 out -> stdout
+atif validate --strict ./atif-out                    # files, dirs, or '-'; --json for CI envelope
+atif inspect run.atif.jsonl                          # file or '-'; agent, model, steps, tokens
 ```
 
 ### Local Development Commands
