@@ -256,6 +256,7 @@ def _convert_single_file(
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    out_arg = Path(args.output).expanduser() if args.output else None
     sources: list[Path] = []
     batch_root: Path | None = None
     resolved_agent: str | None = args.agent
@@ -282,17 +283,24 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             return 2
         if inp.is_dir():
             batch_root = inp
+            excluded_out: Path | None = None
+            if out_arg is not None and not out_arg.is_file():
+                inp_resolved = inp.resolve()
+                out_resolved = out_arg.resolve()
+                if out_resolved != inp_resolved and out_resolved.is_relative_to(inp_resolved):
+                    excluded_out = out_resolved
             sources.extend(
                 sorted(
                     p
                     for p in inp.rglob("*")
-                    if not p.is_symlink() and p.is_file() and _is_batch_input_file(p)
+                    if not p.is_symlink()
+                    and p.is_file()
+                    and _is_batch_input_file(p)
+                    and (excluded_out is None or not p.resolve().is_relative_to(excluded_out))
                 )
             )
         else:
             sources.append(inp)
-
-    out_arg = Path(args.output).expanduser() if args.output else None
     is_batch = len(sources) > 1 or batch_root is not None
     if is_batch and out_arg is not None and out_arg.is_file():
         print(f"error: batch output path must be a directory: {out_arg}", file=sys.stderr)

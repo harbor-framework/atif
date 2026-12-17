@@ -423,3 +423,20 @@ def test_cli_convert_latest_repeated_skips_generated_atif(
     assert [s.path for s in discovery.discover_sessions("claude-code", roots=(tmp_path,))] == [
         native
     ]
+
+
+def test_cli_batch_excludes_nested_output_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logs = tmp_path / "logs"
+    _copy_fixture(logs, "claude_code/minimal.jsonl", "session.jsonl")
+    nested_out = logs / "out"
+
+    assert main(["convert", str(logs), "-o", str(nested_out)]) == 0
+    capsys.readouterr()
+    assert (nested_out / "session.atif.jsonl").exists()
+
+    # Running a second time must not re-ingest logs/out/ into logs/out/out/.
+    assert main(["convert", str(logs), "-o", str(nested_out)]) == 0
+    capsys.readouterr()
+    assert not (nested_out / "out").exists()
