@@ -526,3 +526,147 @@ def test_cli_batch_excludes_nested_output_directory(
     assert main(["convert", str(logs), "-o", str(nested_out)]) == 0
     capsys.readouterr()
     assert not (nested_out / "out").exists()
+
+
+def test_cli_review_hardening_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cc = _copy_fixture(tmp_path, "claude_code/minimal.jsonl", "cc.jsonl")
+
+    # 1. --events -o foo.atif-e.jsonl preserves events stream and writes foo.atif.jsonl separately.
+    ev_out = tmp_path / "foo.atif-e.jsonl"
+    assert main(["convert", str(cc), "--events", "-o", str(ev_out)]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert str(ev_out) in lines and str(tmp_path / "foo.atif.jsonl") in lines
+    assert atif.detect_format(ev_out).kind == "v2_events"
+    assert atif.detect_format(tmp_path / "foo.atif.jsonl").kind == "v2_trajectories"
+
+    # 2. Failed consolidation leaves no partial .atif-e.jsonl file on disk.
+    from atif.adapters._common import events as ev_mod
+
+    partial_out = tmp_path / "no_partial.atif.jsonl"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ev_mod,
+            "consolidate_events",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                MissingExtraError(package="pydantic", extra="pydantic")
+            ),
+        )
+        assert main(["convert", str(cc), "--events", "-o", str(partial_out)]) == 2
+        capsys.readouterr()
+    assert not (tmp_path / "no_partial.atif-e.jsonl").exists()
+    assert not partial_out.exists()
+
+    # 3. Heuristic detect_format (schema_version=None) falls back for Cursor STS & stray JSONs.
+    sts_obj = tmp_path / "cursor_sts.json"
+    sts_obj.write_text(
+        json.dumps(
+            [
+                {"type": "session", "agent": "cursor", "id": "sts-cli-1"},
+                {
+                    "type": "message",
+                    "id": "m1",
+                    "timestamp": "2026-06-01T10:00:00Z",
+                    "message": {"role": "user", "content": "hello"},
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    sts_out = tmp_path / "sts_out.atif.jsonl"
+    assert main(["convert", str(sts_obj), "-o", str(sts_out)]) == 0
+    capsys.readouterr()
+    assert sts_out.exists()
+
+    # Single-object Cursor JSON with "agent" hits detect_format heuristic (schema_version=None)
+    # and falls back cleanly to the Cursor adapter instead of crashing with AtifDecodeError.
+    single_sts = tmp_path / "single_sts.json"
+    single_sts.write_text(
+        json.dumps(
+            {
+                "type": "message",
+                "id": "m1",
+                "agent": "cursor",
+                "timestamp": "2026-06-01T10:00:00Z",
+                "message": {"role": "user", "content": "hello single"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    single_sts_out = tmp_path / "single_sts.atif.jsonl"
+    assert main(["convert", str(single_sts), "-o", str(single_sts_out)]) == 0
+    capsys.readouterr()
+    assert single_sts_out.exists()
+    mix_dir = tmp_path / "mix_heuristic"
+    mix_dir.mkdir()
+    _copy_fixture(mix_dir, "claude_code/minimal.jsonl", "ok.jsonl")
+    (mix_dir / "workflow.json").write_text(
+        json.dumps({"agent": "ci-bot", "steps": ["lint", "test"]}), encoding="utf-8"
+    )
+    mix_out = tmp_path / "mix_out"
+    assert main(["convert", str(mix_dir), "-o", str(mix_out)]) == 0
+    mix_err = capsys.readouterr().err
+    assert (mix_out / "ok.atif.jsonl").exists()
+    assert not (mix_out / "workflow.atif.jsonl").exists()
+    assert "workflow.json" in mix_err
+
+    # 4. .trajectory.json(.gz) suffix stripping, gzip v1 dump, and same-path guard.
+    v1_gz = tmp_path / "sample.trajectory.json.gz"
+    assert main(["convert", str(tmp_path / "foo.atif.jsonl"), "--to", "v1", "-o", str(v1_gz)]) == 0
+    capsys.readouterr()
+    assert v1_gz.read_bytes()[:2] == b"\x1f\x8b"  # actually gzip-compressed via atif.dump
+
+    v1_plain = tmp_path / "sample.trajectory.json"
+    assert main(["convert", str(v1_gz), "--to", "v1", "-o", str(v1_plain)]) == 0
+    capsys.readouterr()
+    orig_bytes = v1_plain.read_bytes()
+    # Same-path v1 -> v1 is a no-op without lossy round-trip or overwrite.
+    assert main(["convert", str(v1_plain), "--to", "v1", "-o", str(v1_plain)]) == 0
+    capsys.readouterr()
+    assert v1_plain.read_bytes() == orig_bytes
+    # Upgrading sample.trajectory.json -> sample.atif.jsonl strips .trajectory.json cleanly.
+    v2_from_v1_dir = tmp_path / "v2_from_v1"
+    assert main(["convert", str(v1_plain), "-o", f"{v2_from_v1_dir}/"]) == 0
+    capsys.readouterr()
+    assert (v2_from_v1_dir / "sample.atif.jsonl").exists()
+    # Batch directory discovers .trajectory.json.gz.
+    v1_gz_dir = tmp_path / "v1_gz_batch"
+    v1_gz_dir.mkdir()
+    (v1_gz_dir / "run.trajectory.json.gz").write_bytes(v1_gz.read_bytes())
+    v1_gz_out = tmp_path / "v1_gz_out"
+    assert main(["convert", str(v1_gz_dir), "-o", str(v1_gz_out)]) == 0
+    capsys.readouterr()
+    assert (v1_gz_out / "run.atif.jsonl").exists()
+
+    # 5. Negative --limit rejected; schema accepts single V2.0 and rejects vvv2.0.
+    assert main(["sessions", "--limit", "-1"]) == 2
+    assert "--limit" in capsys.readouterr().err
+    assert main(["schema", "V2.0", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["requested"] == "v2.0"
+    assert main(["schema", "vvv2.0"]) == 2
+    capsys.readouterr()
+
+    # 6. Custom plugin log_roots reported as detected in `atif agents <name>`.
+    plugin_root = tmp_path / "custom_plugin_logs"
+    plugin_root.mkdir()
+
+    class _CustomMapper:
+        info = adapters.MapperInfo(
+            name="custom-plug",
+            label="Custom",
+            version="1.2.3",
+            log_roots=(str(plugin_root),),
+            source="plugin",
+        )
+
+        def detect(self, _raw: str | bytes, *, filename: str = "") -> bool:
+            return False
+
+        def convert(self, _raw: Any, **_kw: Any) -> list[dict[str, Any]]:
+            return []
+
+    monkeypatch.setattr(adapters, "get_mapper", lambda _name: _CustomMapper())
+    assert main(["agents", "custom-plug", "--json"]) == 0
+    agent_payload = json.loads(capsys.readouterr().out)
+    assert agent_payload["existing_roots"] == [str(plugin_root)]

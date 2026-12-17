@@ -28,7 +28,7 @@ from typing import Any
 
 import atif
 from atif import adapters
-from atif.errors import AtifError, MissingExtraError, UnsupportedFormatError
+from atif.errors import AtifDecodeError, AtifError, MissingExtraError, UnsupportedFormatError
 from atif.findings import Finding, Severity, has_errors
 
 _SCHEMA_VERSION_RE = re.compile(r"^\d+\.\d+$")
@@ -38,8 +38,8 @@ def _format_mtime(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-_ATIF_GZ_SUFFIXES = (".atif-e.jsonl.gz", ".atif.jsonl.gz")
-_ATIF_SUFFIXES = (*_ATIF_GZ_SUFFIXES, ".atif-e.jsonl", ".atif.jsonl")
+_ATIF_GZ_SUFFIXES = (".atif-e.jsonl.gz", ".atif.jsonl.gz", ".trajectory.json.gz")
+_ATIF_SUFFIXES = (*_ATIF_GZ_SUFFIXES, ".atif-e.jsonl", ".atif.jsonl", ".trajectory.json")
 
 
 def _strip_atif_stem(path: Path) -> str:
@@ -62,11 +62,28 @@ def _has_trajectory_content(events: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
+def _existing_roots_for_info(info: adapters.MapperInfo) -> list[str]:
+    builtin = [str(p) for p in adapters.existing_log_roots(info.name)]
+    if info.source == "builtin" or not info.log_roots:
+        return builtin
+    found: list[str] = list(builtin)
+    seen: set[str] = {os.path.realpath(p) for p in builtin}
+    for raw in info.log_roots:
+        p = Path(raw).expanduser()
+        if p.is_symlink() or not p.is_dir():
+            continue
+        rp = os.path.realpath(p)
+        if rp not in seen:
+            seen.add(rp)
+            found.append(str(p))
+    return found
+
+
 def _cmd_agents(args: argparse.Namespace) -> int:
     if args.name:
         mapper = adapters.get_mapper(args.name)
         info = mapper.info
-        existing = [str(p) for p in adapters.existing_log_roots(info.name)]
+        existing = _existing_roots_for_info(info)
         payload = {
             "name": info.name,
             "label": info.label,
@@ -111,6 +128,8 @@ def _cmd_agents(args: argparse.Namespace) -> int:
 
 
 def _cmd_sessions(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise ValueError("--limit must be >= 0")
     agent = adapters.normalize_agent_name(args.agent) if args.agent else None
     if agent is not None:
         adapters.get_mapper(agent)
@@ -147,41 +166,45 @@ def _write_events(events: Sequence[dict[str, Any]], dest: Path) -> None:
 
 
 def _write_v1_outputs(
-    doc: Any,
+    v1_list: Sequence[Any],
     *,
-    src: Path,
     stem: str,
     base_dir: Path,
     out_file: Path | None,
 ) -> list[Path]:
-    v1_list = atif.downgrade_to_v1(doc)
-    if not v1_list:
-        raise ValueError(f"No trajectories found in {src}")
     written: list[Path] = []
     if len(v1_list) == 1:
         dest = out_file if out_file is not None else base_dir / f"{stem}.trajectory.json"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(
-            json.dumps(v1_list[0].model_dump(mode="json", exclude_none=True), indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atif.dump(v1_list[0], dest)
         written.append(dest)
         return written
     multi_dir = out_file.parent if out_file is not None else base_dir
-    multi_stem = (
-        out_file.name.removesuffix(".trajectory.json")
-        if out_file is not None and out_file.name.endswith(".trajectory.json")
-        else (out_file.stem if out_file is not None else stem)
-    )
+    multi_suffix = ".trajectory.json"
+    if out_file is not None:
+        raw_name = out_file.name
+        if raw_name.endswith(".trajectory.json.gz"):
+            multi_stem = raw_name[: -len(".trajectory.json.gz")] or stem
+            multi_suffix = ".trajectory.json.gz"
+        elif raw_name.endswith(".trajectory.json"):
+            multi_stem = raw_name[: -len(".trajectory.json")] or stem
+        elif raw_name.endswith(".json.gz"):
+            multi_stem = raw_name[: -len(".json.gz")] or stem
+            multi_suffix = ".trajectory.json.gz"
+        else:
+            multi_stem = out_file.stem or stem
+    else:
+        multi_stem = stem
     for idx, item in enumerate(v1_list, 1):
-        dest = multi_dir / f"{multi_stem}.{idx}.trajectory.json"
+        dest = multi_dir / f"{multi_stem}.{idx}{multi_suffix}"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(
-            json.dumps(item.model_dump(mode="json", exclude_none=True), indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atif.dump(item, dest)
         written.append(dest)
     return written
+
+
+def _warn_events_ignored(kind: str, src: Path) -> None:
+    print(f"warning: --events is ignored for ATIF input ({kind}): {src}", file=sys.stderr)
 
 
 def _convert_single_file(
@@ -208,37 +231,57 @@ def _convert_single_file(
             detected = None
 
     if detected is not None:
-        if write_events:
-            print(
-                f"warning: --events is ignored for ATIF input ({detected.kind}): {src}",
-                file=sys.stderr,
-            )
-        if target_version == "v1":
+        try:
+            if target_version == "v1":
+                if detected.kind == "v1_trajectory":
+                    loaded = atif.load(src)
+                    if write_events:
+                        _warn_events_ignored(detected.kind, src)
+                    dest = (
+                        out_file if out_file is not None else base_dir / f"{stem}.trajectory.json"
+                    )
+                    if dest.resolve() != src.resolve():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        atif.dump(loaded, dest)
+                    return [dest]
+                doc = atif.load_trajectories(src)
+                v1_list = atif.downgrade_to_v1(doc)
+                if not v1_list:
+                    raise ValueError(f"No trajectories found in {src}")
+                if write_events:
+                    _warn_events_ignored(detected.kind, src)
+                return _write_v1_outputs(v1_list, stem=stem, base_dir=base_dir, out_file=out_file)
             if detected.kind == "v1_trajectory":
                 loaded = atif.load(src)
                 doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
-            else:
-                doc = atif.load_trajectories(src)
-            return _write_v1_outputs(doc, src=src, stem=stem, base_dir=base_dir, out_file=out_file)
-        if detected.kind == "v1_trajectory":
-            loaded = atif.load(src)
-            doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
-            dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            atif.dump(doc, dest)
-            return [dest]
-        if detected.kind == "v2_events":
-            doc = atif.load_trajectories(src)
-            dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            atif.dump(doc, dest)
-            return [dest]
-        if detected.kind == "v2_trajectories":
-            dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
-            if dest.resolve() != src.resolve():
+                if write_events:
+                    _warn_events_ignored(detected.kind, src)
+                dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                atif.dump(atif.load_trajectories(src), dest)
-            return [dest]
+                atif.dump(doc, dest)
+                return [dest]
+            if detected.kind == "v2_events":
+                doc = atif.load_trajectories(src)
+                if write_events:
+                    _warn_events_ignored(detected.kind, src)
+                dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                atif.dump(doc, dest)
+                return [dest]
+            if detected.kind == "v2_trajectories":
+                dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
+                if dest.resolve() != src.resolve():
+                    doc = atif.load_trajectories(src)
+                    if write_events:
+                        _warn_events_ignored(detected.kind, src)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    atif.dump(doc, dest)
+                elif write_events:
+                    _warn_events_ignored(detected.kind, src)
+                return [dest]
+        except (AtifDecodeError, ValueError):
+            if detected.schema_version is not None:
+                raise
 
     events = adapters.convert_to_events(
         src,
@@ -248,24 +291,46 @@ def _convert_single_file(
     )
     if skip_empty and not _has_trajectory_content(events):
         return []
+
+    from atif.adapters._common.events import consolidate_events
+
+    doc = consolidate_events(events, bundle=True)
+    ev_dest: Path | None = None
     if write_events:
         ev_dest = (
             out_file.with_name(f"{_strip_atif_stem(out_file)}.atif-e.jsonl")
             if out_file is not None
             else base_dir / f"{stem}.atif-e.jsonl"
         )
-        _write_events(events, ev_dest)
-        written.append(ev_dest)
 
-    from atif.adapters._common.events import consolidate_events
-
-    doc = consolidate_events(events, bundle=True)
     if target_version == "v1":
+        v1_list = atif.downgrade_to_v1(doc)
+        if not v1_list:
+            raise ValueError(f"No trajectories found in {src}")
+        eff_out_file = out_file
+        if (
+            ev_dest is not None
+            and eff_out_file is not None
+            and len(v1_list) == 1
+            and ev_dest.resolve() == eff_out_file.resolve()
+        ):
+            eff_out_file = eff_out_file.with_name(
+                f"{_strip_atif_stem(eff_out_file)}.trajectory.json"
+            )
+        if ev_dest is not None:
+            _write_events(events, ev_dest)
+            written.append(ev_dest)
         written.extend(
-            _write_v1_outputs(doc, src=src, stem=stem, base_dir=base_dir, out_file=out_file)
+            _write_v1_outputs(v1_list, stem=stem, base_dir=base_dir, out_file=eff_out_file)
         )
         return written
+
     dest = out_file if out_file is not None else base_dir / f"{stem}.atif.jsonl"
+    if ev_dest is not None and ev_dest.resolve() == dest.resolve():
+        dest = dest.with_name(f"{_strip_atif_stem(dest)}.atif.jsonl")
+    if ev_dest is not None:
+        _write_events(events, ev_dest)
+        written.append(ev_dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     atif.dump(doc, dest)
     written.append(dest)
@@ -394,10 +459,7 @@ def _cmd_consolidate(args: argparse.Namespace) -> int:
             f"Expected ATIF v2 event stream (.atif-e.jsonl), got {detected.kind}: {src}"
         )
     loaded = atif.load(src)
-    doc = atif.hydrate(
-        atif.consolidate(loaded, self_contained=args.self_contained),  # ty: ignore[invalid-argument-type]
-        recompute=False,
-    )
+    doc = atif.consolidate(loaded, self_contained=args.self_contained)  # ty: ignore[invalid-argument-type]
     dest = (
         Path(args.output).expanduser()
         if args.output
@@ -521,7 +583,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_schema(args: argparse.Namespace) -> int:
-    version = (args.version or "2.0").lstrip("v")
+    raw_ver = args.version or "2.0"
+    version = raw_ver[1:] if raw_ver[:1].lower() == "v" else raw_ver
     if not _SCHEMA_VERSION_RE.fullmatch(version):
         raise ValueError(f"Invalid ATIF schema version {args.version!r}; expected e.g. '2.0'.")
     # Locate repo spec directory when running from a checkout.
@@ -630,7 +693,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except (UnsupportedFormatError, AtifError, ValueError, OSError) as exc:
+    except (AtifError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
