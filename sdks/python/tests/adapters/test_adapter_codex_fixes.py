@@ -20,8 +20,9 @@ import json
 from typing import Any
 
 from atif.adapters.codex import events as cx_events
-from atif.adapters.codex import looks_like_codex, translate_codex, translate_codex_to_atif_events
 from atif.adapters.codex import norm as cx_norm
+from atif.adapters.codex.norm import looks_like_codex
+from atif.adapters.codex.translator import translate_codex, translate_codex_to_atif_events
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 _DIR_UUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"

@@ -19,7 +19,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.codex import looks_like_codex, translate_codex, translate_codex_to_atif_events
+from atif.adapters.codex.norm import looks_like_codex
+from atif.adapters.codex.translator import translate_codex, translate_codex_to_atif_events
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 

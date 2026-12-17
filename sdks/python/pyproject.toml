@@ -32,13 +32,13 @@ pydantic = [
     # matching Harbor's own Pydantic floor.
     "pydantic>=2.14.0",
 ]
-# Pure-Python harness mappers ship with zero extra dependencies today;
-# this extra reserves the hook for future compiled Rust mapper wheels.
+# Pure-Python harness adapters ship with zero extra dependencies today;
+# this extra reserves the hook for future compiled Rust adapter wheels.
 adapters = []
 
-[project.entry-points."atif.mappers"]
-claude-code = "atif.adapters.claude_code:translate_claude_code_to_atif_events"
-codex = "atif.adapters.codex:translate_codex_to_atif_events"
+[project.entry-points."atif.adapters"]
+claude-code = "atif.adapters.claude_code:ClaudeCodeAdapter"
+codex = "atif.adapters.codex:CodexAdapter"
 
 [project.urls]
 Homepage = "https://github.com/harbor-framework/atif"

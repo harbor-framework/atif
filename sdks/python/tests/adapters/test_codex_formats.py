@@ -19,11 +19,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import pytest
-
-from atif.adapters.codex import looks_like_codex, translate_codex, translate_codex_to_atif_events
 from atif.adapters.codex import norm as cx_norm
-from atif.adapters.codex import translator as cx_translator
+from atif.adapters.codex.norm import looks_like_codex
+from atif.adapters.codex.translator import translate_codex, translate_codex_to_atif_events
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 
@@ -148,10 +146,7 @@ def test_translate_codex_chat_doc_format() -> None:
     assert agent_steps[2].stop_reason == "completed"
 
 
-def test_translate_codex_legacy_rollout_and_event_msg_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cx_translator, "utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+def test_translate_codex_legacy_rollout_and_event_msg_fallback() -> None:
     legacy_lines = [
         {
             "id": "cx-legacy-1",

@@ -18,17 +18,15 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-import pytest
-
-from atif.adapters.claude_code import translate_claude_code, translate_claude_code_to_atif_events
 from atif.adapters.claude_code import translator as cc_translator
+from atif.adapters.claude_code.translator import (
+    translate_claude_code,
+    translate_claude_code_to_atif_events,
+)
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 
-def test_claude_code_skipped_entries_late_model_media_errors_and_interrupted_tool(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cc_translator, "utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+def test_claude_code_skipped_entries_late_model_media_errors_and_interrupted_tool() -> None:
     entries: list[Any] = [
         "non-dict-ignored",
         {

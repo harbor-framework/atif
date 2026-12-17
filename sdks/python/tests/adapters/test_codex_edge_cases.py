@@ -19,13 +19,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import pytest
-
 from atif.adapters.codex import events as cx_events
 from atif.adapters.codex import norm as cx_norm
 from atif.adapters.codex import steps as cx_steps
-from atif.adapters.codex import translate_codex, translate_codex_to_atif_events
 from atif.adapters.codex import translator as cx_translator
+from atif.adapters.codex.translator import translate_codex, translate_codex_to_atif_events
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 
@@ -134,10 +132,7 @@ def test_codex_norm_and_step_helper_edge_cases() -> None:
     )
 
 
-def test_codex_rollout_branch_context_tools_errors_and_rollback_edges(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cx_translator, "utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+def test_codex_rollout_branch_context_tools_errors_and_rollback_edges() -> None:
     lines: list[dict[str, Any]] = [
         # Start without session_meta so _ensure_init_event + turn_context update paths execute.
         {

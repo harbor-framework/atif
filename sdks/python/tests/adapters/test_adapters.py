@@ -19,8 +19,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.claude_code import (
-    looks_like_claude_code,
+from atif.adapters.claude_code.norm import looks_like_claude_code
+from atif.adapters.claude_code.translator import (
     translate_claude_code,
     translate_claude_code_to_atif_events,
 )

@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from atif.adapters._common._helpers import EPOCH_ISO
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.canonical_mcp import clean_mcp_server_name
-from atif.adapters._common.events import consolidate_events, make_atif_event
+from atif.adapters._common.events import apply_hints, consolidate_events, make_atif_event
 from atif.adapters._common.normalize import (
     attr_first_present,
     data_uri_mime,
@@ -33,6 +34,8 @@ from atif.adapters._common.normalize import (
 )
 
 __all__ = [
+    "EPOCH_ISO",
+    "apply_hints",
     "attr_first_present",
     "canonicalize_action",
     "clean_mcp_server_name",

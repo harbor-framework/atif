@@ -36,6 +36,7 @@ UUID_SEARCH_RE = re.compile(
 )
 
 _EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+EPOCH_ISO = "1970-01-01T00:00:00Z"
 _INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
 _NS_THRESHOLD = 100_000_000_000_000_000
@@ -517,6 +518,7 @@ def infer_canonical_type(canonical: dict[str, Any] | None) -> dict[str, Any] | N
 
 __all__ = [
     "CANONICAL_SEMANTIC_KEYS",
+    "EPOCH_ISO",
     "UUID_FULL_RE",
     "classify_file_scope",
     "compute_unified_diff",

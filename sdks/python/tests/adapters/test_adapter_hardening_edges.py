@@ -34,14 +34,14 @@ from atif.adapters._common.canonical_skill_helpers import (
     extract_otel_skill_slug,
     extract_prefixed_skill_tool,
 )
-from atif.adapters.claude_code import (
-    looks_like_claude_code,
+from atif.adapters.claude_code.events import build_compact_boundary_step
+from atif.adapters.claude_code.norm import looks_like_claude_code
+from atif.adapters.claude_code.translator import (
     translate_claude_code,
     translate_claude_code_to_atif_events,
 )
-from atif.adapters.claude_code.events import build_compact_boundary_step
-from atif.adapters.codex import translate_codex, translate_codex_to_atif_events
 from atif.adapters.codex.steps import build_chat_tool_action
+from atif.adapters.codex.translator import translate_codex, translate_codex_to_atif_events
 from atif.errors import UnsupportedFormatError
 from atif.findings import Severity
 from atif.v2 import AtifTrajectoriesDocument, CanonicalAction, EventRecord, TrajectoryWithSteps
@@ -370,13 +370,22 @@ def test_plugin_version_isolation_and_hint_immutability(
                     "trajectory": {"agent": {"name": "custom"}},
                 },
             },
+            {
+                "type": "event",
+                "trajectory_id": "t1",
+                "event": {
+                    "event_id": "e2",
+                    "timestamp": "2026-10-30T10:00:02Z",
+                    "step": {"source": "user", "content": [{"text": "hello"}]},
+                },
+            },
         ]
 
     shared_events = _custom_convert("")
     original_snapshot = copy.deepcopy(shared_events)
 
-    class _InstanceMapper:
-        info = adapters.MapperInfo(
+    class _InstanceAdapter:
+        info = adapters.AdapterInfo(
             name="inst-agent", label="Inst", version="1.2.3", source="plugin"
         )
 
@@ -403,7 +412,7 @@ def test_plugin_version_isolation_and_hint_immutability(
             "aaa-broken", "broken_pkg:bad", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
         ),
         _FakeEP("ext-fn", "atif.adapters_extra:convert", lambda: _custom_convert, version="3.1.4"),
-        _FakeEP("inst-agent", "inst_pkg:Mapper", _InstanceMapper, version="1.2.3"),
+        _FakeEP("inst-agent", "inst_pkg:Adapter", _InstanceAdapter, version="1.2.3"),
     )
     monkeypatch.setattr(adapters, "_iter_entry_points", lambda: eps)
 
@@ -411,14 +420,14 @@ def test_plugin_version_isolation_and_hint_immutability(
     cc_sample = json.dumps(
         {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "hi"}}
     )
-    assert adapters.detect_mapper(cc_sample) == "claude-code"
+    assert adapters.detect_adapter(cc_sample) == "claude-code"
 
     # Callable plugin version propagates from dist.version and non-builtin prefix is preserved.
-    assert adapters.get_mapper("ext-fn").info.version == "3.1.4"
-    listed = {m.name: m for m in adapters.list_mappers()}
+    assert adapters.get_adapter("ext-fn").info.version == "3.1.4"
+    listed = {a.name: a for a in adapters.list_adapters()}
     assert listed["ext-fn"].version == "3.1.4"
 
-    # Mapper instances receive hints without mutating returned dicts or adding nameless agent.
+    # Adapter instances receive hints without mutating returned dicts or adding nameless agent.
     out = adapters.convert_to_events(
         "payload", agent="inst-agent", model="gemini-4-neon", agent_version="0.9"
     )
@@ -442,7 +451,7 @@ def test_plugin_version_isolation_and_hint_immutability(
         + "\n",
         encoding="utf-8",
     )
-    assert adapters.detect_mapper(big_jsonl) == "claude-code"
+    assert adapters.detect_adapter(big_jsonl) == "claude-code"
 
     # Unrecognized Path fails fast via _read_detect_sample without calling Path.read_bytes.
     unknown_file = tmp_path / "unknown.jsonl"

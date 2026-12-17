@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import json
 
-from atif.adapters import looks_like_claude_code
 from atif.adapters.claude_code import norm as cc_norm
+from atif.adapters.claude_code.norm import looks_like_claude_code
 
 
 def test_coerce_and_looks_like_claude_code_variants() -> None:

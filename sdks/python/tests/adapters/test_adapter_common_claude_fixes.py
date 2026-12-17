@@ -31,7 +31,10 @@ from atif.adapters._common.canonical_skills import (
 from atif.adapters.claude_code import events as cc_events
 from atif.adapters.claude_code import norm as cc_norm
 from atif.adapters.claude_code import steps as cc_steps
-from atif.adapters.claude_code import translate_claude_code, translate_claude_code_to_atif_events
+from atif.adapters.claude_code.translator import (
+    translate_claude_code,
+    translate_claude_code_to_atif_events,
+)
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 

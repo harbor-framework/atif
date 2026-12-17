@@ -12,21 +12,69 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Codex adapter package exporting public ATIF-E translators."""
+"""OpenAI Codex CLI harness adapter converting native rollout/chat logs to ATIF v2.0."""
 
 from __future__ import annotations
 
-from .norm import CODEX_ROLLOUT_TYPES, looks_like_codex
-from .translator import (
-    CodexTranslator,
-    translate_codex,
-    translate_codex_to_atif_events,
-)
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-__all__ = [
-    "CODEX_ROLLOUT_TYPES",
-    "CodexTranslator",
-    "looks_like_codex",
-    "translate_codex",
-    "translate_codex_to_atif_events",
-]
+from atif._version import __version__
+from atif.adapters import AdapterInfo
+from atif.adapters._common import apply_hints
+from atif.adapters.discovery import DEFAULT_LOG_ROOTS, DiscoveredSession, discover_in_roots
+
+from .norm import looks_like_codex
+from .translator import translate_codex_to_atif_events
+
+
+class CodexAdapter:
+    """Built-in ATIF v2.0 adapter for OpenAI Codex CLI rollout and transcript logs."""
+
+    _applies_hints = True
+
+    @property
+    def info(self) -> AdapterInfo:
+        return AdapterInfo(
+            name="codex",
+            label="Codex CLI",
+            version=__version__,
+            log_roots=DEFAULT_LOG_ROOTS["codex"],
+            description="OpenAI Codex CLI rollout and transcript logs.",
+            source="builtin",
+        )
+
+    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+        del filename
+        return looks_like_codex(raw_data)
+
+    def convert(
+        self,
+        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
+        *,
+        session_id: str = "",
+        trajectory_id: str = "",
+        filename: str = "",
+        model: str = "",
+        agent_version: str = "",
+    ) -> list[dict[str, Any]]:
+        events = translate_codex_to_atif_events(
+            raw_data,
+            session_id=session_id,
+            trajectory_id=trajectory_id,
+            filename=filename,
+        )
+        return apply_hints(events, model=model, agent_version=agent_version)
+
+    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
+        """Discover Codex CLI rollout transcripts under ``sessions/`` or explicit roots."""
+        return discover_in_roots(
+            self.info.name,
+            roots,
+            self.info.log_roots,
+            subdirs=("sessions",),
+        )
+
+
+__all__ = ["CodexAdapter"]

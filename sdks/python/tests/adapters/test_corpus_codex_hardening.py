@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.codex import translate_codex
+from atif.adapters.codex.translator import translate_codex
 from atif.v2 import AtifTrajectoriesDocument
 
 from ._compat import dumps_atif_jsonl, loads_atif_jsonl, validate_trajectories_document_strict

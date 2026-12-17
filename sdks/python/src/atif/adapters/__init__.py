@@ -12,18 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-Python harness mappers converting native agent logs to ATIF v2.0 events.
+"""Pure-Python harness adapters converting native agent logs to ATIF v2.0 events.
 
-Mappers emit streaming ATIF v2.0 ``EventRecord`` dictionaries (``.atif-e.jsonl``)
+Adapters emit streaming ATIF v2.0 ``EventRecord`` dictionaries (``.atif-e.jsonl``)
 with zero runtime dependencies beyond the Python standard library. Calling
 :func:`convert` delegates consolidation and hydration to ``atif[pydantic]``
 lazily and raises :class:`~atif.errors.MissingExtraError` if absent.
 
-Third-party mappers are discovered automatically via the ``atif.mappers``
+Third-party adapters are discovered automatically via the ``atif.adapters``
 package entry-point group::
 
-    [project.entry-points."atif.mappers"]
-    my-agent = "my_pkg.atif_mapper:convert"
+    [project.entry-points."atif.adapters"]
+    my-agent = "my_pkg.atif_adapter:MyAdapter"
 """
 
 from __future__ import annotations
@@ -31,15 +31,17 @@ from __future__ import annotations
 import importlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from atif._version import __version__
+from atif.adapters._common.events import apply_hints
 from atif.adapters.discovery import (
     DEFAULT_LOG_ROOTS,
     DiscoveredSession,
+    discover_in_roots,
     discover_sessions,
     existing_log_roots,
     normalize_agent_name,
@@ -47,24 +49,30 @@ from atif.adapters.discovery import (
 from atif.errors import UnsupportedFormatError
 
 if TYPE_CHECKING:
-    from .claude_code import (
-        ClaudeCodeTranslator,
-        looks_like_claude_code,
-        translate_claude_code_to_atif_events,
-    )
-    from .codex import (
-        CodexTranslator,
-        looks_like_codex,
-        translate_codex_to_atif_events,
-    )
+    from atif.v2.documents import AtifTrajectoriesDocument
 
-ENTRY_POINT_GROUP = "atif.mappers"
+    from .claude_code import ClaudeCodeAdapter
+    from .codex import CodexAdapter
+
+ENTRY_POINT_GROUP = "atif.adapters"
+ADAPTER_EXTENSION_NAMESPACE = "com.harborframework.adapter"
 RawSource = str | bytes | Mapping[str, Any] | Sequence[Any] | Path
+
+_PATH_SUFFIXES: tuple[str, ...] = (
+    ".jsonl",
+    ".json",
+    ".log",
+    ".pb",
+    ".bin",
+    ".gz",
+    ".txt",
+    ".atif",
+)
 
 
 @dataclass(frozen=True, slots=True)
-class MapperInfo:
-    """Metadata describing a registered harness mapper."""
+class AdapterInfo:
+    """Metadata describing a registered harness adapter."""
 
     name: str
     label: str
@@ -75,11 +83,17 @@ class MapperInfo:
 
 
 @runtime_checkable
-class Mapper(Protocol):
-    """Protocol implemented by ATIF v2.0 harness mappers."""
+class Adapter(Protocol):
+    """Protocol implemented by ATIF v2.0 harness adapters.
+
+    Adapters may also implement an optional
+    ``discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]``
+    method used by :func:`discover_sessions`. When omitted, :func:`discover_sessions`
+    walks ``info.log_roots`` (or explicit ``roots``) for JSONL session files.
+    """
 
     @property
-    def info(self) -> MapperInfo: ...
+    def info(self) -> AdapterInfo: ...
 
     def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
         """Return ``True`` if ``raw_data`` / ``filename`` looks like this harness's log."""
@@ -99,47 +113,22 @@ class Mapper(Protocol):
         ...
 
 
-def _apply_hints(
-    events: list[dict[str, Any]],
-    *,
-    model: str = "",
-    agent_version: str = "",
-) -> list[dict[str, Any]]:
-    if not model and not agent_version:
-        return events
-    for idx, rec in enumerate(events):
-        if rec.get("type") != "event":
-            continue
-        ev = rec.get("event")
-        if not isinstance(ev, Mapping):
-            continue
-        traj = ev.get("trajectory")
-        if not isinstance(traj, Mapping):
-            continue
-        agent = traj.get("agent")
-        if not isinstance(agent, Mapping):
-            continue
-        new_agent = dict(agent)
-        changed = False
-        if agent_version and not new_agent.get("version"):
-            new_agent["version"] = agent_version
-            changed = True
-        if model and not new_agent.get("model"):
-            new_agent["model"] = {"name": model}
-            changed = True
-        elif (
-            model
-            and isinstance(new_agent.get("model"), Mapping)
-            and not new_agent["model"].get("name")
-        ):
-            new_agent["model"] = {**new_agent["model"], "name": model}
-            changed = True
-        if changed:
-            out = list(events)
-            out[idx] = {**rec, "event": {**ev, "trajectory": {**traj, "agent": new_agent}}}
-            return out
-        break
-    return events
+def adapter_meta_extensions(
+    adapter_or_info: Adapter | AdapterInfo | str,
+) -> dict[str, dict[str, str]]:
+    """Build ``meta.extensions`` provenance recording the adapter name and version."""
+    if isinstance(adapter_or_info, str):
+        info = get_adapter(adapter_or_info).info
+    elif isinstance(adapter_or_info, AdapterInfo):
+        info = adapter_or_info
+    else:
+        info = adapter_or_info.info
+    return {
+        ADAPTER_EXTENSION_NAMESPACE: {
+            "name": info.name,
+            "version": info.version,
+        }
+    }
 
 
 def _read_source(
@@ -150,7 +139,46 @@ def _read_source(
     return source, filename
 
 
-def _invoke_callable_mapper(
+def _is_nonempty_source(raw_data: str | bytes | Mapping[str, Any] | Sequence[Any]) -> bool:
+    if isinstance(raw_data, (str, bytes)):
+        return bool(raw_data.strip())
+    return bool(raw_data)
+
+
+def _has_step_or_action_events(events: Sequence[Mapping[str, Any]]) -> bool:
+    for rec in events:
+        if rec.get("type") != "event":
+            continue
+        ev = rec.get("event")
+        if isinstance(ev, Mapping) and ("step" in ev or "action" in ev):
+            return True
+    return False
+
+
+def _looks_like_file_path(value: str) -> bool:
+    s = value.strip()
+    if not s or "\n" in s or "\r" in s or s[0] in "{[":
+        return False
+    if "/" in s or "\\" in s or s.startswith(("~", "./", "../")):
+        return True
+    if s.lower().endswith(_PATH_SUFFIXES):
+        return True
+    try:
+        return Path(s).expanduser().exists()
+    except OSError:
+        return False
+
+
+def _path_hint(source: RawSource) -> str:
+    if isinstance(source, str) and _looks_like_file_path(source):
+        return (
+            " Strings are treated as raw log content, not file paths; "
+            "pass Path(...) to read from disk."
+        )
+    return ""
+
+
+def _invoke_callable_adapter(
     fn: Callable[..., Any],
     raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
     *,
@@ -172,24 +200,28 @@ def _invoke_callable_mapper(
     }
     kwargs = {k: v for k, v in candidates.items() if accepts_kwargs or k in params}
     result = list(fn(raw_data, **kwargs))
-    return _apply_hints(result, model=model, agent_version=agent_version)
+    return apply_hints(result, model=model, agent_version=agent_version)
 
 
-class _FunctionMapper:
-    """Adapter wrapping a bare ``convert(raw_data, ...)`` callable as a :class:`Mapper`."""
+class _FunctionAdapter:
+    """Adapter wrapping a bare ``convert(raw_data, ...)`` callable as an :class:`Adapter`."""
+
+    _applies_hints = True
 
     def __init__(
         self,
-        info: MapperInfo,
+        info: AdapterInfo,
         convert_fn: Callable[..., Any],
         detect_fn: Callable[..., bool] | None = None,
+        discover_fn: Callable[[Sequence[Path] | None], list[DiscoveredSession]] | None = None,
     ) -> None:
         self._info = info
         self._convert_fn = convert_fn
         self._detect_fn = detect_fn
+        self._discover_fn = discover_fn
 
     @property
-    def info(self) -> MapperInfo:
+    def info(self) -> AdapterInfo:
         return self._info
 
     def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
@@ -210,7 +242,7 @@ class _FunctionMapper:
         model: str = "",
         agent_version: str = "",
     ) -> list[dict[str, Any]]:
-        return _invoke_callable_mapper(
+        return _invoke_callable_adapter(
             self._convert_fn,
             raw_data,
             session_id=session_id,
@@ -220,48 +252,85 @@ class _FunctionMapper:
             agent_version=agent_version,
         )
 
-
-_BUILTIN_META: dict[str, MapperInfo] = {
-    "claude-code": MapperInfo(
-        name="claude-code",
-        label="Claude Code",
-        version=__version__,
-        log_roots=DEFAULT_LOG_ROOTS["claude-code"],
-        description="Claude Code JSONL session transcripts.",
-    ),
-    "codex": MapperInfo(
-        name="codex",
-        label="Codex CLI",
-        version=__version__,
-        log_roots=DEFAULT_LOG_ROOTS["codex"],
-        description="OpenAI Codex CLI rollout and transcript logs.",
-    ),
-}
+    def discover(self, roots: Sequence[Path] | None = None) -> list[DiscoveredSession]:
+        if self._discover_fn is not None:
+            return list(self._discover_fn(roots))
+        return discover_in_roots(self._info.name, roots, self._info.log_roots)
 
 
-def _load_claude_code_mapper() -> Mapper:
-    from .claude_code import looks_like_claude_code, translate_claude_code_to_atif_events
+class _PluginAdapterProxy:
+    """Wraps a third-party :class:`Adapter` so its ``info.source`` reports ``"plugin"``."""
 
-    return _FunctionMapper(
-        info=_BUILTIN_META["claude-code"],
-        convert_fn=translate_claude_code_to_atif_events,
-        detect_fn=looks_like_claude_code,
-    )
+    def __init__(self, inner: Adapter, info: AdapterInfo) -> None:
+        self._inner = inner
+        self._info = info
+
+    @property
+    def info(self) -> AdapterInfo:
+        return self._info
+
+    def detect(self, raw_data: str | bytes, *, filename: str = "") -> bool:
+        return self._inner.detect(raw_data, filename=filename)
+
+    def convert(
+        self,
+        raw_data: str | bytes | Mapping[str, Any] | Sequence[Any],
+        *,
+        session_id: str = "",
+        trajectory_id: str = "",
+        filename: str = "",
+        model: str = "",
+        agent_version: str = "",
+    ) -> list[dict[str, Any]]:
+        return self._inner.convert(
+            raw_data,
+            session_id=session_id,
+            trajectory_id=trajectory_id,
+            filename=filename,
+            model=model,
+            agent_version=agent_version,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
-def _load_codex_mapper() -> Mapper:
-    from .codex import looks_like_codex, translate_codex_to_atif_events
+def _builtin_meta() -> dict[str, AdapterInfo]:
+    return {
+        "claude-code": AdapterInfo(
+            name="claude-code",
+            label="Claude Code",
+            version=__version__,
+            log_roots=DEFAULT_LOG_ROOTS["claude-code"],
+            description="Claude Code JSONL session transcripts.",
+            source="builtin",
+        ),
+        "codex": AdapterInfo(
+            name="codex",
+            label="Codex CLI",
+            version=__version__,
+            log_roots=DEFAULT_LOG_ROOTS["codex"],
+            description="OpenAI Codex CLI rollout and transcript logs.",
+            source="builtin",
+        ),
+    }
 
-    return _FunctionMapper(
-        info=_BUILTIN_META["codex"],
-        convert_fn=translate_codex_to_atif_events,
-        detect_fn=looks_like_codex,
-    )
+
+def _load_claude_code_adapter() -> Adapter:
+    from .claude_code import ClaudeCodeAdapter
+
+    return ClaudeCodeAdapter()
 
 
-_BUILTIN_LOADERS: dict[str, Callable[[], Mapper]] = {
-    "claude-code": _load_claude_code_mapper,
-    "codex": _load_codex_mapper,
+def _load_codex_adapter() -> Adapter:
+    from .codex import CodexAdapter
+
+    return CodexAdapter()
+
+
+_BUILTIN_LOADERS: dict[str, Callable[[], Adapter]] = {
+    "claude-code": _load_claude_code_adapter,
+    "codex": _load_codex_adapter,
 }
 
 
@@ -269,27 +338,43 @@ def _is_builtin_ep_value(ep_value: str) -> bool:
     return ep_value == "atif.adapters" or ep_value.startswith(("atif.adapters.", "atif.adapters:"))
 
 
-def _coerce_entry_point_mapper(
-    name: str, loaded: Any, ep_value: str, *, version: str = "0.0.0"
-) -> Mapper:
+def _coerce_entry_point_adapter(
+    name: str,
+    loaded: Any,
+    ep_value: str,
+    *,
+    version: str = "0.0.0",
+    is_builtin: bool = False,
+) -> Adapter:
     if isinstance(loaded, type):
         loaded = loaded()
-    if isinstance(loaded, Mapper):
+    if isinstance(loaded, Adapter):
+        if not is_builtin and loaded.info.source != "plugin":
+            return _PluginAdapterProxy(loaded, replace(loaded.info, source="plugin"))
         return loaded
     if callable(loaded):
-        return _FunctionMapper(
-            info=MapperInfo(
-                name=normalize_agent_name(name),
-                label=name,
+        key = normalize_agent_name(name)
+        builtin_loader = _BUILTIN_LOADERS.get(key)
+        builtin_adapter = builtin_loader() if builtin_loader is not None else None
+        builtin_info = builtin_adapter.info if builtin_adapter is not None else None
+        return _FunctionAdapter(
+            info=AdapterInfo(
+                name=key,
+                label=builtin_info.label if builtin_info is not None else name,
                 version=version,
-                description=f"Plugin mapper loaded from {ep_value}",
+                log_roots=builtin_info.log_roots if builtin_info is not None else (),
+                description=f"Plugin adapter loaded from {ep_value}",
                 source="plugin",
             ),
             convert_fn=loaded,
+            detect_fn=builtin_adapter.detect if builtin_adapter is not None else None,
+            discover_fn=(
+                getattr(builtin_adapter, "discover", None) if builtin_adapter is not None else None
+            ),
         )
     raise TypeError(
         f"Entry point {name!r} ({ep_value}) in group {ENTRY_POINT_GROUP!r} "
-        f"must resolve to a Mapper or callable, got {type(loaded).__name__}."
+        f"must resolve to an Adapter or callable, got {type(loaded).__name__}."
     )
 
 
@@ -301,37 +386,57 @@ def _ep_version(ep: metadata.EntryPoint) -> str:
     return str(getattr(getattr(ep, "dist", None), "version", None) or "0.0.0")
 
 
-def list_mappers() -> list[MapperInfo]:
-    """Return metadata for all built-in and installed plugin mappers."""
-    found: dict[str, MapperInfo] = dict(_BUILTIN_META)
+def list_adapters() -> list[AdapterInfo]:
+    """Return metadata for all built-in and installed plugin adapters."""
+    found: dict[str, AdapterInfo] = _builtin_meta()
     for ep in _iter_entry_points():
         key = normalize_agent_name(ep.name)
-        if key in found and _is_builtin_ep_value(ep.value):
+        is_builtin = _is_builtin_ep_value(ep.value)
+        if key in found and is_builtin:
             continue
-        found[key] = MapperInfo(
-            name=key,
-            label=ep.name,
-            version=_ep_version(ep),
-            description=f"Plugin mapper ({ep.value})",
-            source="plugin",
-        )
+        try:
+            adapter = _coerce_entry_point_adapter(
+                ep.name,
+                ep.load(),
+                ep.value,
+                version=_ep_version(ep),
+                is_builtin=is_builtin,
+            )
+            info = adapter.info
+        except Exception:
+            info = AdapterInfo(
+                name=key,
+                label=ep.name,
+                version=_ep_version(ep),
+                description=f"Plugin adapter ({ep.value})",
+                source="plugin",
+            )
+        found[key] = info
     return [found[k] for k in sorted(found)]
 
 
-def get_mapper(name: str) -> Mapper:
-    """Resolve a mapper by harness name (built-in or ``atif.mappers`` entry point)."""
+def get_adapter(name: str) -> Adapter:
+    """Resolve an adapter by harness name (built-in or ``atif.adapters`` entry point)."""
     key = normalize_agent_name(name)
     for ep in _iter_entry_points():
         if normalize_agent_name(ep.name) == key and not _is_builtin_ep_value(ep.value):
-            return _coerce_entry_point_mapper(ep.name, ep.load(), ep.value, version=_ep_version(ep))
+            return _coerce_entry_point_adapter(
+                ep.name, ep.load(), ep.value, version=_ep_version(ep), is_builtin=False
+            )
     loader = _BUILTIN_LOADERS.get(key)
     if loader is not None:
         return loader()
     for ep in _iter_entry_points():
         if normalize_agent_name(ep.name) == key:
-            return _coerce_entry_point_mapper(ep.name, ep.load(), ep.value, version=_ep_version(ep))
-    available = ", ".join(m.name for m in list_mappers())
-    raise UnsupportedFormatError(f"Unknown mapper {name!r}. Available mappers: {available}")
+            return _coerce_entry_point_adapter(
+                ep.name,
+                ep.load(),
+                ep.value,
+                version=_ep_version(ep),
+                is_builtin=_is_builtin_ep_value(ep.value),
+            )
+    available = ", ".join(a.name for a in list_adapters())
+    raise UnsupportedFormatError(f"Unknown adapter {name!r}. Available adapters: {available}")
 
 
 _DETECT_PREFIX_BYTES = 65_536
@@ -354,18 +459,60 @@ def _read_detect_sample(path: Path) -> bytes:
         return chunk
 
 
-def detect_mapper(sample: str | bytes | Path, *, filename: str = "") -> str | None:
-    """Return the first registered mapper name that recognizes ``sample``, or ``None``."""
+def detect_adapter(sample: str | bytes | Path, *, filename: str = "") -> str | None:
+    """Return the first registered adapter name that recognizes ``sample``, or ``None``."""
     raw = _read_detect_sample(sample) if isinstance(sample, Path) else sample
     eff_name = filename or (str(sample) if isinstance(sample, Path) else "")
-    for info in list_mappers():
+    for info in list_adapters():
         try:
-            mapper = get_mapper(info.name)
-            if mapper.detect(raw, filename=eff_name):
+            adapter = get_adapter(info.name)
+            if adapter.detect(raw, filename=eff_name):
                 return info.name
         except Exception:
             continue
     return None
+
+
+def _convert_to_events_with_adapter(
+    source: RawSource,
+    *,
+    agent: str | None = None,
+    session_id: str = "",
+    trajectory_id: str = "",
+    filename: str = "",
+    model: str = "",
+    agent_version: str = "",
+) -> tuple[Adapter, list[dict[str, Any]]]:
+    eff_name = filename or (str(source) if isinstance(source, Path) else "")
+    resolved_agent = agent
+    if not resolved_agent:
+        if isinstance(source, (str, bytes, Path)):
+            resolved_agent = detect_adapter(source, filename=eff_name)
+        if not resolved_agent:
+            raise UnsupportedFormatError(
+                "Could not auto-detect agent harness format; pass agent=<name> explicitly."
+                f"{_path_hint(source)}"
+            )
+    raw_data, eff_name = _read_source(source, filename)
+    adapter = get_adapter(resolved_agent)
+    events = list(
+        adapter.convert(
+            raw_data,
+            session_id=session_id,
+            trajectory_id=trajectory_id,
+            filename=eff_name,
+            model=model,
+            agent_version=agent_version,
+        )
+    )
+    if not getattr(adapter, "_applies_hints", False):
+        events = apply_hints(events, model=model, agent_version=agent_version)
+    if _is_nonempty_source(raw_data) and not _has_step_or_action_events(events):
+        raise UnsupportedFormatError(
+            f"Adapter {adapter.info.name!r} produced no step or action events from non-empty "
+            f"input.{_path_hint(source)}"
+        )
+    return adapter, events
 
 
 def convert_to_events(
@@ -379,28 +526,16 @@ def convert_to_events(
     agent_version: str = "",
 ) -> list[dict[str, Any]]:
     """Convert a native agent log into ATIF v2.0 ``EventRecord`` dicts (zero-dep)."""
-    eff_name = filename or (str(source) if isinstance(source, Path) else "")
-    resolved_agent = agent
-    if not resolved_agent:
-        if isinstance(source, (str, bytes, Path)):
-            resolved_agent = detect_mapper(source, filename=eff_name)
-        if not resolved_agent:
-            raise UnsupportedFormatError(
-                "Could not auto-detect agent harness format; pass agent=<name> explicitly."
-            )
-    raw_data, eff_name = _read_source(source, filename)
-    mapper = get_mapper(resolved_agent)
-    events = list(
-        mapper.convert(
-            raw_data,
-            session_id=session_id,
-            trajectory_id=trajectory_id,
-            filename=eff_name,
-            model=model,
-            agent_version=agent_version,
-        )
+    _, events = _convert_to_events_with_adapter(
+        source,
+        agent=agent,
+        session_id=session_id,
+        trajectory_id=trajectory_id,
+        filename=filename,
+        model=model,
+        agent_version=agent_version,
     )
-    return _apply_hints(events, model=model, agent_version=agent_version)
+    return events
 
 
 def convert(
@@ -413,14 +548,14 @@ def convert(
     model: str = "",
     agent_version: str = "",
     self_contained: bool = False,
-) -> Any:
+) -> AtifTrajectoriesDocument:
     """Convert a native agent log into a consolidated, hydrated ``AtifTrajectoriesDocument``.
 
     Requires ``atif[pydantic]``; raises :class:`~atif.errors.MissingExtraError` otherwise.
     """
     from atif.adapters._common.events import consolidate_events
 
-    events = convert_to_events(
+    adapter, events = _convert_to_events_with_adapter(
         source,
         agent=agent,
         session_id=session_id,
@@ -429,41 +564,37 @@ def convert(
         model=model,
         agent_version=agent_version,
     )
-    return consolidate_events(events, bundle=True, self_contained=self_contained)
+    return consolidate_events(
+        events,
+        bundle=True,
+        self_contained=self_contained,
+        meta_extensions=adapter_meta_extensions(adapter),
+    )
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "ClaudeCodeTranslator": ("claude_code", "ClaudeCodeTranslator"),
-    "CodexTranslator": ("codex", "CodexTranslator"),
-    "looks_like_claude_code": ("claude_code", "looks_like_claude_code"),
-    "looks_like_codex": ("codex", "looks_like_codex"),
-    "translate_claude_code_to_atif_events": (
-        "claude_code",
-        "translate_claude_code_to_atif_events",
-    ),
-    "translate_codex_to_atif_events": ("codex", "translate_codex_to_atif_events"),
+    "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
+    "CodexAdapter": ("codex", "CodexAdapter"),
 }
 
 __all__ = [
+    "ADAPTER_EXTENSION_NAMESPACE",
     "DEFAULT_LOG_ROOTS",
     "ENTRY_POINT_GROUP",
-    "ClaudeCodeTranslator",
-    "CodexTranslator",
+    "Adapter",
+    "AdapterInfo",
+    "ClaudeCodeAdapter",
+    "CodexAdapter",
     "DiscoveredSession",
-    "Mapper",
-    "MapperInfo",
+    "adapter_meta_extensions",
     "convert",
     "convert_to_events",
-    "detect_mapper",
+    "detect_adapter",
     "discover_sessions",
     "existing_log_roots",
-    "get_mapper",
-    "list_mappers",
-    "looks_like_claude_code",
-    "looks_like_codex",
+    "get_adapter",
+    "list_adapters",
     "normalize_agent_name",
-    "translate_claude_code_to_atif_events",
-    "translate_codex_to_atif_events",
 ]
 
 

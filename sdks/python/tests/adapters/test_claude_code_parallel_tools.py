@@ -19,7 +19,10 @@ from __future__ import annotations
 from typing import Any
 
 from atif.adapters._common import canonicalize_action
-from atif.adapters.claude_code import translate_claude_code, translate_claude_code_to_atif_events
+from atif.adapters.claude_code.translator import (
+    translate_claude_code,
+    translate_claude_code_to_atif_events,
+)
 from atif.v2 import AtifTrajectoriesDocument, EventRecord
 
 

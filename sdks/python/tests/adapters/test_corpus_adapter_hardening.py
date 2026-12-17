@@ -19,9 +19,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from atif.adapters.claude_code import looks_like_claude_code, translate_claude_code
 from atif.adapters.claude_code.control import reorder_early_tool_results
-from atif.adapters.codex import looks_like_codex, translate_codex
+from atif.adapters.claude_code.norm import looks_like_claude_code
+from atif.adapters.claude_code.translator import translate_claude_code
+from atif.adapters.codex.norm import looks_like_codex
+from atif.adapters.codex.translator import translate_codex
 from atif.v2 import AtifTrajectoriesDocument
 
 from ._compat import dumps_atif_jsonl, loads_atif_jsonl, validate_trajectories_document_strict

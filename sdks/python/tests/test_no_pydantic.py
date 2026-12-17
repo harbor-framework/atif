@@ -780,13 +780,13 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
     """``atif.adapters`` emits ATIF-E events without importing ``pydantic``."""
     import atif.adapters
 
-    assert {m.name for m in atif.adapters.list_mappers()} >= {"claude-code", "codex"}
+    assert {a.name for a in atif.adapters.list_adapters()} >= {"claude-code", "codex"}
 
     cc_line = (
         '{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-10-30T10:00:00Z",'
         '"message":{"role":"user","content":"hi"}}\n'
     )
-    assert atif.adapters.detect_mapper(cc_line) == "claude-code"
+    assert atif.adapters.detect_adapter(cc_line) == "claude-code"
     cc_events = atif.adapters.convert_to_events(cc_line, model="gemini-4-neon", agent_version="1.0")
     assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cc_events)
 
@@ -796,7 +796,7 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         '{"timestamp":"2026-10-30T10:00:01Z","type":"response_item",'
         '"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}\n'
     )
-    assert atif.adapters.detect_mapper(cx_line) == "codex"
+    assert atif.adapters.detect_adapter(cx_line) == "codex"
     cx_events = atif.adapters.convert_to_events(cx_line)
     assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cx_events)
 

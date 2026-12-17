@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 from atif.adapters._common import consolidate_events, make_atif_event
-from atif.adapters._common._helpers import normalize_timestamp, utc_now_iso
+from atif.adapters._common._helpers import EPOCH_ISO, normalize_timestamp
 from atif.adapters._common.normalize import parse_optional_bool
 
 from .control import build_control_trajectory_patch, reorder_early_tool_results
@@ -94,6 +94,7 @@ class ClaudeCodeTranslator:
         self._init_emitted = False
         self._seq = 0
         self._synthetic_counter = 0
+        self._last_ts = ""
         self._turn = TurnBranchTracker()
         self._native_uuid_to_event_id: dict[str, str] = {}
         self._skipped_parent_map: dict[str, str | None] = {}
@@ -274,10 +275,15 @@ class ClaudeCodeTranslator:
             self._skipped_parent_map[native_uuid] = resolved_parent
             return []
 
-        ts = normalize_timestamp(
+        raw_ts = normalize_timestamp(
             entry.get("timestamp") or entry.get("created_at") or entry.get("time"),
-            fallback=utc_now_iso(),
+            fallback="",
         )
+        if raw_ts:
+            self._last_ts = raw_ts
+            ts = raw_ts
+        else:
+            ts = self._last_ts or EPOCH_ISO
         emitted = self._update_metadata_from_entry(entry, msg_obj, ts)
 
         branch_parent = self._turn.candidate_branch_parent(

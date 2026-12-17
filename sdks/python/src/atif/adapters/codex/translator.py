@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 import atif.adapters.codex.events as cx_events
 import atif.adapters.codex.steps as cx_steps
 from atif.adapters._common import consolidate_events, make_atif_event
-from atif.adapters._common._helpers import safe_int, utc_now_iso
+from atif.adapters._common._helpers import EPOCH_ISO, safe_int
 
 from .envelope import CodexTrunkTracker
 from .json_stream import codex_approval
@@ -109,7 +109,7 @@ class CodexTranslator:
     def _flush_branch(self, ts: str | None = None) -> list[dict[str, Any]]:
         if self._pending_branch is None:
             return []
-        branch_ts = self._pending_branch[0] or ts or self._last_ts or utc_now_iso()
+        branch_ts = self._pending_branch[0] or ts or self._last_ts or EPOCH_ISO
         branch_obj, target = self._pop_pending_branch()
         _, ev = self._record_ev(branch_ts, branch=branch_obj)
         self._last_exec_event_id = target
@@ -337,8 +337,11 @@ class CodexTranslator:
         self, timestamp: str, kind: str, data: Mapping[str, Any]
     ) -> list[dict[str, Any]]:
         """Translates a normalized Codex record into 0..K ATIF-E events."""
-        ts = timestamp or utc_now_iso()
-        self._last_ts = ts
+        if timestamp:
+            self._last_ts = timestamp
+            ts = timestamp
+        else:
+            ts = self._last_ts or EPOCH_ISO
         handlers = {
             "session_meta": self._handle_session_meta,
             "legacy_header": self._handle_session_meta,
