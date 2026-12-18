@@ -59,6 +59,7 @@ def _reset_adapter_registry() -> Generator[None, None, None]:
 @pytest.mark.parametrize(
     ("agent", "fixture_rel"),
     [
+        ("antigravity-cli", "antigravity_cli/minimal.jsonl"),
         ("claude-code", "claude_code/minimal.jsonl"),
         ("codex", "codex/minimal.jsonl"),
         ("cursor-cli", "cursor_cli/minimal.jsonl"),
@@ -181,12 +182,12 @@ def test_unknown_adapter_and_undetectable_input_raise() -> None:
 def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
-    assert {"claude-code", "codex", "cursor-cli", "otel"} <= set(
+    assert {"antigravity-cli", "claude-code", "codex", "cursor-cli", "otel"} <= set(
         ep_groups[adapters.ENTRY_POINT_GROUP]
     )
     assert "atif.session_stores" not in ep_groups
 
-    for name in ("claude-code", "codex", "cursor-cli", "otel"):
+    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli", "otel"):
         adapter = adapters.get_adapter(name)
         assert isinstance(adapter, adapters.Importer)
         assert adapter.format == name
@@ -196,7 +197,7 @@ def test_entry_points_registered_in_package_metadata() -> None:
 
     from atif.adapters.protocol import adapter_default_locations
 
-    for name in ("claude-code", "codex", "cursor-cli"):
+    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli"):
         store = adapters.get_session_store(name)
         assert isinstance(store, adapters.SessionStore)
         assert store is adapters.get_adapter(name)
@@ -208,17 +209,21 @@ def test_entry_points_registered_in_package_metadata() -> None:
     assert "OtelAdapter" in adapters.__all__
 
     listed = {a.format: a for a in adapters.list_adapters()}
+    assert listed["antigravity-cli"].format == "antigravity-cli"
     assert listed["claude-code"].format == "claude-code"
     assert listed["codex"].format == "codex"
+    assert set(listed["antigravity-cli"].capabilities) == {"import", "store"}
     assert set(listed["claude-code"].capabilities) == {"import", "store"}
     assert set(listed["otel"].capabilities) == {"import"}
     assert {
+        "AntigravityCliAdapter",
         "ClaudeCodeAdapter",
         "CodexAdapter",
         "CursorAdapter",
         "OtelAdapter",
     } <= set(adapters.__all__)
     assert {
+        "AntigravityCliAdapter",
         "ClaudeCodeAdapter",
         "CodexAdapter",
         "CursorAdapter",
@@ -803,6 +808,7 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
         "entry_points",
         lambda *, group="": adapter_eps if group == adapters.ENTRY_POINT_GROUP else (),
     )
+    monkeypatch.setattr(adapters.AntigravityCliAdapter, "default_locations", ())
     monkeypatch.setattr(adapters.ClaudeCodeAdapter, "default_locations", ())
     monkeypatch.setattr(adapters.CodexAdapter, "default_locations", ())
     monkeypatch.setattr(adapters.CursorAdapter, "default_locations", ())

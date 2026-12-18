@@ -781,11 +781,20 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
     import atif.adapters
 
     assert {a.name for a in atif.adapters.list_adapters()} >= {
+        "antigravity-cli",
         "claude-code",
         "codex",
         "cursor-cli",
         "otel",
     }
+
+    agy_line = (
+        '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",'
+        '"created_at":"2026-10-30T10:00:00Z","content":"hi"}\n'
+    )
+    assert atif.adapters.detect_adapter_bytes(agy_line) == "antigravity-cli"
+    agy_events = list(atif.adapters.iter_events_bytes(agy_line))
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in agy_events)
 
     cc_line = (
         '{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-10-30T10:00:00Z",'
@@ -814,6 +823,8 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         "import io, sys, atif.adapters\n"
         f"evs = list(atif.adapters.iter_events_bytes({cc_line!r}))\n"
         "assert evs\n"
+        f"agy_evs = list(atif.adapters.iter_events_bytes({agy_line!r}))\n"
+        "assert agy_evs\n"
         "out = io.BytesIO()\n"
         f"res = atif.adapters.convert_stream(io.BytesIO({cc_line.encode()!r}), out, "
         "from_format='claude-code', to_format='atif-e@2.0')\n"

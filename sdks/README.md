@@ -12,7 +12,7 @@ All official SDKs are validated against the language-agnostic conformance suite 
 | **Go SDK** | `sdks/go/` *(planned)* | Planned | Idiomatic Go types and streaming NDJSON readers/writers generated from and aligned with [`spec/v2.0/schema/atif.proto`](../spec/v2.0/schema/atif.proto). |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | Planned | Zero-dependency TypeScript types, JSON Schema validation bindings, and browser/Node NDJSON utilities for web harnesses and viewers. |
 | **ATIF CLI** | [`sdks/python/src/atif/cli/`](./python/src/atif/cli/) | Available (after `2.0.0rc1`) | `atif` console script (`atif[cli]`): `agents`, `sessions`, `convert`, `sync`, `migrate`, `consolidate`, `validate`, `inspect`, and `diff`. |
-| **Harness Adapters** | [`sdks/python/src/atif/adapters/`](./python/src/atif/adapters/) | Available (after `2.0.0rc1`) | Zero-dependency adapters from native logs to ATIF v2.0 events: `claude-code`, `codex`, `cursor-cli`, and `otel` (OpenTelemetry OTLP traces and GenAI logs). Third-party adapters register through the `atif.adapters` entry point; see the [Write an Adapter](https://atif.harborframework.com/guides/writing-an-adapter) guide. |
+| **Harness Adapters** | [`sdks/python/src/atif/adapters/`](./python/src/atif/adapters/) | Available (after `2.0.0rc1`) | Zero-dependency adapters from native logs to ATIF v2.0 events: `antigravity-cli`, `claude-code`, `codex`, `cursor-cli`, and `otel` (OpenTelemetry OTLP traces and GenAI logs). Third-party adapters register through the `atif.adapters` entry point; see the [Write an Adapter](https://atif.harborframework.com/guides/writing-an-adapter) guide. |
 
 ## Conformance Requirement
 

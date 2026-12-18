@@ -126,12 +126,14 @@ from atif.adapters.streams import write_event_stream
 from atif.errors import AmbiguousAdapterError
 
 if TYPE_CHECKING:
+    from .antigravity_cli import AntigravityCliAdapter
     from .claude_code import ClaudeCodeAdapter
     from .codex import CodexAdapter
     from .cursor import CursorAdapter
     from .otel import OtelAdapter
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AntigravityCliAdapter": ("antigravity_cli", "AntigravityCliAdapter"),
     "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
     "CodexAdapter": ("codex", "CodexAdapter"),
     "CursorAdapter": ("cursor", "CursorAdapter"),
@@ -148,6 +150,7 @@ __all__ = [
     "AdapterInfo",
     "AdapterRegistry",
     "AmbiguousAdapterError",
+    "AntigravityCliAdapter",
     "ClaudeCodeAdapter",
     "CodexAdapter",
     "ConvertOptions",

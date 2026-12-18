@@ -118,11 +118,22 @@ def test_cli_agents_version_and_no_schema(
 ) -> None:
     assert main(["agents"]) == 0
     text = capsys.readouterr().out
-    assert "claude-code" in text and "codex" in text and "cursor-cli" in text
+    assert (
+        "antigravity-cli" in text
+        and "claude-code" in text
+        and "codex" in text
+        and "cursor-cli" in text
+    )
 
     assert main(["adapters", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
-    assert {r["format"] for r in rows} >= {"claude-code", "codex", "cursor-cli", "otel"}
+    assert {r["format"] for r in rows} >= {
+        "antigravity-cli",
+        "claude-code",
+        "codex",
+        "cursor-cli",
+        "otel",
+    }
 
     monkeypatch.setattr(adapters, "existing_locations", lambda _store: [])
     assert main(["agents", "claude-code"]) == 0
