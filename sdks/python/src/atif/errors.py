@@ -67,7 +67,7 @@ class MissingExtraError(AtifError, ImportError):
         message = (
             f"The '{package}' package is required{scope} but is not installed. "
             f"Install it with:\n"
-            f"  pip install 'atif[{extra}]'\n"
+            f"  uv pip install 'atif[{extra}]'\n"
             f"  uv add 'atif[{extra}]'"
         )
         if hint:

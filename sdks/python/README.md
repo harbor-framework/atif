@@ -19,10 +19,10 @@ Requires Python 3.12 or later. The package version follows its own semantic vers
 
 ```bash
 # Zero-dependency core (EventWriter with dict/Mapping, iter_raw_records, write_raw_records, detect_format, blobs, findings, errors)
-pip install atif               # or: uv add atif
+uv pip install atif               # or: uv add atif
 
 # Full SDK with Pydantic models, typed I/O, validation, consolidation, hydration, migration, and normalization
-pip install 'atif[pydantic]'   # or: uv add 'atif[pydantic]'
+uv pip install 'atif[pydantic]'   # or: uv add 'atif[pydantic]'
 ```
 
 Importing a Pydantic-backed module (`atif.v1`, `atif.v2`, `atif.validation`, `atif.hydration`, `atif.consolidation`, `atif.migration`, `atif.normalization`) or calling a typed codec helper (`load`, `loads`, `load_trajectories`, `dump`, `dumps`, `iter_records`, `write_records`, `parse_record`, `dump_record`) without `pydantic` installed raises `atif.MissingExtraError` (a subclass of both `AtifError` and `ImportError`).

@@ -40,8 +40,8 @@ Every `.atif.jsonl` file is plain newline-delimited JSON beginning with a header
 Install the zero-dependency core for raw NDJSON streaming, or add the `[pydantic]` extra for typed models, validation, consolidation, and v1/v2 migration:
 
 ```bash
-pip install atif               # zero-dep raw JSONL I/O and EventWriter
-pip install 'atif[pydantic]'   # typed v1/v2 models, validation, consolidation, migration
+uv pip install atif               # zero-dep raw JSONL I/O and EventWriter
+uv pip install 'atif[pydantic]'   # typed v1/v2 models, validation, consolidation, migration
 ```
 
 ```python
@@ -89,7 +89,7 @@ Or connect the hosted Docs MCP server at `https://atif.harborframework.com/mcp` 
 
 ## Coming from ATIF v1.x?
 
-The v1-only package stays on PyPI as `atif` 1.8.0 (`pip install 'atif<2'`). The `atif` 2.0 SDK includes lossless `upgrade_v1()` and `downgrade_to_v1()` helpers, and Harbor plans to keep v1 supported through a dual-write period ahead of switching defaults on April 1, 2027. See the [v1.x to v2.0 Migration Guide](https://atif.harborframework.com/guides/migrating-from-v1).
+The v1-only package stays on PyPI as `atif` 1.8.0 (`uv pip install 'atif<2'`). The `atif` 2.0 SDK includes lossless `upgrade_v1()` and `downgrade_to_v1()` helpers, and Harbor plans to keep v1 supported through a dual-write period ahead of switching defaults on April 1, 2027. See the [v1.x to v2.0 Migration Guide](https://atif.harborframework.com/guides/migrating-from-v1).
 
 ## Why ATIF v2.0?
 

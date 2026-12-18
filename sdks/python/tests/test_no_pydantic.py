@@ -135,7 +135,7 @@ def test_missing_extra_error_and_require_pydantic_filtering(
     _assert_missing_pydantic(err_plain)
     assert err_plain.feature is None
     assert "required but is not installed" in str(err_plain)
-    assert "pip install 'atif[pydantic]'" in str(err_plain)
+    assert "uv pip install 'atif[pydantic]'" in str(err_plain)
     assert "uv add 'atif[pydantic]'" in str(err_plain)
 
     err_feat = MissingExtraError(
