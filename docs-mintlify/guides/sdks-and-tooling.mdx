@@ -15,7 +15,7 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Conformance Suite** | `conformance/` | **Available** | Language-agnostic valid/invalid fixtures for v1.x and v2.0 plus deterministic consolidation golden pairs. |
 | **Python SDK (`atif`)** | `sdks/python/` | **Available (`2.0.0` on PyPI)** | Zero-dependency core (`atif`) plus `atif[pydantic]` extra with v1/v2 models, rule-engine validation, consolidation, hydration, and lossless v1/v2 migration. |
 | **Harness Adapters (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (`2.0.0` on PyPI)** | Zero-dependency adapters for Antigravity (`antigravity-cli`), Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.adapters` entry-point plugins. |
-| **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (`2.0.0` on PyPI)** | `agents`, `sessions`, `convert`, `sync`, `migrate`, `consolidate`, `validate`, `inspect`, and `diff`. |
+| **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (`2.0.0` on PyPI)** | `agents`, `sessions`, `convert`, `sync`, `validate`, `inspect`, and `diff`. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
 
@@ -39,7 +39,7 @@ See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main
 
 ### The `atif` CLI
 
-Single-output commands (`convert`, `migrate`, `consolidate`) follow a Unix filter contract: accept `-` for stdin, write to stdout by default (or `-o FILE`), and send diagnostics and `ConvertResult` findings to stderr. Exit codes are `0` (success), `1` (validation/diff/conversion error findings, data/write error, or missing extra), and `2` (usage error or missing/unreadable input).
+The `convert` command follows a Unix filter contract: accept `-` for stdin, write to stdout by default (or `-o FILE`, writing gzip when ending in `.gz` and numbered files for multi-trajectory `atif@1` downgrades), and send diagnostics and `ConvertResult` findings to stderr. Exit codes are `0` (success), `1` (validation/diff/conversion error findings, data/write error, or missing extra), and `2` (usage error or missing/unreadable input).
 
 ```bash
 atif agents                                                           # supported adapters and capabilities
@@ -48,11 +48,11 @@ atif convert session.jsonl --from claude-code -o session.atif.jsonl   # omit -o 
 atif convert --from codex --latest                                    # newest local Codex session -> stdout
 atif convert --from claude-code --session <id>                        # pull one session by ID from a SessionStore
 atif convert otlp-export.jsonl -o run.atif.jsonl --events-out run.atif-e.jsonl
-atif convert session.jsonl --from claude-code --to atif-e@2.0 | atif consolidate - | atif validate -
+atif convert session.jsonl --from claude-code --to atif-e@2.0 | atif convert - | atif validate -
 atif convert run.atif.jsonl --from atif@2.0 --to claude-code@2.1.34 -o session.jsonl  # reverse export
 atif sync --from claude-code --out ./atif-out                         # sync all sessions from a SessionStore
-atif migrate trajectory.json --to v2 -o run.atif.jsonl                # ATIF v1 in, v2 out
-atif migrate run.atif.jsonl --to v1                                   # ATIF v2 in, v1 out -> stdout
+atif convert trajectory.json -o run.atif.jsonl                        # ATIF v1 in, v2 out (auto-detected)
+atif convert run.atif.jsonl --to atif@1 -o trajectory.json            # ATIF v2 in, v1 out (numbered if multi-trajectory)
 atif validate --strict ./atif-out                                     # files, dirs, or '-'; --json for CI envelope
 atif inspect run.atif.jsonl                                           # file or '-'; agent, model, steps, tokens
 ```

@@ -14,9 +14,10 @@
 
 """Standalone ``atif`` command-line interface.
 
-Single-output commands (``convert``, ``migrate``, ``consolidate``) follow a uniform
-Unix filter contract: accept ``-`` for stdin, write the output stream to stdout by
-default (or to ``-o FILE``), and emit diagnostics/findings/errors to stderr.
+The ``convert`` command follows a uniform Unix filter contract: accept ``-`` for
+stdin, write the output stream to stdout by default (or to ``-o FILE``, writing
+deterministic gzip when ending in ``.gz``), and emit diagnostics/findings/errors
+to stderr.
 
 Exit codes:
     - ``0``: success (valid document, identical diff, or clean conversion/sync).
@@ -43,7 +44,12 @@ from typing import Any
 
 import atif
 from atif import adapters
-from atif.adapters.engine import _create_umask_temp_file, atomic_write_bytes
+from atif.adapters.engine import (
+    _compress_file_to_gzip,
+    _create_umask_temp_file,
+    _is_gzip_path,
+    atomic_write_bytes,
+)
 from atif.adapters.formats import (
     ATIF_V2_EVENTS_FORMAT,
     ATIF_V2_FORMAT,
@@ -317,7 +323,19 @@ def _convert_with_events_sidecar(
                         self_contained=self_contained,
                     )
                 _write_stdout_bytes(traj_buf.getvalue())
-            os.replace(tmp_ev, events_out)
+            if _is_gzip_path(events_out):
+                tmp_ev_gz = _create_umask_temp_file(events_out.parent)
+                try:
+                    _compress_file_to_gzip(tmp_ev, tmp_ev_gz)
+                    os.replace(tmp_ev_gz, events_out)
+                except BaseException:
+                    with suppress(OSError):
+                        tmp_ev_gz.unlink(missing_ok=True)
+                    raise
+                with suppress(OSError):
+                    tmp_ev.unlink(missing_ok=True)
+            else:
+                os.replace(tmp_ev, events_out)
         except BaseException:
             with suppress(OSError):
                 tmp_ev.unlink(missing_ok=True)
@@ -351,10 +369,10 @@ def _convert_with_events_sidecar(
     )
     # Write both files only after consolidation succeeds (no partial sidecar on error).
     if out_file is not None:
-        atomic_write_bytes(out_file, traj_buf.getvalue())
+        atomic_write_bytes(out_file, traj_buf.getvalue(), compress_gzip=_is_gzip_path(out_file))
     else:
         _write_stdout_bytes(traj_buf.getvalue())
-    atomic_write_bytes(events_out, ev_bytes)
+    atomic_write_bytes(events_out, ev_bytes, compress_gzip=_is_gzip_path(events_out))
     return adapters.ConvertResult(
         records_written=cons_res.records_written,
         findings=ev_res.findings + cons_res.findings,
@@ -420,6 +438,26 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 _check_not_same_file(out_file, ref.path)
             if events_out is not None:
                 _check_not_same_file(events_out, ref.path)
+            if to_spec.is_atif_v1:
+                v1_findings: list[Finding] = []
+                if ref.path is not None:
+                    doc = adapters.load(
+                        ref.path,
+                        from_format=args.from_format,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=v1_findings.append,
+                    )
+                else:
+                    doc = opened.load(
+                        ref,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=v1_findings.append,
+                    )
+                return _downgrade_and_write_v1(
+                    doc, out_file=out_file, src=ref.path, findings=v1_findings
+                )
             if events_out is not None and ref.path is not None:
                 result = _convert_with_events_sidecar(
                     None,
@@ -517,6 +555,26 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         if events_out is not None:
             _check_not_same_file(events_out, ref.path)
         with adapters.open_store(ref.agent) as opened:
+            if to_spec.is_atif_v1:
+                v1_findings = []
+                if ref.path is not None:
+                    doc = adapters.load(
+                        ref.path,
+                        from_format=resolved_fmt,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=v1_findings.append,
+                    )
+                else:
+                    doc = opened.load(
+                        ref,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=v1_findings.append,
+                    )
+                return _downgrade_and_write_v1(
+                    doc, out_file=out_file, src=ref.path, findings=v1_findings
+                )
             if events_out is not None and ref.path is not None:
                 result = _convert_with_events_sidecar(
                     None,
@@ -605,6 +663,16 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 )
             resolved_from = str(detected)
             print(f"detected format: {resolved_from} (<stdin>)", file=sys.stderr)
+        if to_spec.is_atif_v1:
+            v1_findings = []
+            doc = adapters.load_bytes(
+                raw,
+                from_format=resolved_from,
+                options=opts,
+                self_contained=args.self_contained,
+                on_finding=v1_findings.append,
+            )
+            return _downgrade_and_write_v1(doc, out_file=out_file, src=None, findings=v1_findings)
         if events_out is not None:
             result = _convert_with_events_sidecar(
                 raw,
@@ -626,7 +694,9 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 self_contained=args.self_contained,
             )
             if out_file is not None:
-                atomic_write_bytes(out_file, out_buf.getvalue())
+                atomic_write_bytes(
+                    out_file, out_buf.getvalue(), compress_gzip=_is_gzip_path(out_file)
+                )
             else:
                 _write_stdout_bytes(out_buf.getvalue())
         _print_findings_stderr(result.findings)
@@ -662,6 +732,17 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             )
         resolved_from = str(detected)
         print(f"detected format: {resolved_from} ({src_path.name})", file=sys.stderr)
+
+    if to_spec.is_atif_v1:
+        v1_findings = []
+        doc = adapters.load(
+            src_path,
+            from_format=resolved_from,
+            options=opts,
+            self_contained=args.self_contained,
+            on_finding=v1_findings.append,
+        )
+        return _downgrade_and_write_v1(doc, out_file=out_file, src=src_path, findings=v1_findings)
 
     if events_out is not None:
         result = _convert_with_events_sidecar(
@@ -817,6 +898,36 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         if ev_out is not None and ref.path is not None and ev_out.resolve() == ref.path.resolve():
             raise ValueError(f"refusing to overwrite input file {ref.path}")
 
+        if to_spec.is_atif_v1:
+            v1_findings: list[Finding] = []
+            if store is not None and ref.path is None:
+                with adapters.open_store(store, location=in_path) as opened:
+                    doc = opened.load(
+                        ref,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=v1_findings.append,
+                    )
+            else:
+                assert ref.path is not None
+                doc = adapters.load(
+                    ref.path,
+                    from_format=args.from_format,
+                    options=opts,
+                    self_contained=args.self_contained,
+                    on_finding=v1_findings.append,
+                )
+            v1_list = atif.downgrade_to_v1(doc, on_finding=v1_findings.append)
+            if not v1_list:
+                raise ValueError("No trajectories found to downgrade to ATIF v1.")
+            _write_v1_list(v1_list, out_file=dest, src=ref.path)
+            _print_findings_stderr(v1_findings)
+            if has_errors(v1_findings):
+                failed += 1
+            else:
+                converted += 1
+            return
+
         if store is not None and ref.path is None:
             with adapters.open_store(store, location=in_path) as opened:
                 if ev_out is not None:
@@ -892,18 +1003,23 @@ def _write_v1_list(v1_list: Sequence[Any], *, out_file: Path | None, src: Path |
             f"input contains {len(v1_list)} trajectories; pass -o FILE to write numbered v1 files"
         )
     raw_name = out_file.name
-    if raw_name.endswith(".trajectory.json.gz"):
+    lower_name = raw_name.lower()
+    if lower_name.endswith(".trajectory.json.gz"):
         multi_stem = raw_name[: -len(".trajectory.json.gz")] or "trajectory"
-        multi_suffix = ".trajectory.json.gz"
-    elif raw_name.endswith(".trajectory.json"):
+        multi_suffix = raw_name[-len(".trajectory.json.gz") :]
+    elif lower_name.endswith(".trajectory.json"):
         multi_stem = raw_name[: -len(".trajectory.json")] or "trajectory"
-        multi_suffix = ".trajectory.json"
-    elif raw_name.endswith(".json.gz"):
+        multi_suffix = raw_name[-len(".trajectory.json") :]
+    elif lower_name.endswith(".json.gz"):
         multi_stem = raw_name[: -len(".json.gz")] or "trajectory"
-        multi_suffix = ".json.gz" if multi_stem == "trajectory" else ".trajectory.json.gz"
-    elif raw_name == "trajectory.json":
-        multi_stem = "trajectory"
-        multi_suffix = ".json"
+        gz_ext = raw_name[-len(".json.gz") :]
+        multi_suffix = gz_ext if multi_stem == "trajectory" else f".trajectory{gz_ext}"
+    elif lower_name == "trajectory.json":
+        multi_stem = raw_name[: -len(".json")]
+        multi_suffix = raw_name[-len(".json") :]
+    elif lower_name.endswith(".gz"):
+        multi_stem = raw_name[: -len(".gz")] or "trajectory"
+        multi_suffix = f".trajectory.json{raw_name[-len('.gz') :]}"
     else:
         multi_stem = out_file.stem or "trajectory"
         multi_suffix = ".trajectory.json"
@@ -916,94 +1032,19 @@ def _write_v1_list(v1_list: Sequence[Any], *, out_file: Path | None, src: Path |
         _write_document(item, dest)
 
 
-def _cmd_migrate(args: argparse.Namespace) -> int:
-    out_file = _require_output_file(args.output, flag="-o")
-    src_path: Path | None = None
-    if args.input == "-":
-        raw = _read_stdin_bytes()
-        detected = atif.detect_format(io.BytesIO(raw))
-        source_for_load: Any = io.BytesIO(raw)
-        label = "<stdin>"
-    else:
-        src_path = _require_input_file(args.input)
-        try:
-            detected = atif.detect_format(src_path)
-        except OSError as exc:
-            raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
-        source_for_load = src_path
-        label = str(src_path)
-
-    if detected.kind == "v2_events":
-        raise UnsupportedFormatError(
-            f"{label} is an ATIF v2 event stream (.atif-e.jsonl); run 'atif consolidate' first."
-        )
-    if args.to == "v2":
-        try:
-            if detected.kind == "v1_trajectory":
-                loaded = atif.load(source_for_load)
-                doc = atif.upgrade_v1(loaded)  # ty: ignore[invalid-argument-type]
-            elif detected.kind == "v2_trajectories":
-                doc = atif.load_trajectories(source_for_load)
-            else:
-                raise UnsupportedFormatError(f"Unsupported ATIF format {detected.kind} in {label}")
-        except OSError as exc:
-            raise _CliUsageError(f"cannot read {label}: {exc}") from exc
-        if out_file is not None:
-            _check_not_same_file(out_file, src_path)
-        _write_document(doc, out_file)
-        return 0
-
-    if detected.kind == "v1_trajectory":
-        try:
-            loaded = atif.load(source_for_load)
-        except OSError as exc:
-            raise _CliUsageError(f"cannot read {label}: {exc}") from exc
-        if out_file is not None:
-            _check_not_same_file(out_file, src_path)
-        _write_document(loaded, out_file)
-        return 0
-    if detected.kind == "v2_trajectories":
-        try:
-            doc = atif.load_trajectories(source_for_load)
-        except OSError as exc:
-            raise _CliUsageError(f"cannot read {label}: {exc}") from exc
-        v1_list = atif.downgrade_to_v1(doc)
-        if not v1_list:
-            raise ValueError(f"No trajectories found in {label}")
-        _write_v1_list(v1_list, out_file=out_file, src=src_path)
-        return 0
-    raise UnsupportedFormatError(f"Unsupported ATIF format {detected.kind} in {label}")
-
-
-def _cmd_consolidate(args: argparse.Namespace) -> int:
-    out_file = _require_output_file(args.output, flag="-o")
-    src_path: Path | None = None
-    if args.input == "-":
-        raw = _read_stdin_bytes()
-        detected = atif.detect_format(io.BytesIO(raw))
-        source_for_load: Any = io.BytesIO(raw)
-        label = "<stdin>"
-    else:
-        src_path = _require_input_file(args.input)
-        try:
-            detected = atif.detect_format(src_path)
-        except OSError as exc:
-            raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
-        source_for_load = src_path
-        label = str(src_path)
-    if detected.kind != "v2_events":
-        raise UnsupportedFormatError(
-            f"Expected ATIF v2 event stream (.atif-e.jsonl), got {detected.kind}: {label}"
-        )
-    try:
-        loaded = atif.load(source_for_load)
-    except OSError as exc:
-        raise _CliUsageError(f"cannot read {label}: {exc}") from exc
-    doc = atif.consolidate(loaded, self_contained=args.self_contained)  # ty: ignore[invalid-argument-type]
-    if out_file is not None:
-        _check_not_same_file(out_file, src_path)
-    _write_document(doc, out_file)
-    return 0
+def _downgrade_and_write_v1(
+    doc: Any,
+    *,
+    out_file: Path | None,
+    src: Path | None,
+    findings: list[Finding],
+) -> int:
+    v1_list = atif.downgrade_to_v1(doc, on_finding=findings.append)
+    if not v1_list:
+        raise ValueError("No trajectories found to downgrade to ATIF v1.")
+    _write_v1_list(v1_list, out_file=out_file, src=src)
+    _print_findings_stderr(findings)
+    return 1 if has_errors(findings) else 0
 
 
 def _walk_atif_files(root: Path) -> list[Path]:
@@ -1269,7 +1310,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=ATIF_V2_FORMAT,
         help=(
             f"Target format specifier (default: {ATIF_V2_FORMAT}; "
-            f"use {ATIF_V2_EVENTS_FORMAT} for raw events)."
+            f"use {ATIF_V2_EVENTS_FORMAT} for raw events or atif@1 for v1)."
         ),
     )
     p_conv.add_argument("--session", help="Session ID to read from --from's SessionStore.")
@@ -1280,7 +1321,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--events-out",
         help=f"Also write the raw ATIF v2.0 event stream to FILE (with --to {ATIF_V2_FORMAT}).",
     )
-    p_conv.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
+    p_conv.add_argument(
+        "-o",
+        "--output",
+        help=(
+            "Write output to FILE instead of stdout (writes gzip when ending in .gz; "
+            "numbered files for multi-trajectory atif@1)."
+        ),
+    )
     p_conv.add_argument("--self-contained", action="store_true", help="Emit self-contained v2.")
     p_conv.add_argument("--model", default="", help="Fallback model name hint.")
     p_conv.add_argument("--agent-version", default="", help="Fallback agent version hint.")
@@ -1319,26 +1367,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--model", default="", help="Fallback model name hint.")
     p_sync.add_argument("--agent-version", default="", help="Fallback agent version hint.")
     p_sync.set_defaults(func=_cmd_sync)
-
-    p_mig = sub.add_parser(
-        "migrate",
-        help="Migrate an ATIF document between v1 and v2 (writes stdout by default).",
-    )
-    p_mig.add_argument("input", help="Input ATIF file, or '-' for stdin.")
-    p_mig.add_argument("--to", choices=("v1", "v2"), required=True, help="Target ATIF version.")
-    p_mig.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
-    p_mig.set_defaults(func=_cmd_migrate)
-
-    p_cons = sub.add_parser(
-        "consolidate",
-        help="Consolidate an ATIF v2.0 event stream into trajectories (writes stdout by default).",
-    )
-    p_cons.add_argument("input", help="Input .atif-e.jsonl file, or '-' for stdin.")
-    p_cons.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
-    p_cons.add_argument(
-        "--self-contained", action="store_true", help="Emit self-contained steps (no deltas)."
-    )
-    p_cons.set_defaults(func=_cmd_consolidate)
 
     p_val = sub.add_parser(
         "validate",

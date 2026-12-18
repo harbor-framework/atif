@@ -629,17 +629,17 @@ def test_cli_sync_store_resilience_and_db_store(
         _DEFAULT_REGISTRY._local.clear()
 
 
-def test_cli_migrate_consolidate_and_pipeline(
+def test_cli_convert_atif_roundtrip_gzip_and_numbered_v1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cc = _copy_fixture(tmp_path, "claude_code/minimal.jsonl", "cc.jsonl")
 
-    # End-to-end Unix pipeline: convert --to atif-e@2.0 | consolidate - | inspect - & validate -
+    # End-to-end Unix pipeline: convert --to atif-e@2.0 | convert - | inspect - & validate -
     assert main(["convert", str(cc), "--to", "atif-e@2.0"]) == 0
     ev_bytes = capsys.readouterr().out.encode("utf-8")
 
     _set_stdin_bytes(monkeypatch, ev_bytes)
-    assert main(["consolidate", "-", "--self-contained"]) == 0
+    assert main(["convert", "-", "--self-contained"]) == 0
     traj_bytes = capsys.readouterr().out.encode("utf-8")
     assert atif.detect_format(io.BytesIO(traj_bytes)).kind == "v2_trajectories"
 
@@ -653,73 +653,267 @@ def test_cli_migrate_consolidate_and_pipeline(
     assert main(["validate", "-", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"files": [{"path": "<stdin>", "findings": []}]}
 
-    # File-based migrate v2 -> v1 -> v2 (plus stdin and gzip v1).
+    # File-based ATIF conversions (v2 -> v1, v1 -> v2, events -> v2, events -> v1, plus .gz).
     v2_file = tmp_path / "cc.atif.jsonl"
     v2_file.write_bytes(traj_bytes)
+    ev_file = tmp_path / "cc.atif-e.jsonl"
+    ev_file.write_bytes(ev_bytes)
+
     v1_file = tmp_path / "cc.trajectory.json"
-    assert main(["migrate", str(v2_file), "--to", "v1", "-o", str(v1_file)]) == 0
+    assert main(["convert", str(v2_file), "--to", "atif@1", "-o", str(v1_file)]) == 0
     assert capsys.readouterr().out == ""
     assert atif.detect_format(v1_file).kind == "v1_trajectory"
 
     v1_gz = tmp_path / "cc.trajectory.json.gz"
-    assert main(["migrate", str(v2_file), "--to", "v1", "-o", str(v1_gz)]) == 0
+    assert main(["convert", str(v2_file), "--to", "atif@1", "-o", str(v1_gz)]) == 0
     capsys.readouterr()
     assert v1_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(v1_gz).kind == "v1_trajectory"
 
-    # migrate via stdin to stdout (v1 -> v2, v2 -> v1, v1 -> v1, v2 -> v2).
+    # Gzipped v1 -> v2, v2 -> v2.gz, v2.gz -> stdout/plain/gz (no double-gzip).
+    from_v1_gz = tmp_path / "from_v1_gz.atif.jsonl"
+    assert main(["convert", str(v1_gz), "-o", str(from_v1_gz)]) == 0
+    capsys.readouterr()
+    assert atif.detect_format(from_v1_gz).kind == "v2_trajectories"
+
+    v2_gz = tmp_path / "cc.atif.jsonl.gz"
+    assert main(["convert", str(v2_file), "-o", str(v2_gz)]) == 0
+    capsys.readouterr()
+    v2_gz_bytes = v2_gz.read_bytes()
+    assert v2_gz_bytes[:2] == b"\x1f\x8b"
+    # Deterministic gzip header has mtime == 0 at bytes 4..8.
+    assert v2_gz_bytes[4:8] == b"\x00\x00\x00\x00"
+    assert atif.detect_format(v2_gz).kind == "v2_trajectories"
+
+    assert main(["convert", str(v2_gz)]) == 0
+    stdout_from_gz = capsys.readouterr().out.encode("utf-8")
+    assert not stdout_from_gz.startswith(b"\x1f\x8b")
+    assert atif.detect_format(io.BytesIO(stdout_from_gz)).kind == "v2_trajectories"
+
+    v2_decompressed = tmp_path / "cc.decompressed.atif.jsonl"
+    assert main(["convert", str(v2_gz), "-o", str(v2_decompressed)]) == 0
+    capsys.readouterr()
+    assert not v2_decompressed.read_bytes().startswith(b"\x1f\x8b")
+    assert atif.detect_format(v2_decompressed).kind == "v2_trajectories"
+
+    v2_regz = tmp_path / "cc.regz.atif.jsonl.gz"
+    assert main(["convert", str(v2_gz), "-o", str(v2_regz)]) == 0
+    capsys.readouterr()
+    assert v2_regz.read_bytes()[:2] == b"\x1f\x8b"
+    assert not gzip.decompress(v2_regz.read_bytes()).startswith(b"\x1f\x8b")
+
+    # Events -> gzip events, gzip events -> v2, and dual output (-o .gz + --events-out .gz).
+    ev_gz = tmp_path / "cc.atif-e.jsonl.gz"
+    assert main(["convert", str(cc), "--to", "atif-e@2.0", "-o", str(ev_gz)]) == 0
+    capsys.readouterr()
+    assert ev_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(ev_gz).kind == "v2_events"
+
+    recons = tmp_path / "recons.atif.jsonl"
+    assert main(["convert", str(ev_gz), "-o", str(recons)]) == 0
+    capsys.readouterr()
+    assert atif.detect_format(recons).kind == "v2_trajectories"
+
+    dual_traj_gz = tmp_path / "dual.atif.jsonl.gz"
+    dual_ev_gz = tmp_path / "dual.atif-e.jsonl.gz"
+    assert main(["convert", str(cc), "-o", str(dual_traj_gz), "--events-out", str(dual_ev_gz)]) == 0
+    capsys.readouterr()
+    assert dual_traj_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert dual_ev_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(dual_traj_gz).kind == "v2_trajectories"
+    assert atif.detect_format(dual_ev_gz).kind == "v2_events"
+
+    # Stdin dual output and single output to .gz files.
+    stdin_dual_traj_gz = tmp_path / "stdin_dual.atif.jsonl.gz"
+    stdin_dual_ev_gz = tmp_path / "stdin_dual.atif-e.jsonl.gz"
+    _set_stdin_bytes(monkeypatch, cc.read_bytes())
+    assert (
+        main(
+            [
+                "convert",
+                "-",
+                "-o",
+                str(stdin_dual_traj_gz),
+                "--events-out",
+                str(stdin_dual_ev_gz),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert stdin_dual_traj_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert stdin_dual_ev_gz.read_bytes()[:2] == b"\x1f\x8b"
+
+    stdin_out_gz = tmp_path / "stdin_only.atif.jsonl.gz"
+    _set_stdin_bytes(monkeypatch, cc.read_bytes())
+    assert main(["convert", "-", "-o", str(stdin_out_gz)]) == 0
+    capsys.readouterr()
+    assert stdin_out_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(stdin_out_gz).kind == "v2_trajectories"
+
+    # Single-hop events -> v1 works directly in convert.
+    from_ev_v1 = tmp_path / "from_ev.trajectory.json"
+    assert main(["convert", str(ev_file), "--to", "atif@1", "-o", str(from_ev_v1)]) == 0
+    capsys.readouterr()
+    assert atif.detect_format(from_ev_v1).kind == "v1_trajectory"
+
+    # Stdin round-trips (v1 -> v2, v2 -> v1, v1 -> v1, v2 -> v2).
     _set_stdin_bytes(monkeypatch, v1_file.read_bytes())
-    assert main(["migrate", "-", "--to", "v2"]) == 0
+    assert main(["convert", "-", "--to", "atif@2.0"]) == 0
     assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
         "v2_trajectories"
     )
     _set_stdin_bytes(monkeypatch, traj_bytes)
-    assert main(["migrate", "-", "--to", "v1"]) == 0
+    assert main(["convert", "-", "--to", "atif@1"]) == 0
     assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
         "v1_trajectory"
     )
-    assert main(["migrate", str(v1_file), "--to", "v1"]) == 0
+    assert main(["convert", str(v1_file), "--to", "atif@1"]) == 0
     capsys.readouterr()
-    assert main(["migrate", str(v2_file), "--to", "v2"]) == 0
+    assert main(["convert", str(v2_file), "--to", "atif@2.0"]) == 0
     capsys.readouterr()
 
-    # Multi-trajectory v2 -> v1 writes numbered files with -o and exits 1 without -o.
+    # Multi-trajectory v2 -> v1 writes numbered files (plain & .gz) with -o and exits 1 without -o.
     v1_items = atif.downgrade_to_v1(atif.load_trajectories(v2_file))
     with monkeypatch.context() as mp:
-        mp.setattr(atif, "downgrade_to_v1", lambda _doc: [v1_items[0], v1_items[0]])
-        assert main(["migrate", str(v2_file), "--to", "v1"]) == 1
+        mp.setattr(atif, "downgrade_to_v1", lambda _doc, **_kw: [v1_items[0], v1_items[0]])
+        assert main(["convert", str(v2_file), "--to", "atif@1"]) == 1
         assert "pass -o FILE" in capsys.readouterr().err
         assert (
-            main(["migrate", str(v2_file), "--to", "v1", "-o", str(tmp_path / "trajectory.json")])
+            main(
+                [
+                    "convert",
+                    str(v2_file),
+                    "--to",
+                    "atif@1",
+                    "-o",
+                    str(tmp_path / "trajectory.json"),
+                ]
+            )
             == 0
         )
         capsys.readouterr()
         assert (tmp_path / "trajectory.1.json").exists()
         assert (tmp_path / "trajectory.2.json").exists()
         assert (
-            main(["migrate", str(v2_file), "--to", "v1", "-o", str(tmp_path / "m.trajectory.json")])
+            main(
+                [
+                    "convert",
+                    str(v2_file),
+                    "--to",
+                    "atif@1",
+                    "-o",
+                    str(tmp_path / "trajectory.json.gz"),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (tmp_path / "trajectory.1.json.gz").read_bytes()[:2] == b"\x1f\x8b"
+        assert (tmp_path / "trajectory.2.json.gz").read_bytes()[:2] == b"\x1f\x8b"
+        assert (
+            main(
+                [
+                    "convert",
+                    str(v2_file),
+                    "--to",
+                    "atif@1",
+                    "-o",
+                    str(tmp_path / "m.trajectory.json"),
+                ]
+            )
             == 0
         )
         capsys.readouterr()
         assert (tmp_path / "m.1.trajectory.json").exists()
+        assert (tmp_path / "m.2.trajectory.json").exists()
 
-    # migrate rejects v2_events and hints `atif consolidate`.
-    ev_file = tmp_path / "cc.atif-e.jsonl"
-    ev_file.write_bytes(ev_bytes)
-    assert main(["migrate", str(ev_file), "--to", "v1"]) == 1
-    assert "atif consolidate" in capsys.readouterr().err
+        # Stdin multi-trajectory downgrade to numbered files.
+        _set_stdin_bytes(monkeypatch, traj_bytes)
+        assert (
+            main(
+                [
+                    "convert",
+                    "-",
+                    "--to",
+                    "atif@1",
+                    "-o",
+                    str(tmp_path / "stdin_m.trajectory.json"),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (tmp_path / "stdin_m.1.trajectory.json").exists()
+        assert (tmp_path / "stdin_m.2.trajectory.json").exists()
 
-    # consolidate file -> -o FILE, rejects non-events (exit 1) and missing (exit 2).
-    recons = tmp_path / "recons.atif.jsonl"
-    assert main(["consolidate", str(ev_file), "-o", str(recons)]) == 0
-    capsys.readouterr()
-    assert recons.exists()
-    assert main(["consolidate", str(v2_file)]) == 1
-    assert main(["consolidate", str(tmp_path / "missing.atif-e.jsonl")]) == 2
-    assert main(["consolidate", str(ev_file), "-o", str(ev_file)]) == 2
-    assert main(["migrate", str(tmp_path / "missing.atif.jsonl"), "--to", "v1"]) == 2
-    assert main(["migrate", str(tmp_path), "--to", "v1"]) == 2
-    assert main(["migrate", str(v2_file), "--to", "v2", "-o", str(v2_file)]) == 2
-    capsys.readouterr()
+        # DB-backed SessionStore (--session and --latest) + sync multi-trajectory v1 output.
+        events = _sample_claude_events()
+        db_store = _make_db_store(
+            "fake-db-v1",
+            {"row-1": events},
+            modified_at={"row-1": 100.0},
+        )
+        from atif.adapters.registry import _DEFAULT_REGISTRY
+
+        _DEFAULT_REGISTRY.register(db_store)
+        try:
+            assert (
+                main(
+                    [
+                        "convert",
+                        "--from",
+                        "fake-db-v1",
+                        "--session",
+                        "row-1",
+                        "--to",
+                        "atif@1",
+                        "-o",
+                        str(tmp_path / "sess_v1.trajectory.json"),
+                    ]
+                )
+                == 0
+            )
+            capsys.readouterr()
+            assert (tmp_path / "sess_v1.1.trajectory.json").exists()
+            assert (tmp_path / "sess_v1.2.trajectory.json").exists()
+
+            assert (
+                main(
+                    [
+                        "convert",
+                        "--from",
+                        "fake-db-v1",
+                        "--latest",
+                        "--to",
+                        "atif@1",
+                        "-o",
+                        str(tmp_path / "latest_v1.trajectory.json.gz"),
+                    ]
+                )
+                == 0
+            )
+            capsys.readouterr()
+            assert (tmp_path / "latest_v1.1.trajectory.json.gz").read_bytes()[:2] == b"\x1f\x8b"
+            assert (tmp_path / "latest_v1.2.trajectory.json.gz").read_bytes()[:2] == b"\x1f\x8b"
+
+            sync_v1_out = tmp_path / "sync_v1_out"
+            assert (
+                main(["sync", "--from", "fake-db-v1", "--to", "atif@1", "--out", str(sync_v1_out)])
+                == 0
+            )
+            capsys.readouterr()
+            assert (sync_v1_out / "row-1.1.trajectory.json").exists()
+            assert (sync_v1_out / "row-1.2.trajectory.json").exists()
+        finally:
+            _DEFAULT_REGISTRY._local.clear()
+
+    # Removed commands `migrate` and `consolidate` are rejected by the CLI parser.
+    for removed_cmd in ("migrate", "consolidate"):
+        with pytest.raises(SystemExit) as exc_info:
+            main([removed_cmd, str(v2_file)])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
 
 
 def test_cli_validate_inspect_diff_and_broken_pipe(

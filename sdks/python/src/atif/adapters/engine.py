@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
 import secrets
+import shutil
 import tempfile
+import zlib
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import replace
@@ -72,7 +75,7 @@ from atif.adapters.streams import (
     TrackingBinaryIO,
     strip_canonical_from_event,
 )
-from atif.errors import AmbiguousAdapterError, UnsupportedFormatError
+from atif.errors import AmbiguousAdapterError, AtifDecodeError, UnsupportedFormatError
 from atif.findings import Finding, Severity
 
 if TYPE_CHECKING:
@@ -184,11 +187,52 @@ def _atomic_file_write(
         raise
 
 
-def atomic_write_bytes(destination: Path, data: bytes) -> None:
-    """Atomically write ``data`` to ``destination`` respecting the process ``umask``."""
+def _is_gzip_path(path: Path) -> bool:
+    return path.name.lower().endswith(".gz")
+
+
+def _is_gzip_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"\x1f\x8b"
+    except OSError:
+        return False
+
+
+def _maybe_gunzip_bytes(raw: bytes) -> bytes:
+    if not raw.startswith(b"\x1f\x8b"):
+        return raw
+    try:
+        return gzip.decompress(raw)
+    except (EOFError, OSError, zlib.error) as exc:
+        raise AtifDecodeError(f"Truncated or corrupt gzip stream: {exc}", line=1) from exc
+
+
+@contextmanager
+def _open_output_binary(path: Path, *, compress_gzip: bool) -> Generator[BinaryIO, None, None]:
+    with path.open("wb") as raw_fh:
+        if compress_gzip:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz:
+                yield cast(BinaryIO, gz)
+        else:
+            yield raw_fh
+
+
+def _compress_file_to_gzip(src_path: Path, dst_path: Path) -> None:
+    with src_path.open("rb") as in_fh, _open_output_binary(dst_path, compress_gzip=True) as out_fh:
+        shutil.copyfileobj(in_fh, out_fh)
+
+
+def atomic_write_bytes(destination: Path, data: bytes, *, compress_gzip: bool = False) -> None:
+    """Atomically write ``data`` to ``destination`` respecting the process ``umask``.
+
+    When ``compress_gzip`` is ``True``, writes deterministic gzip output
+    (``mtime=0``, ``filename=""``).
+    """
 
     def _write(tmp_path: Path) -> ConvertResult:
-        tmp_path.write_bytes(data)
+        with _open_output_binary(tmp_path, compress_gzip=compress_gzip) as out_fh:
+            out_fh.write(data)
         return ConvertResult()
 
     _atomic_file_write(destination, _write)
@@ -534,7 +578,8 @@ def _export_from_v2_bytes(
         if len(v1_list) > 1:
             raise ValueError(
                 f"Document contains {len(v1_list)} trajectories, but ATIF v1.x stores one "
-                "trajectory per file. Use atif.downgrade_to_v1() or 'atif migrate --to v1 -o FILE'."
+                "trajectory per file. Use atif.downgrade_to_v1() or "
+                "'atif convert --to atif@1 -o FILE'."
             )
         raw_v1 = atif.dumps(v1_list[0])
         destination.write(raw_v1)
@@ -649,7 +694,7 @@ def run_convert_stream(
     # Zero-dependency fast path 1: native -> atif-e@2.0 (true streaming, zero output buffering).
     if target_spec.is_atif_v2_events:
         if source_spec.is_atif_v2_events:
-            raw = stream.read()
+            raw = _maybe_gunzip_bytes(stream.read())
             destination.write(raw)
             return ConvertResult(
                 records_written=raw.count(b"\n"),
@@ -700,7 +745,7 @@ def run_convert_stream(
             )
         )
     ):
-        raw_atif = stream.read()
+        raw_atif = _maybe_gunzip_bytes(stream.read())
         exp_res = _export_from_v2_bytes(
             target_spec,
             exporter,
@@ -724,7 +769,7 @@ def run_convert_stream(
         and target_spec.is_atif_v2_trajectories
         and normalizer is None
     ):
-        raw_atif = stream.read()
+        raw_atif = _maybe_gunzip_bytes(stream.read())
         destination.write(raw_atif)
         return ConvertResult(
             records_written=raw_atif.count(b"\n"),
@@ -844,6 +889,8 @@ def run_convert_file(
         source_spec = detected
         importer = None if detected.is_atif else registry.get_importer(str(detected))
 
+    is_gz = _is_gzip_path(dst_path)
+
     # Fast path A: PathImporter direct write when target matches adapter's emits_format.
     if (
         importer is not None
@@ -856,7 +903,14 @@ def run_convert_file(
         rt_id = adapter_runtime_id(info)
 
         def _write_via_path_importer(tmp_path: Path) -> ConvertResult:
-            res = importer.import_path(src_path, tmp_path, options=eff_opts)
+            if is_gz:
+                with tempfile.TemporaryDirectory(prefix="atif-path-imp-gz-") as tmpdir:
+                    raw_out = Path(tmpdir) / "output.bin"
+                    raw_out.touch()
+                    res = importer.import_path(src_path, raw_out, options=eff_opts)
+                    _compress_file_to_gzip(raw_out, tmp_path)
+            else:
+                res = importer.import_path(src_path, tmp_path, options=eff_opts)
             return ConvertResult(
                 records_written=res.records_written,
                 findings=res.findings,
@@ -872,6 +926,7 @@ def run_convert_file(
         exporter is not None
         and isinstance(exporter, PathExporter)
         and normalizer is None
+        and not _is_gzip_file(src_path)
         and (
             (
                 source_spec.is_atif_v2_trajectories
@@ -887,9 +942,18 @@ def run_convert_file(
         rt_id = adapter_runtime_id(info)
 
         def _write_via_path_exporter(tmp_path: Path) -> ConvertResult:
-            res = exporter.export_path(
-                src_path, tmp_path, target_version=target_ver, options=eff_opts
-            )
+            if is_gz:
+                with tempfile.TemporaryDirectory(prefix="atif-path-exp-gz-") as tmpdir:
+                    raw_out = Path(tmpdir) / "output.bin"
+                    raw_out.touch()
+                    res = exporter.export_path(
+                        src_path, raw_out, target_version=target_ver, options=eff_opts
+                    )
+                    _compress_file_to_gzip(raw_out, tmp_path)
+            else:
+                res = exporter.export_path(
+                    src_path, tmp_path, target_version=target_ver, options=eff_opts
+                )
             return ConvertResult(
                 records_written=res.records_written,
                 findings=res.findings,
@@ -910,7 +974,7 @@ def run_convert_file(
             importer if importer is not None else str(source_spec)
         )
         if src_path.is_dir():
-            with tmp_path.open("wb") as out_fh:
+            with _open_output_binary(tmp_path, compress_gzip=is_gz) as out_fh:
                 return run_convert_stream(
                     registry,
                     io.BytesIO(),
@@ -922,7 +986,10 @@ def run_convert_file(
                     normalizer=normalizer,
                     source_path=src_path,
                 )
-        with src_path.open("rb") as in_fh, tmp_path.open("wb") as out_fh:
+        with (
+            src_path.open("rb") as in_fh,
+            _open_output_binary(tmp_path, compress_gzip=is_gz) as out_fh,
+        ):
             return run_convert_stream(
                 registry,
                 in_fh,
@@ -1058,6 +1125,8 @@ def run_dump(
     target_spec, exporter, target_ver = _resolve_target(registry, to_format)
     v2_bytes = atif.dumps(document)
 
+    is_gz = _is_gzip_path(dst_path)
+
     def _write(tmp_path: Path) -> ConvertResult:
         if exporter is not None and isinstance(exporter, PathExporter):
             with tempfile.TemporaryDirectory(prefix="atif-dump-exp-") as tmpdir:
@@ -1065,9 +1134,17 @@ def run_dump(
                 in_path.write_bytes(v2_bytes)
                 info = registry.info_for(exporter)
                 rt_id = adapter_runtime_id(info)
-                res = exporter.export_path(
-                    in_path, tmp_path, target_version=target_ver, options=opts
-                )
+                if is_gz:
+                    raw_out = Path(tmpdir) / "output.bin"
+                    raw_out.touch()
+                    res = exporter.export_path(
+                        in_path, raw_out, target_version=target_ver, options=opts
+                    )
+                    _compress_file_to_gzip(raw_out, tmp_path)
+                else:
+                    res = exporter.export_path(
+                        in_path, tmp_path, target_version=target_ver, options=opts
+                    )
                 return ConvertResult(
                     records_written=res.records_written,
                     findings=res.findings,
@@ -1075,7 +1152,7 @@ def run_dump(
                     to_format=str(target_spec),
                     adapter_ids=res.adapter_ids or (rt_id,),
                 )
-        with tmp_path.open("wb") as fh:
+        with _open_output_binary(tmp_path, compress_gzip=is_gz) as fh:
             res = _export_from_v2_bytes(
                 target_spec,
                 exporter,
@@ -1378,9 +1455,10 @@ def run_open_store(
             from atif.adapters.streams import write_event_stream
 
             dst_path = Path(destination).expanduser()
+            is_gz = _is_gzip_path(dst_path)
 
             def _write_ev(tmp_path: Path) -> ConvertResult:
-                with tmp_path.open("wb") as fh:
+                with _open_output_binary(tmp_path, compress_gzip=is_gz) as fh:
                     res = write_event_stream(
                         fh,
                         _iter_ref(st, sess, ref, options=opts),

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import threading
@@ -1245,3 +1246,132 @@ def test_public_detect_source_thread_safety_and_path_adapter_bytes_helpers(tmp_p
     for t in threads:
         t.join()
     assert errors == []
+
+
+def test_convert_and_dump_gzip_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify deterministic .gz output and .gz ATIF input across adapters.convert/dump."""
+    cc_fixture = FIXTURES / "claude_code" / "minimal.jsonl"
+
+    v2_gz_a = tmp_path / "a.atif.jsonl.gz"
+    v2_gz_b = tmp_path / "b.atif.jsonl.gz"
+    adapters.convert(cc_fixture, v2_gz_a, from_format="claude-code", to_format=ATIF_V2_FORMAT)
+    adapters.convert(cc_fixture, v2_gz_b, from_format="claude-code", to_format=ATIF_V2_FORMAT)
+    raw_a = v2_gz_a.read_bytes()
+    assert raw_a[:2] == b"\x1f\x8b"
+    assert raw_a[4:8] == b"\x00\x00\x00\x00"
+    assert raw_a == v2_gz_b.read_bytes()
+    assert atif.detect_format(v2_gz_a).kind == "v2_trajectories"
+
+    ev_gz = tmp_path / "ev.atif-e.jsonl.gz"
+    adapters.convert(cc_fixture, ev_gz, from_format="claude-code", to_format=ATIF_V2_EVENTS_FORMAT)
+    assert ev_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(ev_gz).kind == "v2_events"
+
+    v1_gz = tmp_path / "v1.trajectory.json.gz"
+    adapters.convert(cc_fixture, v1_gz, from_format="claude-code", to_format=ATIF_V1_FORMAT)
+    assert v1_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(v1_gz).kind == "v1_trajectory"
+
+    doc = adapters.load(cc_fixture, from_format="claude-code")
+    dumped_gz = tmp_path / "dumped.atif.jsonl.gz"
+    adapters.dump(doc, dumped_gz)
+    assert dumped_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert dumped_gz.read_bytes()[4:8] == b"\x00\x00\x00\x00"
+
+    # Gzipped ATIF inputs decompress cleanly in identity and exporter fast paths.
+    plain_v2 = tmp_path / "plain.atif.jsonl"
+    adapters.convert(v2_gz_a, plain_v2)
+    assert not plain_v2.read_bytes().startswith(b"\x1f\x8b")
+    assert plain_v2.read_bytes() == gzip.decompress(raw_a)
+
+    plain_ev = tmp_path / "plain.atif-e.jsonl"
+    adapters.convert(ev_gz, plain_ev, to_format=ATIF_V2_EVENTS_FORMAT)
+    assert not plain_ev.read_bytes().startswith(b"\x1f\x8b")
+    assert plain_ev.read_bytes() == gzip.decompress(ev_gz.read_bytes())
+
+    reg = AdapterRegistry.default()
+    reg.register(AcmeAdapter())
+    acme_out = tmp_path / "acme.jsonl"
+    reg.convert(v2_gz_a, acme_out, to_format="acme@1.4")
+    assert not acme_out.read_bytes().startswith(b"\x1f\x8b")
+    assert acme_out.read_text(encoding="utf-8").strip()
+
+    # PathImporter and PathExporter honor .gz destinations and gzipped ATIF inputs.
+    class _PathOnlyGzip:
+        format = "path-gz"
+        emits_format = ATIF_V2_EVENTS_FORMAT
+        export_versions = ("1.0",)
+
+        def import_path(
+            self, source: Path, destination: Path, *, options: ConvertOptions | None = None
+        ) -> ConvertResult:
+            text = source.read_text(encoding="utf-8").strip()
+            with destination.open("wb") as fh:
+                return write_event_stream(
+                    fh,
+                    [
+                        {
+                            "type": "event",
+                            "trajectory_id": "t-pgz",
+                            "event": {
+                                "event_id": "e1",
+                                "timestamp": "2026-10-30T10:00:00Z",
+                                "step": {"source": "user", "content": [{"text": text}]},
+                            },
+                        }
+                    ],
+                    options=options,
+                )
+
+        def export_path(
+            self,
+            source: Path,
+            destination: Path,
+            *,
+            target_version: str | None = None,
+            options: ConvertOptions | None = None,
+        ) -> ConvertResult:
+            del target_version, options
+            step_ids = [
+                str(json.loads(ln)["step"]["step_id"])
+                for ln in source.read_text(encoding="utf-8").splitlines()
+                if ln and json.loads(ln).get("type") == "step"
+            ]
+            destination.write_text("|".join(step_ids), encoding="utf-8")
+            return ConvertResult(records_written=len(step_ids))
+
+    pgz = _PathOnlyGzip()
+    src_txt = tmp_path / "in.txt"
+    src_txt.write_text("hello-gzip\n", encoding="utf-8")
+    path_ev_gz = tmp_path / "path.atif-e.jsonl.gz"
+    adapters.convert(src_txt, path_ev_gz, from_format=pgz, to_format=ATIF_V2_EVENTS_FORMAT)
+    assert path_ev_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert atif.detect_format(path_ev_gz).kind == "v2_events"
+
+    path_exp_gz = tmp_path / "path.out.gz"
+    adapters.convert(v2_gz_a, path_exp_gz, to_format=pgz)
+    assert path_exp_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert gzip.decompress(path_exp_gz.read_bytes()).decode("utf-8") == "1|2|3"
+
+    # Fast path B (uncompressed ATIF -> PathExporter -> .gz) and run_dump -> PathExporter -> .gz.
+    path_exp_fast_gz = tmp_path / "path_fast.out.gz"
+    adapters.convert(plain_v2, path_exp_fast_gz, to_format=pgz)
+    assert path_exp_fast_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert gzip.decompress(path_exp_fast_gz.read_bytes()).decode("utf-8") == "1|2|3"
+
+    path_dump_gz = tmp_path / "path_dump.out.gz"
+    adapters.dump(doc, path_dump_gz, to_format=pgz)
+    assert path_dump_gz.read_bytes()[:2] == b"\x1f\x8b"
+    assert gzip.decompress(path_dump_gz.read_bytes()).decode("utf-8") == "1|2|3"
+
+    # Multi-trajectory stream downgrade error points callers to `atif convert`, not `atif migrate`.
+    v1_single = atif.downgrade_to_v1(doc)[0]
+    with monkeypatch.context() as mp:
+        mp.setattr(atif, "downgrade_to_v1", lambda _d, **_kw: [v1_single, v1_single])
+        with pytest.raises(ValueError, match="atif convert --to atif@1 -o FILE"):
+            adapters.convert_stream(
+                io.BytesIO(plain_v2.read_bytes()),
+                io.BytesIO(),
+                from_format=ATIF_V2_FORMAT,
+                to_format=ATIF_V1_FORMAT,
+            )

@@ -310,7 +310,7 @@ atif validate --strict out.atif.jsonl out.atif-e.jsonl
 atif inspect out.atif.jsonl
 
 # Stream via stdin/stdout:
-cat session.jsonl | atif convert - --from acme --to atif-e@2.0 | atif consolidate - | atif validate -
+cat session.jsonl | atif convert - --from acme --to atif-e@2.0 | atif convert - | atif validate -
 ```
 
 ## Contributing an In-Repo Adapter
