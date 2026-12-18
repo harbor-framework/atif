@@ -523,6 +523,197 @@ def test_session_store_discovery_brain_legacy_and_fallback(tmp_path: Path) -> No
     _assert_valid_doc(tmp_path, doc, "store_loaded")
 
 
+def test_default_locations_and_multi_surface_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default store scans CLI, App, IDE, and legacy roots and deduplicates by session ID."""
+    assert adapters.AntigravityCliAdapter.default_locations == (
+        "~/.gemini/antigravity-cli",
+        "~/.gemini/antigravity",
+        "~/.gemini/antigravity-ide",
+        "~/.agy/antigravity-cli",
+    )
+
+    minimal_bytes = (FIXTURES / "antigravity_cli" / "minimal.jsonl").read_bytes()
+    cli_root = tmp_path / ".gemini" / "antigravity-cli"
+    app_root = tmp_path / ".gemini" / "antigravity"
+    ide_root = tmp_path / ".gemini" / "antigravity-ide"
+
+    uid_cli = "11111111-1111-1111-1111-111111111111"
+    uid_app = "22222222-2222-2222-2222-222222222222"
+    uid_ide = "33333333-3333-3333-3333-333333333333"
+    for root, uid in ((cli_root, uid_cli), (app_root, uid_app), (ide_root, uid_ide)):
+        logs = root / "brain" / uid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript_full.jsonl").write_bytes(minimal_bytes)
+    # Duplicate UUID in app_root is deduplicated in favor of the earlier root (cli_root).
+    dup_logs = app_root / "brain" / uid_cli / ".system_generated" / "logs"
+    dup_logs.mkdir(parents=True)
+    (dup_logs / "transcript.jsonl").write_bytes(minimal_bytes)
+
+    monkeypatch.setattr(
+        adapters.AntigravityCliAdapter,
+        "default_locations",
+        (str(cli_root), str(app_root), str(ide_root)),
+    )
+    refs = adapters.discover_sessions("antigravity-cli")
+    by_sid = {r.session_id: r for r in refs}
+    assert set(by_sid) == {uid_cli, uid_app, uid_ide}
+    assert by_sid[uid_cli].path == (
+        cli_root / "brain" / uid_cli / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+
+
+def test_system_and_error_message_edge_cases(tmp_path: Path) -> None:
+    """SYSTEM_MESSAGE does not steal pending tool calls; ERROR_MESSAGE with DONE is errored."""
+    raw = _ndjson(
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-10-30T10:00:00Z",
+            "content": "run check",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-10-30T10:00:01Z",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo ok"}}],
+        },
+        {
+            "step_index": 2,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-10-30T10:00:02Z",
+            "content": "background notice",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-10-30T10:00:03Z",
+            "exit_code": 0,
+            "content": "ok",
+        },
+        {
+            "step_index": 4,
+            "source": "SYSTEM",
+            "type": "ERROR_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-10-30T10:00:04Z",
+            "content": "stream terminated",
+        },
+    )
+    doc = adapters.load_bytes(raw, from_format="antigravity-cli")
+    _assert_valid_doc(tmp_path, doc, "sys_err_edge")
+    traj = doc.trajectories[0]
+    assert traj.trajectory.status == "failed"
+    act = traj.steps[1].actions[0]
+    assert act.output_text == "ok"
+    assert act.errored is False
+    assert traj.steps[2].source == "system"
+    assert traj.steps[2].message_text == "background notice"
+    assert traj.steps[2].error is None
+    assert traj.steps[3].source == "system"
+    assert traj.steps[3].error is not None
+    assert traj.steps[3].error.message == "stream terminated"
+
+
+def test_generic_dir_multiple_transcripts_and_multiline_legacy_ids(tmp_path: Path) -> None:
+    """Generic dirs keep all transcripts with distinct IDs; multiline legacy JSON reads ID."""
+    minimal_bytes = (FIXTURES / "antigravity_cli" / "minimal.jsonl").read_bytes()
+    custom = tmp_path / "exports"
+    for rel in (
+        "run-a/transcript_full.jsonl",
+        "run-b/.system_generated/logs/transcript_full.jsonl",
+        "x/shared/transcript_full.jsonl",
+        "y/shared/transcript_full.jsonl",
+    ):
+        fp = custom / rel
+        fp.parent.mkdir(parents=True)
+        fp.write_bytes(minimal_bytes)
+    refs = adapters.discover_sessions("antigravity-cli", location=custom)
+    assert len(refs) == 4
+    sids = {r.session_id for r in refs}
+    assert "transcript_full" not in sids
+    assert {"run-a", "run-b"} <= sids
+    assert len(sids) == 4
+    loaded = adapters.load_session("antigravity-cli", "run-a", location=custom)
+    assert loaded.trajectories[0].session_id == "run-a"
+
+    # Two identically named multiline legacy JSON files (one > 64 KiB) keep embedded sessionIds.
+    legacy_root = tmp_path / "legacy"
+    p1 = legacy_root / "tmp" / "proj-a" / "chats" / "session-1.json"
+    p2 = legacy_root / "tmp" / "proj-b" / "chats" / "session-1.json"
+    p1.parent.mkdir(parents=True)
+    p2.parent.mkdir(parents=True)
+    p1.write_text(
+        json.dumps(
+            {
+                "sessionId": "embedded-multiline-a",
+                "messages": [{"type": "user", "content": "hi"}],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    p2.write_text(
+        json.dumps(
+            {
+                "messages": [{"type": "user", "content": "x" * 70_000}],
+                "sessionId": "embedded-multiline-b",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    legacy_refs = adapters.discover_sessions("antigravity-cli", location=legacy_root)
+    assert {r.session_id: r.path for r in legacy_refs} == {
+        "embedded-multiline-a": p1,
+        "embedded-multiline-b": p2,
+    }
+
+
+def test_backfilled_action_start_time_clamps_earlier_header_timestamps(tmp_path: Path) -> None:
+    """When tool result backfills an untimestamped call, end_time clamps to emitted start_time."""
+    raw = _ndjson(
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "run check",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo hi"}}],
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-10-30T10:00:10Z",
+            "exit_code": 0,
+            "content": (
+                "Created At: 2026-10-30T10:00:01Z\nCompleted At: 2026-10-30T10:00:02Z\nhi\n"
+            ),
+        },
+    )
+    doc = adapters.load_bytes(raw, from_format="antigravity-cli")
+    _assert_valid_doc(tmp_path, doc, "backfilled_clamp")
+    act = doc.trajectories[0].steps[1].actions[0]
+    assert act.start_time == "2026-10-30T10:00:10Z"
+    assert act.end_time == "2026-10-30T10:00:10Z"
+    assert act.output_text == "hi"
+
+
 def test_parser_helpers() -> None:
     """Helper edge cases for USER_REQUEST unwrapping, tool headers, and session ID derivation."""
     assert unwrap_user_request("<USER_REQUEST>\nFix bug\n</USER_REQUEST>") == "Fix bug"

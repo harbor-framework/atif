@@ -59,7 +59,7 @@ class _PendingCall:
     raw_call_id: str
     tool_name: str
     canonical_type: str | None
-    start_time: str
+    action_decl: dict[str, Any]
 
 
 def _extract_text(value: Any) -> str:
@@ -402,7 +402,7 @@ def _translate_step_transcript(
                                 if isinstance(canonical, Mapping)
                                 else None
                             ),
-                            start_time=ts,
+                            action_decl=act_obj,
                         )
                     )
 
@@ -454,7 +454,11 @@ def _translate_step_transcript(
                     matched = candidate
                     pending_calls.remove(candidate)
                     break
-        elif pending_calls and source_upper != "SYSTEM_SDK":
+        elif (
+            pending_calls
+            and source_upper != "SYSTEM_SDK"
+            and rec_type not in ("SYSTEM_MESSAGE", "ERROR_MESSAGE")
+        ):
             matched = pending_calls.popleft()
 
         err_msg = _extract_error_message(rec.get("error"))
@@ -462,7 +466,8 @@ def _translate_step_transcript(
         exit_code = safe_optional_int(first_present(rec, "exit_code", "exitCode"))
         error_code = safe_optional_int(rec.get("error_code"))
         is_errored = (
-            status in _ERROR_STATUSES
+            rec_type == "ERROR_MESSAGE"
+            or status in _ERROR_STATUSES
             or rec.get("is_error") is True
             or bool(err_msg)
             or (error_code is not None and error_code != 0)
@@ -476,7 +481,8 @@ def _translate_step_transcript(
                 builder.observe_ts(hdr_created)
             if hdr_completed:
                 builder.observe_ts(hdr_completed)
-            start_ts = matched.start_time or hdr_created or ts
+            emitted_start = str(matched.action_decl.get("start_time") or "")
+            start_ts = emitted_start or hdr_created or ts
             end_ts = _clamp_end_time(start_ts, hdr_completed or ts or start_ts)
             output_parts: list[dict[str, Any]] = []
             text_out = body or err_msg

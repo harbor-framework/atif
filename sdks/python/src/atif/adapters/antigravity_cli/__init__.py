@@ -47,6 +47,7 @@ from atif.adapters.protocol import (
 from atif.adapters.streams import write_event_stream
 
 from .parser import (
+    derive_session_id,
     extract_legacy_session_id,
     looks_like_antigravity_cli,
 )
@@ -149,10 +150,26 @@ def _scan_generic_dir(
             continue
         if ref.path.name == "transcript.jsonl" and ref.path.parent in full_dirs:
             continue
-        if ref.session_id in seen_sessions:
-            continue
-        seen_sessions.add(ref.session_id)
-        out.append(ref)
+        if ref.path.name.startswith("session-"):
+            sid = extract_legacy_session_id(ref.path) or derive_session_id(filename=str(ref.path))
+        else:
+            sid = derive_session_id(filename=str(ref.path))
+        if sid in seen_sessions:
+            if UUID_FULL_RE.match(sid):
+                continue
+            try:
+                rel_parent = ref.path.parent.relative_to(root).as_posix()
+            except ValueError:
+                rel_parent = ""
+            base = rel_parent if rel_parent and rel_parent != "." else sid
+            candidate = base
+            suffix = 2
+            while candidate in seen_sessions:
+                candidate = f"{base}-{suffix}"
+                suffix += 1
+            sid = candidate
+        seen_sessions.add(sid)
+        out.append(replace(ref, session_id=sid))
 
 
 class _AntigravityCliStoreSession:
@@ -259,6 +276,8 @@ class AntigravityCliAdapter:
     emits_format: ClassVar[EmitsFormat] = ATIF_V2_EVENTS_FORMAT
     default_locations: ClassVar[tuple[str, ...]] = (
         "~/.gemini/antigravity-cli",
+        "~/.gemini/antigravity",
+        "~/.gemini/antigravity-ide",
         "~/.agy/antigravity-cli",
     )
     _fast_iter_events: ClassVar[bool] = True
@@ -267,7 +286,9 @@ class AntigravityCliAdapter:
         format="antigravity-cli",
         label="Antigravity CLI",
         version=__version__,
-        description="Google Antigravity CLI step-transcript and legacy session logs.",
+        description=(
+            "Google Antigravity (CLI, App, and IDE) step-transcript and legacy session logs."
+        ),
         source="builtin",
         emits_format=ATIF_V2_EVENTS_FORMAT,
         capabilities=("import", "store"),

@@ -347,31 +347,80 @@ def load_legacy_session(text: str) -> dict[str, Any] | None:
     return result
 
 
+_MAX_LEGACY_PEEK_BYTES = 16 * 1024 * 1024
+_LEGACY_SESSION_ID_RE = re.compile(r'"sessionId"\s*:\s*"((?:[^"\\]|\\.)+)"')
+
+
+def _session_id_from_mapping(obj: Any) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    sid = str(obj.get("sessionId") or "").strip()
+    if sid:
+        return sid
+    if isinstance(obj.get("$set"), dict):
+        return str(obj["$set"].get("sessionId") or "").strip()
+    return ""
+
+
 def extract_legacy_session_id(path: Path) -> str:
-    """Peek at a legacy session file for its ``sessionId`` without loading the entire file."""
+    """Peek at a legacy JSON or JSONL session file for its ``sessionId``."""
     try:
         with path.open("rb") as fh:
-            prefix = decode_raw_text(fh.read(65_536))
+            raw_prefix = fh.read(65_536)
     except OSError:
         return ""
-    for line in prefix.splitlines()[:10]:
+    prefix = decode_raw_text(raw_prefix)
+    stripped_prefix = prefix.strip()
+    if stripped_prefix.startswith("{"):
+        try:
+            whole = json.loads(stripped_prefix)
+        except json.JSONDecodeError:
+            whole = None
+        if isinstance(whole, dict):
+            sid = _session_id_from_mapping(whole)
+            return sid or path.stem.removeprefix("session-").strip()
+
+    first_non_empty = ""
+    first_line_parsed = False
+    checked = 0
+    for line in prefix.splitlines():
         item = line.strip()
         if not item:
             continue
+        if not first_non_empty:
+            first_non_empty = item
+        checked += 1
+        if checked > 10:
+            break
         try:
             obj = json.loads(item)
         except json.JSONDecodeError:
             break
-        if isinstance(obj, dict):
-            sid = str(obj.get("sessionId") or "").strip()
-            if sid:
-                return sid
-            if isinstance(obj.get("$set"), dict):
-                sid = str(obj["$set"].get("sessionId") or "").strip()
+        if checked == 1:
+            first_line_parsed = True
+        sid = _session_id_from_mapping(obj)
+        if sid:
+            return sid
+
+    # Handle multiline legacy JSON files larger than the 64 KiB prefix.
+    if not first_line_parsed and first_non_empty.startswith("{") and len(raw_prefix) == 65_536:
+        try:
+            if path.stat().st_size <= _MAX_LEGACY_PEEK_BYTES:
+                whole_full = json.loads(decode_raw_text(path.read_bytes()))
+                sid = _session_id_from_mapping(whole_full)
                 if sid:
                     return sid
-    stem = path.stem.removeprefix("session-").strip()
-    return stem
+            else:
+                head = prefix.split('"messages"', 1)[0]
+                match = _LEGACY_SESSION_ID_RE.search(head)
+                if match:
+                    sid = str(json.loads(f'"{match.group(1)}"') or "").strip()
+                    if sid:
+                        return sid
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return path.stem.removeprefix("session-").strip()
 
 
 def derive_session_id(
