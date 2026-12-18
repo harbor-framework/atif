@@ -3,7 +3,7 @@ title: "Translating Native Harness Formats to ATIF v2.0"
 description: "Non-normative 1:1 streaming translation examples for Claude Code, OpenAI Codex CLI, Cursor CLI, and end-to-end consolidation fixtures."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 40

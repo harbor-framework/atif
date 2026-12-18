@@ -3,7 +3,7 @@ title: "ATIF v2.0 Wire (Protobuf) & Warehouse (SQL) Projections"
 description: "Normative JSON Schema 2020-12 and Protocol Buffer wire projections, plus an informative SQL/Arrow/Parquet semantic warehouse schema."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
+status: "final"
 release_date: "2026-11-25"
 doc_type: "reference"
 order: 30

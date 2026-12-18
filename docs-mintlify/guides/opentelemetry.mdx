@@ -8,11 +8,11 @@ Teams already instrumenting agents with [OpenTelemetry (OTel)](https://opentelem
 
 OpenTelemetry is the **live instrumentation and telemetry wire standard** (OTLP spans, logs, and metrics) built for runtime observability — distributed tracing, structured events/logs, latency/cost metrics, and alerting. ATIF is the **durable storage and interchange format** with a semantic data model built for offline analysis, evaluation, debugging, replay, SQL warehousing, and model training.
 
-ATIF v2.0 ([working draft](/spec/v2.0)) also includes an append-only `.atif-e.jsonl` event log. That stream is a crash-tolerant capture log designed for deterministic consolidation into `.atif.jsonl`, not a replacement for OTLP as a runtime monitoring transport.
+[ATIF v2.0](/spec/v2.0) also includes an append-only `.atif-e.jsonl` event log. That stream is a crash-tolerant capture log designed for deterministic consolidation into `.atif.jsonl`, not a replacement for OTLP as a runtime monitoring transport.
 
 ## Why ATIF alongside OpenTelemetry?
 
-| Dimension | OpenTelemetry (OTel) | ATIF (v2.0 working draft) |
+| Dimension | OpenTelemetry (OTel) | ATIF (v2.0) |
 | :--- | :--- | :--- |
 | **Primary role** | Live instrumentation and telemetry wire protocol (OTLP) | Portable trajectory storage and interchange format |
 | **Core unit** | Individual operational signals (spans, logs/events, metrics) | Complete agent runs (`Session`, `Trajectory`, `Step`, `Action`) |
@@ -28,7 +28,7 @@ Separating the telemetry wire layer from the trajectory record lets teams keep d
 You do not need to replace OpenTelemetry to adopt ATIF. The two standards connect along three paths, with tooling at different stages of maturity:
 
 1. **Export (`ATIF → OTel`, available for ATIF v1.x)**: [`harbor-atif2otel`](https://github.com/harbor-framework/harbor/tree/main/packages/harbor-atif2otel) (a Python library and Harbor plugin) converts ATIF v1.x `trajectory.json` files into OpenTelemetry `ResourceSpans` using OpenInference span kinds (`AGENT`, `LLM`, `TOOL`, and nested `AGENT` for subagents). It does not emit OTel `gen_ai.*` conventions or read ATIF v2.0 input today.
-2. **Correlate with shared trace context (ATIF v2.0 working draft)**: Store OpenTelemetry `trace_id` and `span_id` inside a reverse-DNS or RFC 3986 URI-namespaced JSON object on `Trajectory.extensions`, `Step.extensions`, or `Action.extensions`. No standard OTel-correlation namespace is finalized yet (aligning on one is part of the ongoing crosswalk work), and trace links resolve only while the tracing backend retains the corresponding trace.
+2. **Correlate with shared trace context (ATIF v2.0)**: Store OpenTelemetry `trace_id` and `span_id` inside a reverse-DNS or RFC 3986 URI-namespaced JSON object on `Trajectory.extensions`, `Step.extensions`, or `Action.extensions`. No standard OTel-correlation namespace is finalized yet (aligning on one is part of the ongoing crosswalk work), and trace links resolve only while the tracing backend retains the corresponding trace.
 3. **Synthesize (`OTel → ATIF`, custom today / lossless convergence in progress)**: Teams can reconstruct ATIF trajectories from OTel GenAI spans and events collected over OTLP, though today this requires custom stitching logic because OTel GenAI conventions do not yet carry explicit trajectory IDs, branch lineage, or per-turn message deltas.
 
 <Note>
@@ -41,7 +41,7 @@ You do not need to replace OpenTelemetry to adopt ATIF. The two standards connec
 
 There is no normative OTel-to-ATIF mapping specification yet, and [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai) are in Development status as of December 2026. The table below maps ATIF v2.0 to OTel GenAI conventions (distinct from `harbor-atif2otel`'s current OpenInference attributes) to show how core concepts approximate each other today:
 
-| OpenTelemetry GenAI | ATIF v2.0 (working draft) | Notes |
+| OpenTelemetry GenAI | ATIF v2.0 | Notes |
 | :--- | :--- | :--- |
 | `gen_ai.conversation.id` | `session_id` | Multi-turn conversation grouping; one conversation maps to one session containing one or more trajectories. |
 | `invoke_agent` (or `invoke_workflow`) span(s) | `Trajectory` | One execution path within a session. An `invoke_agent` span typically covers one invocation/turn, so a multi-turn `Trajectory` often spans multiple `invoke_agent` spans across traces sharing `gen_ai.conversation.id`; nested `invoke_agent` (or agent-as-a-tool `execute_tool`) spans map to `parent_reason: "subagent"` child trajectories, while forks and retries map to linked sibling trajectories. |
