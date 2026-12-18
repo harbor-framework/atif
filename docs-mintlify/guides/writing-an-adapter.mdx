@@ -85,6 +85,8 @@ events = list(adapters.iter_events_bytes(raw_bytes, from_format="claude-code"))
 
 You do not need to add your harness to `harbor-framework/atif`. Put all capabilities on one class and register a single entry point under `atif.adapters`. Both `atif.adapters` and the `atif` CLI discover it automatically once your package is installed.
 
+If your harness has a [Harbor agent](https://docs.harborframework.com/agents/pre-integrated-agents), use the Harbor agent name as `format` and as `agent.name` in the output (for example `claude-code`, `codex`, `cursor-cli`). Harbor and other tools that use those names then find your adapter with no mapping.
+
 Listing adapters (`list_adapters()`) and stores (`list_stores()`) reads entry-point metadata without calling `ep.load()` by default (pass `load=True` to load installed plugins), so heavy or broken third-party plugins are not imported just to list what is installed. Note that version matching (`get_adapter()`, `get_importer()`, `get_exporter()`) and content detection (`detect()`, `detect_source()`) do call `ep.load()` on matching or candidate plugins because `supported_versions` and `detect()` live on the adapter class rather than entry-point metadata; broken plugins emit a `RuntimeWarning` and are skipped during broad scans while still raising when named explicitly. PyPA recommends conservative entry-point names (avoiding `@` or `*`) for packaging tooling compatibility; format and version matching reads `format`, `supported_versions`, and `export_versions` on the adapter itself.
 
 ### Full Colocated Adapter (Import + Export + Session Discovery)
