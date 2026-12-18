@@ -2121,10 +2121,10 @@ def _downgrade_content_part(
     from atif.v1.content import ContentPart as V1ContentPart
     from atif.v1.content import ImageSource as V1ImageSource
 
-    if part.truncated_fields is not None or _has_non_v1_extensions(part.extensions):
+    if part.modified_fields is not None or _has_non_v1_extensions(part.extensions):
         _emit_lossy(
             on_finding,
-            "Dropped v2-only truncated_fields or non-v1 extensions on ContentPart.",
+            "Dropped v2-only modified_fields or non-v1 extensions on ContentPart.",
             trajectory_id=trajectory_id,
             step_id=step_id,
             action_id=action_id,
@@ -2646,7 +2646,7 @@ def _downgrade_agent(
 
     if any(
         getattr(v2_agent, f) not in (None, [])
-        for f in ("role", "identifier", "skills", "mcp_servers", "subagents", "truncated_fields")
+        for f in ("role", "identifier", "skills", "mcp_servers", "subagents", "modified_fields")
     ) or _has_non_v1_extensions(v2_agent.extensions):
         _emit_lossy(
             on_finding,
@@ -2933,12 +2933,12 @@ def _downgrade_step_in_scope(
     # Check v2-only step fields.
     if any(
         getattr(v2_step, f) not in (None, [])
-        for f in ("agent_name", "citations", "error", "stop_reason", "truncated_fields")
+        for f in ("agent_name", "citations", "error", "stop_reason", "modified_fields")
     ) or _has_non_v1_extensions(v2_step.extensions):
         _emit_lossy(
             on_finding,
             "Dropped v2-only Step fields "
-            "(agent_name/citations/error/stop_reason/truncated_fields/extensions).",
+            "(agent_name/citations/error/stop_reason/modified_fields/extensions).",
             trajectory_id=trajectory_id,
             step_id=target_step_id,
             field_path="step",
@@ -3129,7 +3129,7 @@ def _downgrade_step_in_scope(
             "metrics",
             "start_time",
             "end_time",
-            "truncated_fields",
+            "modified_fields",
         )
         has_lossy_type = act.type is not None and not (is_synthetic and act.type == "internal")
         if (
@@ -3608,12 +3608,12 @@ def _downgrade_entry(
     # Check v2-only trajectory fields.
     if any(
         getattr(traj, f) not in (None, [])
-        for f in ("version", "title", "error", "tags", "truncated_fields")
+        for f in ("version", "title", "error", "tags", "modified_fields")
     ) or _has_non_v1_extensions(traj.extensions):
         _emit_lossy(
             on_finding,
             "Dropped v2-only Trajectory fields "
-            "(version/title/error/tags/truncated_fields/extensions).",
+            "(version/title/error/tags/modified_fields/extensions).",
             trajectory_id=tid,
             field_path="trajectory",
         )

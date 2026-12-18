@@ -230,7 +230,7 @@ FieldKind = Literal[
     "list",
     "json_obj",
     "extensions",
-    "truncated_fields",
+    "modified_fields",
 ]
 
 
@@ -250,6 +250,7 @@ class _FieldSpec:
     extension_namespace: bool = False
     ref: str | None = None
     item: _FieldSpec | None = None
+    min_items: int | None = None
     missing_rule_id: str = "schema-violation"
 
 
@@ -260,6 +261,7 @@ class _ObjectSpec:
     special: (
         Literal[
             "blob_reference",
+            "field_modification",
             "content_part_strict",
             "content_part_event",
             "output_content_part_strict",
@@ -297,7 +299,7 @@ _S_INT64_NN = _FieldSpec("int", min_val=0, int_bits=64)
 _S_INT64_POS = _FieldSpec("int", min_val=1, int_bits=64)
 _S_JSON_OBJ = _FieldSpec("json_obj")
 _S_EXTENSIONS = _FieldSpec("extensions")
-_S_TRUNCATED = _FieldSpec("truncated_fields")
+_S_MODIFIED = _FieldSpec("modified_fields")
 _S_STR_LIST = _FieldSpec("list", item=_S_STR)
 _S_NONEMPTY_LIST = _FieldSpec("list", item=_S_NONEMPTY)
 _S_INT64_LIST = _FieldSpec("list", item=_S_INT64)
@@ -308,8 +310,8 @@ def _obj(ref: str) -> _FieldSpec:
     return _FieldSpec("obj", ref=ref)
 
 
-def _obj_list(ref: str) -> _FieldSpec:
-    return _FieldSpec("list", item=_FieldSpec("obj", ref=ref))
+def _obj_list(ref: str, *, min_items: int | None = None) -> _FieldSpec:
+    return _FieldSpec("list", item=_FieldSpec("obj", ref=ref), min_items=min_items)
 
 
 def _enum(values: frozenset[str], *, extensible: bool = True) -> _FieldSpec:
@@ -328,7 +330,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "data": _S_JSON_OBJ,
         "source": _obj("MediaSource"),
         "action_id": _S_NONEMPTY,
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
     output_content_part_fields: dict[str, _FieldSpec] = {
@@ -337,7 +339,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "reasoning": _obj("ReasoningContent"),
         "data": _S_JSON_OBJ,
         "source": _obj("MediaSource"),
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
 
@@ -352,7 +354,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "mcp_servers": _obj_list("McpServerDefinition"),
         "subagents": _obj_list("SubagentDefinition"),
         "tools": _obj_list("ToolDefinition"),
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
 
@@ -380,7 +382,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "final_metrics": _obj("FinalMetrics"),
         "tags": _S_STR_LIST,
         "notes": _S_STR,
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
 
@@ -402,7 +404,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "final_metrics": _obj("FinalMetrics"),
         "tags": _S_STR_LIST,
         "notes": _S_STR,
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
 
@@ -425,7 +427,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "metrics": _obj("StepMetrics"),
         "start_time": _S_TS,
         "end_time": _S_TS,
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
 
@@ -444,7 +446,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
         "error": _obj("ErrorInfo"),
         "stop_reason": _S_NONEMPTY,
         "metrics": _obj("StepMetrics"),
-        "truncated_fields": _S_TRUNCATED,
+        "modified_fields": _S_MODIFIED,
         "extensions": _S_EXTENSIONS,
     }
 
@@ -683,7 +685,25 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "original_bytes": _S_INT64_NN,
                 "strategy": _enum(_ENUM_TRUNCATION_STRATEGY),
                 "blob": _obj("BlobReference"),
+                "extensions": _S_EXTENSIONS,
             },
+        ),
+        "RedactionInfo": _ObjectSpec(
+            fields={
+                "strategy": _S_NONEMPTY,
+                "reason": _S_NONEMPTY,
+                "code": _S_STR,
+                "count": _S_INT32_POS,
+                "extensions": _S_EXTENSIONS,
+            },
+        ),
+        "FieldModification": _ObjectSpec(
+            fields={
+                "truncation": _obj("TruncationInfo"),
+                "redactions": _obj_list("RedactionInfo", min_items=1),
+                "extensions": _S_EXTENSIONS,
+            },
+            special="field_modification",
         ),
         "MediaSource": _ObjectSpec(
             fields={
@@ -839,7 +859,7 @@ def _build_v2_specs() -> dict[str, _ObjectSpec]:
                 "system_instructions": _S_STR,
                 "allowed_tools": _S_STR_LIST,
                 "identifier": _S_NONEMPTY,
-                "truncated_fields": _S_TRUNCATED,
+                "modified_fields": _S_MODIFIED,
                 "extensions": _S_EXTENSIONS,
             },
             required=("name",),
@@ -2166,6 +2186,20 @@ def _validate_v2_object_tree(
                     field_path=path,
                 )
 
+        elif special == "field_modification":
+            if len(obj) == 0:
+                emit(
+                    "schema-violation",
+                    Severity.ERROR,
+                    "FieldModification requires at least one key "
+                    "(truncation, redactions, or extensions).",
+                    line=line,
+                    trajectory_id=tid,
+                    step_id=sid,
+                    action_id=aid,
+                    field_path=path,
+                )
+
         elif special in (
             "content_part_strict",
             "content_part_event",
@@ -2525,6 +2559,17 @@ def _validate_v2_object_tree(
                         field_path=fpath,
                     )
                 else:
+                    if fspec.min_items is not None and len(val) < fspec.min_items:
+                        emit(
+                            "schema-violation",
+                            Severity.ERROR,
+                            f"Array {fpath!r} requires at least {fspec.min_items} item(s).",
+                            line=line,
+                            trajectory_id=tid,
+                            step_id=sid,
+                            action_id=aid,
+                            field_path=fpath,
+                        )
                     item_spec = fspec.item
                     assert item_spec is not None
                     for idx, item in enumerate(val):
@@ -2684,12 +2729,12 @@ def _validate_v2_object_tree(
                                 action_id=aid,
                                 emit=emit,
                             )
-            elif fkind == "truncated_fields":
+            elif fkind == "modified_fields":
                 if val is None:
                     emit(
                         "schema-violation",
                         Severity.ERROR,
-                        f"Explicit null is not allowed for truncated_fields map {fpath!r}.",
+                        f"Explicit null is not allowed for modified_fields map {fpath!r}.",
                         line=line,
                         trajectory_id=tid,
                         step_id=sid,
@@ -2708,34 +2753,34 @@ def _validate_v2_object_tree(
                         field_path=fpath,
                     )
                 else:
-                    for tkey, tinfo in val.items():
-                        tpath = _join_path(fpath, str(tkey))
-                        if tinfo is None:
+                    for mkey, minfo in val.items():
+                        mpath = _join_path(fpath, str(mkey))
+                        if minfo is None:
                             emit(
                                 "schema-violation",
                                 Severity.ERROR,
-                                f"Explicit null is not allowed for TruncationInfo {tpath!r}.",
+                                f"Explicit null is not allowed for FieldModification {mpath!r}.",
                                 line=line,
                                 trajectory_id=tid,
                                 step_id=sid,
                                 action_id=aid,
-                                field_path=tpath,
+                                field_path=mpath,
                             )
-                        elif type(tinfo) is not dict:
+                        elif type(minfo) is not dict:
                             emit(
                                 "schema-violation",
                                 Severity.ERROR,
-                                f"Expected TruncationInfo object at {tpath!r}, got "
-                                f"{type(tinfo).__name__}.",
+                                f"Expected FieldModification object at {mpath!r}, got "
+                                f"{type(minfo).__name__}.",
                                 line=line,
                                 trajectory_id=tid,
                                 step_id=sid,
                                 action_id=aid,
-                                field_path=tpath,
+                                field_path=mpath,
                             )
                         else:
                             next_children.append(
-                                (tinfo, "TruncationInfo", tpath, tid, sid, aid, cdepth)
+                                (minfo, "FieldModification", mpath, tid, sid, aid, cdepth)
                             )
 
         if next_children:

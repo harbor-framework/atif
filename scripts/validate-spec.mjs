@@ -516,6 +516,7 @@ const PROTO_INT32_KEYS = new Set([
   'exit_code',
   'response_status',
   'candidate_count',
+  'count',
 ]);
 
 const PROTO_INT64_KEYS = new Set([

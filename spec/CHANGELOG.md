@@ -37,7 +37,7 @@ See the full [ATIF v2.0 Changelog](./v2.0/CHANGELOG.md) and [v1.x to v2.0 Migrat
 - Unified NDJSON wire format with two document modes (`events` `.atif-e.jsonl` and `trajectories` `.atif.jsonl` / `.atif.tar.zst`) sharing one `AtifRecord` envelope.
 - Explicit DAG branching via `EventBranch` and a deterministic Three-Phase Stream Consolidation Algorithm producing linear `1..N` steps per trajectory.
 - Colocated `Action` model with closed `Action.executor` (`client`, `environment`, `provider`, `external`), multi-environment targeting (`EnvironmentDefinition[]`), and 28 strongly typed `CanonicalAction` overlays.
-- First-class `Step.compaction`, `Step.agent_name`, `Step.citations`, `StepMetrics.duration_ms`, content-addressed blobs & local `truncated_fields`, reverse-DNS `extensions`, and co-maintained Protobuf, BigQuery/DuckDB SQL, and JSON Schema 2020-12 definitions.
+- First-class `Step.compaction`, `Step.agent_name`, `Step.citations`, `StepMetrics.duration_ms`, content-addressed blobs & local `modified_fields` (truncation and redaction), reverse-DNS `extensions`, and co-maintained Protobuf, BigQuery/DuckDB SQL, and JSON Schema 2020-12 definitions.
 
 ### ATIF v1.8 (`2026-08-26`)
 Added `AudioSourceSchema` (`media_type`, `path`, optional `duration_sec`) to `ContentPartSchema` for multimodal audio inputs and tool observations, along with strict `ContentPart` source validation. See [v1.8 Changelog](./v1.8/CHANGELOG.md) ([harbor@74cc6312](https://github.com/harbor-framework/harbor/commit/74cc6312), PR #2605).

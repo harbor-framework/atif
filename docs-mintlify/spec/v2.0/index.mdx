@@ -326,7 +326,7 @@ export interface Trajectory {
 
   tags?: string[];
   notes?: string;
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 ```
@@ -355,7 +355,7 @@ export interface Trajectory {
 | `first_step_id` | `number` | Derived | Starting `step_id` (`1` by default; `K` or `K+1` in Delta Mode; omitted when `step_count == 0`). |
 | `final_metrics` | [`FinalMetrics`](#step-and-final-metrics) | Derived | Rollup across serialized `StepRecord` lines (and tool-internal `Action.metrics`). |
 | `tags`, `notes` | `string[]`, `string` | Optional | Free-form labels and human/harness remarks. |
-| `truncated_fields`, `extensions` | maps | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
+| `modified_fields`, `extensions` | maps | Optional | Local [field modification metadata](#field-modifications) and namespaced [extensions](#extensions-model). |
 
 **`TrajectoryLineageReason` standard values (open vocabulary):**
 
@@ -396,7 +396,7 @@ export interface Step {
   stop_reason?: "completed" | "tools" | "cancelled" | "max_tokens" | "context_limit" | "timed_out" | "errored" | "refused" | string;
 
   metrics?: StepMetrics;
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 ```
@@ -418,7 +418,7 @@ export interface Step {
 | `error` | `ErrorInfo` | Optional | Optional | Structured error (`{ code?, message?, extensions? }`) when the step itself failed (`stop_reason: "errored"`). |
 | `stop_reason` | `string` | Optional | Optional | Open vocabulary: `"completed"`, `"tools"`, `"cancelled"`, `"max_tokens"`, `"context_limit"`, `"timed_out"`, `"errored"`, `"refused"`. |
 | `metrics` | [`StepMetrics`](#step-and-final-metrics) | Optional | Optional | Token, cost, latency, and RL token-ID metrics for this step. |
-| `truncated_fields`, `extensions` | maps | Optional | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
+| `modified_fields`, `extensions` | maps | Optional | Optional | Local [field modification metadata](#field-modifications) and namespaced [extensions](#extensions-model). |
 
 **Copied step accounting:**
 
@@ -441,7 +441,7 @@ export interface ContentPart {
   data?: Record<string, unknown>;
   source?: MediaSource;
   action_id?: string;
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 
@@ -539,7 +539,7 @@ export interface Action {
   metrics?: StepMetrics;
   start_time?: Timestamp;
   end_time?: Timestamp;
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 
@@ -573,7 +573,7 @@ export interface ApprovalInfo {
 | `canonical` | [`CanonicalAction`](/spec/v2.0/references/canonical-actions) | Optional | Optional | Harness-agnostic semantic overlay (see [Canonical Actions Catalog](/spec/v2.0/references/canonical-actions)). |
 | `model`, `metrics` | [`ModelMetadata`](#model-metadata), [`StepMetrics`](#step-and-final-metrics) | Optional | Optional | Populated when the action itself performs an internal LLM call. |
 | `start_time`, `end_time` | `Timestamp` | Optional | Optional / Derived | Action start and end timestamps. |
-| `truncated_fields`, `extensions` | maps | Optional | Optional | Local [truncation metadata](#inline-truncation) and namespaced [extensions](#extensions-model). |
+| `modified_fields`, `extensions` | maps | Optional | Optional | Local [field modification metadata](#field-modifications) and namespaced [extensions](#extensions-model). |
 
 **Action invariants:**
 
@@ -626,14 +626,14 @@ export interface AgentMetadata {
   mcp_servers?: McpServerDefinition[];
   subagents?: SubagentDefinition[];
   tools?: ToolDefinition[];
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 ```
 
 - `name` is required (e.g., `"claude-code"`, `"codex-cli"`, `"terminus-2"`).
 - `role` records the agent's multi-agent role (e.g., `"coordinator"`, `"reviewer"`).
-- `system_instructions` retains an inline preview when truncated (recorded in `AgentMetadata.truncated_fields["system_instructions"]`).
+- `system_instructions` retains an inline preview when truncated or redacted (recorded in `AgentMetadata.modified_fields["system_instructions"]`).
 
 ### Model Metadata
 
@@ -725,7 +725,7 @@ export interface SubagentDefinition {
   system_instructions?: string;
   allowed_tools?: string[];
   identifier?: ArdUrn | string;
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 ```
@@ -877,24 +877,43 @@ export interface GranularTokenUsage {
 
 ---
 
-## Truncation, Blobs, and Archive Packaging
+## Field Modifications, Blobs, and Archive Packaging
 
-### Inline Truncation
+### Field Modifications
 
-An object records truncation of its own fields in `truncated_fields?: Record<string, TruncationInfo>`, keyed by local field path. The mechanism is identical in `"events"` and `"trajectories"` documents.
+An object records truncation, blob offloading, redaction, or custom transformations of its own fields in `modified_fields?: Record<string, FieldModification>`, keyed by local field path. The mechanism is identical in `"events"` and `"trajectories"` documents.
 
 ```ts
+export interface FieldModification {
+  truncation?: TruncationInfo;
+  redactions?: RedactionInfo[];   // minItems: 1 when present
+  extensions?: Extensions;
+}
+
 export interface TruncationInfo {
-  original_bytes?: number;
-  strategy?: "head" | "tail" | "head_tail";
+  original_bytes?: number;                  // integer >= 0
+  strategy?: "head" | "tail" | "head_tail"; // extensible
   blob?: BlobReference;
+  extensions?: Extensions;
+}
+
+export interface RedactionInfo {
+  strategy?: "omitted" | "masked" | "hashed";     // open vocabulary
+  reason?: "pii" | "secret" | "policy" | "other"; // open vocabulary
+  code?: string;                                  // Optional machine-readable rule, detector, or entity code
+  count?: number;                                 // integer >= 1 (redacted spans or removed array elements)
+  extensions?: Extensions;
 }
 ```
 
-1. **Consolidation-time truncation by default**: On local disk, `"events"` producers SHOULD emit untruncated payloads and let Phase 3 truncate after folding. Producers MAY pre-populate `truncated_fields` under transport size caps (Phase 2 preserves pre-truncated parts unfolded).
-2. **Inline preview invariant**: When a field exceeds an inline threshold (recommended default: **16 KiB** for text/JSON, **0 bytes** for binary media), the inline field retains a valid preview of its normal type (a UTF-8 excerpt for string fields or a sampled JSON prefix for `data` / `arguments`). Catalog arrays on `AgentMetadata` (`tools`, `skills`, `subagents`, `mcp_servers`) MAY also be offloaded via `AgentMetadata.truncated_fields` with a `BlobReference`; reducing inline entries to summary stubs containing `name` (and `identifier`, when present) is RECOMMENDED.
-3. **Local field keying (no array-index paths)**: `truncated_fields` lives on the immediate owning object (`AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, `Trajectory`), keyed by local field path (e.g., `"system_instructions"`, `"text"`, `"reasoning.text"`, `"arguments.content"`, `"data.stdout"`).
-4. **Lossy truncation vs. lossless offloading**: `TruncationInfo.blob` points to the full payload when archived (`text/plain` for string targets, `application/json` for structured JSON targets) and is omitted for lossy truncation. Binary media parts use `ContentPart.source` (`MediaSource`) directly.
+1. **Non-empty entries**: Each `FieldModification` value MUST populate at least one key (`truncation`, `redactions`, or `extensions`). When `redactions` is present, it MUST contain at least one `RedactionInfo` entry (`minItems: 1`); each `RedactionInfo` MAY be `{}` when only signaling that redaction occurred, and `count` (when set) MUST be `>= 1`.
+2. **Local field keying (no array-index paths)**: `modified_fields` lives on the immediate owning object (`AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, `Trajectory`), keyed by local field path (e.g., `"system_instructions"`, `"text"`, `"reasoning.text"`, `"arguments.api_key"`, `"data.stdout"`, `"content"`, `"output"`).
+3. **Schema-validity and inline preview invariant**: Owning objects MUST remain schema-valid after truncation or redaction:
+   - **Truncation**: When a field exceeds an inline threshold (recommended default: **16 KiB** for text/JSON, **0 bytes** for binary media), the inline field retains a valid preview of its normal type (a UTF-8 excerpt for string fields or a sampled JSON prefix for `data` / `arguments`). Catalog arrays on `AgentMetadata` (`tools`, `skills`, `subagents`, `mcp_servers`) MAY also be offloaded via `AgentMetadata.modified_fields` with a `BlobReference`; reducing inline entries to summary stubs containing `name` (and `identifier`, when present) is RECOMMENDED.
+   - **Redaction**: For `strategy: "omitted"`, optional fields (`arguments.api_key`, `system_instructions`, `notes`, `reasoning.text`) MAY be omitted directly; required fields (`ContentPart.text`, `ContentPart.data`) MUST retain a valid placeholder (e.g., `""`, `"[REDACTED]"`, `{}`). Stripped media parts or dropped array elements MUST be removed from `Step.content` / `Action.output` and recorded on the owning array key (`Step.modified_fields["content"]` / `Action.modified_fields["output"]`). Provider-opaque reasoning (`{ "reasoning": { "signature": "..." } }` whose `text` was never visible to the harness) does not require `modified_fields["reasoning.text"]`; post-hoc redaction removing visible `reasoning.text` SHOULD record it.
+4. **Redaction precedes blob offloading**: When both `redactions` and `truncation` are present on the same field, redaction MUST be applied before truncation and blob offloading so `truncation.blob` (and `truncation.original_bytes`) refer to post-redaction bytes rather than raw unredacted content.
+5. **Consolidation-time truncation by default**: On local disk, `"events"` producers SHOULD emit untruncated payloads and let Phase 3 truncate after folding. Producers MAY pre-populate `modified_fields` (for pre-truncation under transport size caps or pre-sync redaction); Phase 2 preserves pre-modified `ContentPart`s unfolded.
+6. **Lossy truncation vs. lossless offloading**: `TruncationInfo.blob` points to the full payload when archived (`text/plain` for string targets, `application/json` for structured JSON targets) and is omitted for lossy truncation. Binary media parts use `ContentPart.source` (`MediaSource`) directly.
 
 ### Content-Addressed Blobs
 
@@ -929,7 +948,7 @@ For single-file packaging of a consolidated trajectory document and its offloade
 
 ATIF v2.0 uses a uniform **`namespace` + JSON object** extension model keyed by reverse-DNS domain (e.g., `"com.anthropic.claude-code"`) or RFC 3986 URI across three layers:
 
-1. **Inline `extensions?: Extensions`**: Present on every record payload (`DocumentMeta`, `Session`/`SessionPatch`, `Trajectory`/`TrajectoryPatch`, `Step`, `TrajectoryEvent`) and first-class nested entity (`Principal`, `ErrorInfo`, `ContentPart`, `CompactionInfo`, `Action`, `ApprovalInfo`, `CanonicalAction`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `ModelMetadata`, `ToolDefinition`, `SkillDefinition`, `McpServerDefinition`, `SubagentDefinition`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Citation`). Omitted on the thin `AtifRecord` envelope and small leaf value structs (`DocumentManifest`, `ReasoningContent`, `MediaSource`, `BlobReference`, `TruncationInfo`, `GranularTokenUsage`, `CanonicalMcpProvenance`, and individual `Canonical*` variants).
+1. **Inline `extensions?: Extensions`**: Present on every record payload (`DocumentMeta`, `Session`/`SessionPatch`, `Trajectory`/`TrajectoryPatch`, `Step`, `TrajectoryEvent`) and first-class nested entity (`Principal`, `ErrorInfo`, `FieldModification`, `TruncationInfo`, `RedactionInfo`, `ContentPart`, `CompactionInfo`, `Action`, `ApprovalInfo`, `CanonicalAction`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `ModelMetadata`, `ToolDefinition`, `SkillDefinition`, `McpServerDefinition`, `SubagentDefinition`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Citation`). Omitted on the thin `AtifRecord` envelope and small leaf value structs (`DocumentManifest`, `ReasoningContent`, `MediaSource`, `BlobReference`, `GranularTokenUsage`, `CanonicalMcpProvenance`, and individual `Canonical*` variants).
 2. **Standalone `ExtensionRecord` lines**: Appendable anywhere after line 1 in both `"events"` and `"trajectories"` documents (preserved pass-through by consolidation), carrying `{ namespace, data }` for out-of-band records such as `"com.example.annotation"`.
 3. **Canonical Action extensions (`CanonicalAction.extension`)**: Domain-specific semantic actions using `type: "extension"` and `CanonicalExtension { namespace, data? }` (see [Canonical Actions Catalog](/spec/v2.0/references/canonical-actions#extension)).
 
@@ -991,7 +1010,7 @@ export interface TrajectoryPatch {
   final_metrics?: FinalMetrics;
   tags?: string[];
   notes?: string;
-  truncated_fields?: Record<string, TruncationInfo>;
+  modified_fields?: Record<string, FieldModification>;
   extensions?: Extensions;
 }
 ```
@@ -1078,7 +1097,7 @@ The **Stream Consolidation Algorithm** deterministically transforms an `"events"
 1. **Resolve predecessors and track cursor**:
    - Preserve `extension` records pass-through.
    - Deduplicate repeated `[trajectory_id, event_id]` (and `[session_id, event_id]` for `{ session }`) events.
-   - **Off-`prev` metadata patches (`{ session }`, `{ trajectory }`)**: Accumulate `{ session }` patches per `session_id` and `{ trajectory }` patches per `trajectory_id` outside `prev` using the [Field-Merge Operators](#field-level-merge-and-folding-rules) (so `prev` tracks only `step` and `action` execution events). If `branch` is paired with `session` or `trajectory`, emit a warning and ignore `branch` while keeping the patch. On `{ trajectory }`, metadata/configuration fields (`version`, `title`, `principal`, `agent`, `environments`, `tags`, `notes`, `truncated_fields`, `extensions`) form the shared base metadata inherited by both the trunk and all extracted off-trunk branches (including root branches); lineage (`parent_*`) and outcome (`status`, `error`, `final_metrics`) fields apply strictly to the **trunk** (off-trunk branches derive their own lineage, `status`, and `final_metrics` in Phase 3).
+   - **Off-`prev` metadata patches (`{ session }`, `{ trajectory }`)**: Accumulate `{ session }` patches per `session_id` and `{ trajectory }` patches per `trajectory_id` outside `prev` using the [Field-Merge Operators](#field-level-merge-and-folding-rules) (so `prev` tracks only `step` and `action` execution events). If `branch` is paired with `session` or `trajectory`, emit a warning and ignore `branch` while keeping the patch. On `{ trajectory }`, metadata/configuration fields (`version`, `title`, `principal`, `agent`, `environments`, `tags`, `notes`, `modified_fields`, `extensions`) form the shared base metadata inherited by both the trunk and all extracted off-trunk branches (including root branches); lineage (`parent_*`) and outcome (`status`, `error`, `final_metrics`) fields apply strictly to the **trunk** (off-trunk branches derive their own lineage, `status`, and `final_metrics` in Phase 3).
    - Per `trajectory_id`, track current cursor `head` (initially `null`), predecessor links `prev[event_id]`, displaced tips `(leaf_id, reason?)`, and a trajectory-tree index of the declaring event for each `action_id` (populated from `step.actions[].action_id` and new standalone `{ action }` declarations):
      - **Step event (`step` without `branch`)**: Link `prev[event_id] = head`, advance `head = event_id`, and index any newly declared `step.actions[].action_id` values.
      - **Action event (`action`)**: If `branch` is paired with `action`, emit a warning and ignore `branch`. If `action.action_id` was already declared by an earlier event `decl_id` that is **not** on the active `head`'s predecessor chain (i.e., `decl_id` belongs to a displaced branch), link `prev[event_id]` to the tip of the displaced branch owning `decl_id` and advance that displaced tip without moving trunk `head`. Otherwise (new declaration or update on the active `head`'s chain), link `prev[event_id] = head`, advance `head = event_id`, and record `decl_id = event_id` if `action_id` is new.
@@ -1144,27 +1163,27 @@ Consolidation uses deterministic typed merge operators (never arbitrary recursiv
 - **Scalars, unkeyed arrays, and opaque JSON objects** (`status`, `title`, `tags`, `arguments`, `parameters`, `CanonicalMultiAction.actions`, etc.): Last non-null value replaces the prior value.
 - **Keyed `*Definition[]` catalog arrays** (`AgentMetadata.{skills, mcp_servers, subagents, tools}`, `Trajectory.environments`): Upsert by `name`—when incoming entries specify `name`, field-merge into an existing entry with the same `name` or append if new; when incoming entries omit `name`, replace the array.
 - **Typed sub-structs** (`Session`, `Trajectory`, `Principal`, `ErrorInfo`, `AgentMetadata`, `ModelMetadata`, `EnvironmentDefinition`, `SandboxConfig`, `VcsInfo`, `Action`, `ApprovalInfo`, and a matching-variant `CanonicalAction` sub-struct): Merge present non-null fields (omitted fields stay intact). If an incoming `CanonicalAction` selects a different variant, it replaces the prior variant so at most one semantic variant remains populated.
-- **Keyed maps** (`extensions`, `truncated_fields`): Top-level key replace (`target[key] = incoming[key]`, with no recursive merge inside a namespace object).
+- **Keyed maps** (`extensions`, `modified_fields`): Top-level key replace (`target[key] = incoming[key]`, with no recursive merge inside a namespace or modification object).
 - **Append-only streams** (`Step.content`, `Step.citations`, `Action.output`, `event_ids`): Append in encounter order, applying the `ContentPart` folding rules below.
 
 #### `ContentPart` Folding (`Step.content` and `Action.output`)
 
-1. **Non-folding guard**: A `ContentPart` `P` is **fold-eligible** only when both `P.truncated_fields` and `P.extensions` are unset or empty (`undefined` or `{}`). If either `prev_part` or `next_part` has `truncated_fields` or `extensions` populated, consolidators MUST NOT fold them—append `next_part` as a distinct `ContentPart`.
+1. **Non-folding guard**: A `ContentPart` `P` is **fold-eligible** only when both `P.modified_fields` and `P.extensions` are unset or empty (`undefined` or `{}`). If either `prev_part` or `next_part` has `modified_fields` or `extensions` populated, consolidators MUST NOT fold them—append `next_part` as a distinct `ContentPart`.
 2. **Adjacent `"text"` parts**: When both `prev_part` and `next_part` are fold-eligible `"text"` parts, concatenate in place (`prev_part.text += next_part.text`).
 3. **Adjacent unsigned `"reasoning"` parts**: When both `prev_part` and `next_part` are fold-eligible `"reasoning"` parts, concatenate in place (`prev_part.reasoning.text += next_part.reasoning.text`) if and only if both have `reasoning.text` defined (neither is redacted), neither has `reasoning.signature` set, and `(prev_part.reasoning.summarized ?? false) === (next_part.reasoning.summarized ?? false)`. Any `"reasoning"` part with `signature` set or `text` omitted remains a distinct `ContentPart`.
 4. **All other variants**: `data`, media (`image`, `audio`, `video`, `document`), and `action` parts never fold and remain distinct in encounter order.
 5. **Standalone `{ action }` declarations**: Automatically append `{ type: "action", action_id }` to `Step.content[]` if not already present, and append the event's `event_id` to `Action.event_ids`.
 
-#### In-Place Action Updates, Pre-Truncation, and Metrics Snapshots
+#### In-Place Action Updates, Pre-Modified Fields, and Metrics Snapshots
 
 - **`Action` & `CanonicalAction` updates**: Every declared `Action` stays in `actions_by_id` for the lifetime of the trajectory, so `R2` supports multi-chunk `output` streaming and post-hoc `canonical`, `approval`, or `extensions` enrichments (e.g., `{ shell_command: { exit_code: 0 } }`) even after the action or step has closed. Setting `Action.error` implies sticky `errored = true`.
-- **`truncated_fields` preservation**: Pre-existing `truncated_fields` maps on `AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, and `Trajectory` are preserved untouched through Phase 2 (and prevent folding on `ContentPart`). Phase 3 applies configured inline truncation and optional `BlobReference` extraction only to remaining oversized fields.
+- **`modified_fields` preservation**: Pre-existing `modified_fields` maps on `AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, and `Trajectory` are preserved untouched through Phase 2 (and prevent folding on `ContentPart`). Phase 3 applies configured inline truncation and optional `BlobReference` extraction only to remaining oversized fields (merging `truncation` into any existing `FieldModification` without overwriting pre-existing `redactions` or `extensions`).
 - **`Step.metrics` snapshot replacement**: Within a single `Step`, each non-null scalar token/cost field on an incoming `StepMetrics` replaces the step's prior value for that field. When a step carries `metrics`, copy `event.response_id` into `Step.metrics.response_id` if unset (do not create an empty `metrics` object).
 
 ### Phase 3: Derived Fields, Truncation, and Emission
 
 1. **Populate derived `type` discriminators**: Set `ContentPart.type` (inferring media `type` from `source.media_type` prefix `image/*`, `audio/*`, `video/*`, or `"document"` otherwise) and `CanonicalAction.type` (active variant key, or `"mcp_tool"` when only `canonical.mcp` is populated).
-2. **Apply truncation and blob offloading**: Apply configured inline preview truncation (`16 KiB` recommended default) and optional `BlobReference` extraction to oversized fields not already in `truncated_fields`.
+2. **Apply truncation and blob offloading**: Apply configured inline preview truncation (`16 KiB` recommended default) and optional `BlobReference` extraction to oversized fields not already carrying `modified_fields[key].truncation`, setting `modified_fields[key].truncation` while preserving any existing `redactions` or `extensions` on that key (any configured redaction MUST run before blob offloading).
 3. **Resolve lineage indices**: Compute `parent_step_id`, `ancestor_trajectory_ids`, `child_trajectory_ids`, and `trajectory_depth` using an inverted index mapping `Step.event_ids`, `Action.event_ids`, and `Action.action_id` to `step.step_id` (for a non-step `parent_event_id`, `parent_step_id` falls back to the last parent step opened before it).
 4. **Number steps and trim Delta prefixes**: Number `Step.step_id` `1..N` in fold order. For Delta branches (`parent_steps_excluded: true`), drop unchanged leading prefix steps `1..p` and set `first_step_id` to the first remaining `step_id` (omitted when `step_count == 0`).
 5. **Resolve compaction step ranges**: Resolve `CompactionInfo.step_id_start` and `step_id_end` from `event_id_start`/`event_id_end` (pre-Step-1 header events, including `{ trajectory }` patches emitted before Step 1, resolve to `1`).

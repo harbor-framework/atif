@@ -33,6 +33,8 @@ from atif.v2.primitives import (
     Modality,
     OutputContentPartType,
     ReasoningEffort,
+    RedactionReason,
+    RedactionStrategy,
     Role,
     Sha256Urn,
     StepSource,
@@ -82,9 +84,28 @@ class TruncationInfo(WireModel):
     original_bytes: WireInt | None = None
     strategy: Annotated[TruncationStrategy | None, Role.METADATA] = None
     blob: BlobReference | None = None
+    extensions: Extensions | None = None
 
 
-TruncatedFieldsMap = dict[str, TruncationInfo]
+class RedactionInfo(WireModel):
+    """Single redaction intervention recorded for a field."""
+
+    strategy: Annotated[RedactionStrategy | None, Role.METADATA] = None
+    reason: Annotated[RedactionReason | None, Role.METADATA] = None
+    code: Annotated[str | None, Role.METADATA] = None
+    count: WireInt | None = None
+    extensions: Extensions | None = None
+
+
+class FieldModification(WireModel):
+    """Local modification metadata (truncation, redactions, extensions) for a single field."""
+
+    truncation: TruncationInfo | None = None
+    redactions: list[RedactionInfo] | None = None
+    extensions: Extensions | None = None
+
+
+ModifiedFieldsMap = dict[str, FieldModification]
 
 
 class MediaSource(BlobReference):
@@ -115,7 +136,7 @@ class _ContentPartTailMixin(WireModel):
     data: JsonObject | None = None
     source: MediaSource | None = None
     action_id: Annotated[str | None, Role.IDENTITY] = None
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -140,7 +161,7 @@ class _OutputContentPartTailMixin(WireModel):
     reasoning: ReasoningContent | None = None
     data: JsonObject | None = None
     source: MediaSource | None = None
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -279,7 +300,7 @@ class SubagentDefinition(WireModel):
     system_instructions: Annotated[str | None, Role.CONTENT] = None
     allowed_tools: Annotated[list[str], Role.METADATA] = Field(default_factory=list)
     identifier: Annotated[ArdUrn | None, Role.IDENTITY] = None
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -316,7 +337,7 @@ class _AgentMetadataTailMixin(WireModel):
     mcp_servers: list[McpServerDefinition] = Field(default_factory=list)
     subagents: list[SubagentDefinition] = Field(default_factory=list)
     tools: list[ToolDefinition] = Field(default_factory=list)
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -503,7 +524,7 @@ class _TrajectoryTailMixin(WireModel):
     final_metrics: FinalMetrics | None = None
     tags: Annotated[list[str], Role.METADATA] = Field(default_factory=list)
     notes: Annotated[str | None, Role.CONTENT] = None
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -605,7 +626,7 @@ class _ActionTailMixin(WireModel):
     metrics: StepMetrics | None = None
     start_time: Annotated[Timestamp | None, Role.METADATA] = None
     end_time: Annotated[Timestamp | None, Role.METADATA] = None
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -680,7 +701,7 @@ class _StepTailMixin(WireModel):
     error: ErrorInfo | None = None
     stop_reason: Annotated[StopReason | None, Role.METADATA] = None
     metrics: StepMetrics | None = None
-    truncated_fields: TruncatedFieldsMap | None = None
+    modified_fields: ModifiedFieldsMap | None = None
     extensions: Extensions | None = None
 
 
@@ -764,16 +785,19 @@ __all__ = [
     "ErrorInfo",
     "EventBranch",
     "ExtensionPayload",
+    "FieldModification",
     "FinalMetrics",
     "GranularTokenUsage",
     "ManifestTrajectory",
     "McpServerDefinition",
     "MediaSource",
     "ModelMetadata",
+    "ModifiedFieldsMap",
     "OutputContentPart",
     "OutputContentPartEvent",
     "Principal",
     "ReasoningContent",
+    "RedactionInfo",
     "SandboxConfig",
     "SandboxMetadata",
     "Session",
@@ -787,7 +811,6 @@ __all__ = [
     "Trajectory",
     "TrajectoryEvent",
     "TrajectoryPatch",
-    "TruncatedFieldsMap",
     "TruncationInfo",
     "VcsInfo",
     "VcsMetadata",

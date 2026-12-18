@@ -1,6 +1,6 @@
 # `compaction-and-folding` Derivation Notes
 
-Verifies `ContentPart` folding, all non-folding guards (`signature`, redacted omitted `text`, `truncated_fields`, `extensions`), `R3` consecutive `system` compaction boundary + summary coalescing, and header-event (`ev-0`) resolution to `step_id_start: 1`.
+Verifies `ContentPart` folding, all non-folding guards (`signature`, redacted omitted `text`, `modified_fields`, `extensions`), `R3` consecutive `system` compaction boundary + summary coalescing, and header-event (`ev-0`) resolution to `step_id_start: 1`.
 
 | Event | Payload Summary | Phase 1–3 Outcome |
 | :--- | :--- | :--- |

@@ -61,6 +61,7 @@ from atif.v2 import (
     EventRecord,
     ExtensionPayload,
     ExtensionRecord,
+    FieldModification,
     FinalMetrics,
     GranularTokenUsage,
     HarborV1CompatExtension,
@@ -75,6 +76,7 @@ from atif.v2 import (
     OutputContentPartEvent,
     Principal,
     ReasoningContent,
+    RedactionInfo,
     Role,
     SandboxConfig,
     Session,
@@ -107,7 +109,7 @@ CONFORMANCE_DIR = REPO_ROOT / "conformance"
 # Map every structured object `$def` across all three v2.0 JSON Schemas to its Pydantic model.
 # Map-typed / union-only `$defs` without fixed `properties` are listed in `_NON_STRUCT_DEFS`.
 _NON_STRUCT_DEFS: dict[str, set[str]] = {
-    "common-defs.schema.json": {"JsonObject", "Extensions", "TruncatedFieldsMap"},
+    "common-defs.schema.json": {"JsonObject", "Extensions", "ModifiedFieldsMap"},
     "canonical-actions.schema.json": {"CanonicalVariantUnion"},
     "atif-record.schema.json": set(),
 }
@@ -117,6 +119,8 @@ _SCHEMA_DEF_TO_MODEL: dict[str, dict[str, type[BaseModel]]] = {
         "Principal": Principal,
         "ErrorInfo": ErrorInfo,
         "BlobReference": BlobReference,
+        "FieldModification": FieldModification,
+        "RedactionInfo": RedactionInfo,
         "TruncationInfo": TruncationInfo,
         "MediaSource": MediaSource,
         "ReasoningContent": ReasoningContent,
@@ -332,7 +336,7 @@ def test_structural_field_parity_across_all_v2_json_schemas() -> None:
         "data",
         "source",
         "action_id",
-        "truncated_fields",
+        "modified_fields",
         "extensions",
     ]
     assert list(ContentPartEvent.model_fields) == list(ContentPart.model_fields)
