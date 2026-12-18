@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import io
+import json
 import os
+import secrets
 import tempfile
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -51,8 +53,10 @@ from atif.adapters.protocol import (
     StoreSession,
     StreamSource,
     adapter_accepts_format,
+    adapter_allow_empty_output,
     adapter_emits_format,
     adapter_export_versions,
+    adapter_runtime_id,
     get_adapter_info,
     has_step_or_action_events,
 )
@@ -63,16 +67,13 @@ from atif.adapters.registry import (
     _stream_filename,
 )
 from atif.adapters.streams import (
+    ContentSniffingBinaryIO,
     PrefixedBinaryIO,
     TrackingBinaryIO,
     strip_canonical_from_event,
 )
-from atif.errors import (
-    AmbiguousAdapterError,
-    AtifDecodeError,
-    UnsupportedFormatError,
-)
-from atif.findings import Finding
+from atif.errors import AmbiguousAdapterError, UnsupportedFormatError
+from atif.findings import Finding, Severity
 
 if TYPE_CHECKING:
     from atif.normalization import ActionNormalizer
@@ -88,53 +89,16 @@ def _emit_findings(
         on_finding(item)
 
 
-def _provenance_extensions(adapter: Any) -> dict[str, dict[str, str]]:
-    info = get_adapter_info(adapter)
+def _provenance_extensions(
+    adapter: Any, *, registry: AdapterRegistry | None = None
+) -> dict[str, dict[str, str]]:
+    info = registry.info_for(adapter) if registry is not None else get_adapter_info(adapter)
     return {
         ADAPTER_EXTENSION_NAMESPACE: {
             "name": info.format,
             "version": info.version,
         }
     }
-
-
-def _detect_atif_header(sample: bytes) -> FormatSpec | None:
-    """Detect explicit (non-headerless) ATIF v1.x / v2.0 documents from ``sample`` bytes."""
-    import atif
-
-    if not sample.strip():
-        return None
-    try:
-        detected = atif.detect_format(io.BytesIO(sample))
-    except (AtifDecodeError, UnsupportedFormatError, ValueError):
-        return None
-    if detected.headerless:
-        return None
-    if detected.kind == "v2_trajectories":
-        return FormatSpec("atif", "2.0")
-    if detected.kind == "v2_events":
-        return FormatSpec("atif-e", "2.0")
-    if detected.kind == "v1_trajectory":
-        ver = "1.8"
-        if detected.schema_version and detected.schema_version.startswith("ATIF-v"):
-            ver = detected.schema_version[len("ATIF-v") :]
-        return FormatSpec("atif", ver)
-    return None
-
-
-def _detect_source_spec_bytes(
-    registry: AdapterRegistry,
-    sample: bytes,
-    *,
-    filename: str | None = None,
-) -> FormatSpec | None:
-    atif_spec = _detect_atif_header(sample)
-    if atif_spec is not None:
-        return atif_spec
-    detected_fmt = registry.detect_bytes(sample, filename=filename)
-    if detected_fmt is not None:
-        return FormatSpec(detected_fmt, None)
-    return None
 
 
 def _count_doc_records(doc: AtifTrajectoriesDocument) -> int:
@@ -188,6 +152,20 @@ def _resolve_explicit_source(
     )
 
 
+def _create_umask_temp_file(directory: Path) -> Path:
+    """Create a unique temp file in ``directory`` respecting the process ``umask``."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    for _ in range(32):
+        candidate = directory / f".atif-tmp-{secrets.token_hex(8)}"
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise OSError(f"Failed to create unique temporary file in {directory}")
+
+
 def _atomic_file_write(
     destination: Path,
     write_fn: Callable[[Path], ConvertResult],
@@ -195,9 +173,7 @@ def _atomic_file_write(
     if destination.exists() and destination.is_dir():
         raise ValueError(f"Destination path must be a file, not a directory: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".atif-tmp-", dir=str(destination.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    tmp_path = _create_umask_temp_file(destination.parent)
     try:
         result = write_fn(tmp_path)
         os.replace(tmp_path, destination)
@@ -206,6 +182,16 @@ def _atomic_file_write(
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def atomic_write_bytes(destination: Path, data: bytes) -> None:
+    """Atomically write ``data`` to ``destination`` respecting the process ``umask``."""
+
+    def _write(tmp_path: Path) -> ConvertResult:
+        tmp_path.write_bytes(data)
+        return ConvertResult()
+
+    _atomic_file_write(destination, _write)
 
 
 def _check_not_same_path(src: Path, dst: Path) -> None:
@@ -218,16 +204,41 @@ def _check_not_same_path(src: Path, dst: Path) -> None:
 def _parse_emitted_atif_events(
     raw_bytes: bytes,
     *,
-    findings_out: list[Finding],
+    findings_out: list[Finding] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Read an ATIF-E NDJSON byte buffer into ``(meta_extensions, event_records)``."""
-    import atif
-
+    """Read an ATIF-E NDJSON byte buffer into ``(meta_extensions, event_records)`` (zero-dep)."""
     meta_ext: dict[str, dict[str, Any]] = {}
     events: list[dict[str, Any]] = []
     if not raw_bytes.strip():
         return meta_ext, events
-    for rec in atif.iter_raw_records(io.BytesIO(raw_bytes), on_finding=findings_out.append):
+    for lineno, raw_line in enumerate(raw_bytes.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if findings_out is not None:
+                findings_out.append(
+                    Finding(
+                        rule_id="adapter-invalid-event-json",
+                        severity=Severity.ERROR,
+                        message=f"Invalid JSON in emitted ATIF-E stream: {exc}",
+                        line=lineno,
+                    )
+                )
+            continue
+        if not isinstance(rec, dict):
+            if findings_out is not None:
+                findings_out.append(
+                    Finding(
+                        rule_id="adapter-invalid-event-json",
+                        severity=Severity.ERROR,
+                        message="Emitted ATIF-E record must be a JSON object.",
+                        line=lineno,
+                    )
+                )
+            continue
         if rec.get("type") == "meta":
             meta = rec.get("meta")
             if isinstance(meta, Mapping):
@@ -245,75 +256,105 @@ def _ensure_nonempty_events_content(
     events: Sequence[Mapping[str, Any]],
     *,
     saw_nonempty_input: bool,
-    adapter_name: str,
+    adapter: Any,
 ) -> None:
-    if saw_nonempty_input and not has_step_or_action_events(events):
+    if (
+        saw_nonempty_input
+        and not adapter_allow_empty_output(adapter)
+        and not has_step_or_action_events(events)
+    ):
+        fmt = get_adapter_info(adapter).format
         raise UnsupportedFormatError(
-            f"Adapter {adapter_name!r} produced no step or action events from non-empty input."
+            f"Adapter {fmt!r} produced no step or action events from non-empty input."
         )
 
 
-def _import_native_to_atif_e_stream(
+def _import_native_to_atif_stream(
     importer: Importer | PathImporter,
     source: BinaryIO,
     destination: BinaryIO,
     *,
     options: ConvertOptions,
+    registry: AdapterRegistry | None = None,
     initial_nonempty: bool = False,
     source_path: Path | None = None,
+    sniff_content: bool = True,
 ) -> ConvertResult:
-    """Run ``importer`` to write ``atif-e@2.0`` (or ``atif@2.0``) NDJSON into ``destination``."""
-    info = get_adapter_info(importer)
+    """Run ``importer`` streaming directly to ``destination`` without full-output buffering.
+
+    Prefers :meth:`PathImporter.import_path` when ``source_path`` is already on disk (required
+    for directory inputs and zero-GIL native file I/O). When ``sniff_content=True``, wraps
+    ``destination`` in :class:`ContentSniffingBinaryIO` so bytes flow straight through while
+    validating that at least one step/action record is emitted on non-empty input.
+    """
+    info = registry.info_for(importer) if registry is not None else get_adapter_info(importer)
     emits = adapter_emits_format(importer)
+    allow_empty = adapter_allow_empty_output(importer)
+    rt_id = adapter_runtime_id(info)
 
-    if isinstance(importer, Importer):
-        tracker = TrackingBinaryIO(source, initial_nonempty=initial_nonempty)
-        buf = io.BytesIO()
-        res = importer.import_stream(cast(BinaryIO, tracker), buf, options=options)
-        raw = buf.getvalue()
-        if tracker.saw_nonwhitespace and not raw.strip():
+    # Prefer PathImporter when we have a real on-disk source (especially directories), or when
+    # the adapter only implements PathImporter.
+    use_path_importer = isinstance(importer, PathImporter) and (
+        (source_path is not None and (source_path.is_dir() or not isinstance(importer, Importer)))
+        or not isinstance(importer, Importer)
+    )
+    if use_path_importer:
+        assert isinstance(importer, PathImporter)
+        with tempfile.TemporaryDirectory(prefix="atif-path-imp-") as tmpdir:
+            tmp_dir = Path(tmpdir)
+            if source_path is not None:
+                in_path = source_path
+                saw_nonempty = True if source_path.is_dir() else source_path.stat().st_size > 0
+            else:
+                raw_in = source.read()
+                saw_nonempty = bool(raw_in.strip())
+                in_path = tmp_dir / (
+                    Path(options.filename).name if options.filename else "input.bin"
+                )
+                in_path.write_bytes(raw_in)
+            out_path = tmp_dir / "output.jsonl"
+            res = importer.import_path(in_path, out_path, options=options)
+            raw = out_path.read_bytes() if out_path.exists() else b""
+            if sniff_content and saw_nonempty and not allow_empty:
+                sniffer = ContentSniffingBinaryIO(destination, emits_format=emits)
+                sniffer.write(raw)
+                sniffer.finalize()
+                if not sniffer.saw_content:
+                    raise UnsupportedFormatError(
+                        f"Adapter {info.format!r} produced no step or action events from "
+                        "non-empty input."
+                    )
+            else:
+                destination.write(raw)
+            return ConvertResult(
+                records_written=res.records_written,
+                findings=res.findings,
+                from_format=res.from_format or info.format,
+                to_format=emits,
+                adapter_ids=res.adapter_ids or (rt_id,),
+            )
+
+    assert isinstance(importer, Importer)
+    tracker = TrackingBinaryIO(source, initial_nonempty=initial_nonempty)
+    if sniff_content and not allow_empty:
+        sniffer = ContentSniffingBinaryIO(destination, emits_format=emits)
+        res = importer.import_stream(
+            cast(BinaryIO, tracker), cast(BinaryIO, sniffer), options=options
+        )
+        sniffer.finalize()
+        if tracker.saw_nonwhitespace and not sniffer.saw_content:
             raise UnsupportedFormatError(
                 f"Adapter {info.format!r} produced no step or action events from non-empty input."
             )
-        if tracker.saw_nonwhitespace and emits == ATIF_V2_EVENTS_FORMAT:
-            parse_findings: list[Finding] = []
-            _, evs = _parse_emitted_atif_events(raw, findings_out=parse_findings)
-            _ensure_nonempty_events_content(evs, saw_nonempty_input=True, adapter_name=info.format)
-        destination.write(raw)
-        return ConvertResult(
-            records_written=res.records_written,
-            findings=res.findings,
-            from_format=res.from_format or info.format,
-            to_format=emits,
-            adapter_ids=res.adapter_ids or (info.format,),
-        )
-
-    # PathImporter-only adapter: spool stream if no source_path exists, run import_path().
-    with tempfile.TemporaryDirectory(prefix="atif-path-imp-") as tmpdir:
-        tmp_dir = Path(tmpdir)
-        if source_path is not None:
-            in_path = source_path
-            saw_nonempty = source_path.stat().st_size > 0
-        else:
-            raw_in = source.read()
-            saw_nonempty = bool(raw_in.strip())
-            in_path = tmp_dir / (Path(options.filename).name if options.filename else "input.bin")
-            in_path.write_bytes(raw_in)
-        out_path = tmp_dir / "output.jsonl"
-        res = importer.import_path(in_path, out_path, options=options)
-        raw = out_path.read_bytes() if out_path.exists() else b""
-        if saw_nonempty and not raw.strip():
-            raise UnsupportedFormatError(
-                f"Adapter {info.format!r} produced no step or action events from non-empty input."
-            )
-        destination.write(raw)
-        return ConvertResult(
-            records_written=res.records_written,
-            findings=res.findings,
-            from_format=res.from_format or info.format,
-            to_format=emits,
-            adapter_ids=res.adapter_ids or (info.format,),
-        )
+    else:
+        res = importer.import_stream(cast(BinaryIO, tracker), destination, options=options)
+    return ConvertResult(
+        records_written=res.records_written,
+        findings=res.findings,
+        from_format=res.from_format or info.format,
+        to_format=emits,
+        adapter_ids=res.adapter_ids or (rt_id,),
+    )
 
 
 def _consolidate_to_document(
@@ -344,6 +385,7 @@ def _load_source_to_v2_doc(
     options: ConvertOptions,
     self_contained: bool,
     normalizer: ActionNormalizer | None,
+    registry: AdapterRegistry | None = None,
     initial_nonempty: bool = False,
     source_path: Path | None = None,
 ) -> tuple[AtifTrajectoriesDocument, list[Finding], tuple[str, ...]]:
@@ -382,7 +424,8 @@ def _load_source_to_v2_doc(
         return doc, findings, ("atif-v1",)
 
     assert importer is not None
-    info = get_adapter_info(importer)
+    info = registry.info_for(importer) if registry is not None else get_adapter_info(importer)
+    rt_id = adapter_runtime_id(info)
     eff_opts = (
         replace(options, normalize=False)
         if normalizer is not None and options.normalize
@@ -390,11 +433,13 @@ def _load_source_to_v2_doc(
     )
     emits = adapter_emits_format(importer)
 
-    # Fast path for adapters whose iter_events() is identical to import_stream() (no findings lost).
+    # Fast path for adapters whose iter_events() is lossless (no findings dropped) and
+    # source is not a directory requiring PathImporter.
     if (
         isinstance(importer, EventIteratorAdapter)
         and getattr(importer, "_fast_iter_events", False)
         and emits == ATIF_V2_EVENTS_FORMAT
+        and not (source_path is not None and source_path.is_dir())
     ):
         tracker = TrackingBinaryIO(stream, initial_nonempty=initial_nonempty)
         raw_iter = importer.iter_events(cast(BinaryIO, tracker), options=eff_opts)
@@ -403,39 +448,51 @@ def _load_source_to_v2_doc(
         )
         events = [rec if eff_opts.normalize else strip_canonical_from_event(rec) for rec in hinted]
         _ensure_nonempty_events_content(
-            events, saw_nonempty_input=tracker.saw_nonwhitespace, adapter_name=info.format
+            events, saw_nonempty_input=tracker.saw_nonwhitespace, adapter=importer
         )
         doc = _consolidate_to_document(
             events,
-            meta_extensions=_provenance_extensions(importer),
+            meta_extensions=_provenance_extensions(importer, registry=registry),
             self_contained=self_contained,
             normalizer=normalizer,
         )
-        return doc, findings, (info.format,)
+        return doc, findings, (rt_id,)
 
-    # Stream / PathImporter path (works for Rust/PyO3 & third-party BinaryIO-only adapters).
+    # Stream / PathImporter path: single pass into BytesIO, parsed ONCE (preserving parse findings).
     buf = io.BytesIO()
-    imp_res = _import_native_to_atif_e_stream(
+    tracker_in = TrackingBinaryIO(stream, initial_nonempty=initial_nonempty)
+    imp_res = _import_native_to_atif_stream(
         importer,
-        stream,
+        cast(BinaryIO, tracker_in),
         buf,
         options=eff_opts,
+        registry=registry,
         initial_nonempty=initial_nonempty,
         source_path=source_path,
+        sniff_content=False,
     )
     findings.extend(imp_res.findings)
     raw_atif = buf.getvalue()
+    saw_nonempty = tracker_in.saw_nonwhitespace or (
+        source_path is not None
+        and (source_path.is_dir() or (source_path.exists() and source_path.stat().st_size > 0))
+    )
 
     if emits == ATIF_V2_FORMAT:
+        if saw_nonempty and not raw_atif.strip() and not adapter_allow_empty_output(importer):
+            raise UnsupportedFormatError(
+                f"Adapter {info.format!r} produced no step or action events from non-empty input."
+            )
         doc = atif.load_trajectories(io.BytesIO(raw_atif), on_finding=findings.append)
         if normalizer is not None:
             from atif.normalization import normalize_document_actions
 
             doc = normalize_document_actions(doc, normalizer, overwrite=True)
-        return doc, findings, imp_res.adapter_ids or (info.format,)
+        return doc, findings, imp_res.adapter_ids or (rt_id,)
 
     meta_ext, events = _parse_emitted_atif_events(raw_atif, findings_out=findings)
-    for ns, payload in _provenance_extensions(importer).items():
+    _ensure_nonempty_events_content(events, saw_nonempty_input=saw_nonempty, adapter=importer)
+    for ns, payload in _provenance_extensions(importer, registry=registry).items():
         meta_ext.setdefault(ns, payload)
     doc = _consolidate_to_document(
         events,
@@ -443,7 +500,7 @@ def _load_source_to_v2_doc(
         self_contained=self_contained,
         normalizer=normalizer,
     )
-    return doc, findings, imp_res.adapter_ids or (info.format,)
+    return doc, findings, imp_res.adapter_ids or (rt_id,)
 
 
 def _export_from_v2_bytes(
@@ -454,6 +511,7 @@ def _export_from_v2_bytes(
     destination: BinaryIO,
     *,
     options: ConvertOptions,
+    registry: AdapterRegistry | None = None,
     doc: AtifTrajectoriesDocument | None = None,
 ) -> ConvertResult:
     """Export ATIF v2.0 trajectories bytes (or loaded doc) into ``target_spec``."""
@@ -488,7 +546,8 @@ def _export_from_v2_bytes(
         )
 
     assert exporter is not None
-    info = get_adapter_info(exporter)
+    info = registry.info_for(exporter) if registry is not None else get_adapter_info(exporter)
+    rt_id = adapter_runtime_id(info)
     if isinstance(exporter, Exporter):
         exp_res = exporter.export_stream(
             io.BytesIO(v2_bytes),
@@ -500,7 +559,7 @@ def _export_from_v2_bytes(
             records_written=exp_res.records_written,
             findings=exp_res.findings,
             to_format=str(target_spec),
-            adapter_ids=exp_res.adapter_ids or (info.format,),
+            adapter_ids=exp_res.adapter_ids or (rt_id,),
         )
 
     with tempfile.TemporaryDirectory(prefix="atif-path-exp-") as tmpdir:
@@ -517,7 +576,7 @@ def _export_from_v2_bytes(
             records_written=exp_res.records_written,
             findings=exp_res.findings,
             to_format=str(target_spec),
-            adapter_ids=exp_res.adapter_ids or (info.format,),
+            adapter_ids=exp_res.adapter_ids or (rt_id,),
         )
 
 
@@ -544,7 +603,7 @@ def _resolve_stream_source(
         replayed = cast(BinaryIO, PrefixedBinaryIO(sample, source))
 
     initial_nonempty = bool(sample.strip())
-    detected = _detect_source_spec_bytes(registry, sample, filename=filename)
+    detected = registry.detect_source_bytes(sample, filename=filename)
     if detected is None:
         target = f" for {filename}" if filename else ""
         raise UnsupportedFormatError(
@@ -576,11 +635,18 @@ def run_convert_stream(
     eff_opts = opts if opts.filename == eff_name else replace(opts, filename=eff_name)
 
     target_spec, exporter, target_ver = _resolve_target(registry, to_format)
+    if target_spec.is_atif_v2_events and normalizer is not None:
+        raise ValueError(
+            f"normalizer= requires consolidated trajectories ({ATIF_V2_FORMAT}) and cannot be "
+            f"used with to_format={ATIF_V2_EVENTS_FORMAT!r}; use ConvertOptions(normalize=False) "
+            "to disable built-in canonical action enrichment."
+        )
+
     source_spec, importer, stream, initial_nonempty = _resolve_stream_source(
         registry, source, from_format=from_format, filename=eff_name
     )
 
-    # Zero-dependency fast path 1: native -> atif-e@2.0 (when importer emits atif-e@2.0).
+    # Zero-dependency fast path 1: native -> atif-e@2.0 (true streaming, zero output buffering).
     if target_spec.is_atif_v2_events:
         if source_spec.is_atif_v2_events:
             raw = stream.read()
@@ -601,13 +667,15 @@ def run_convert_stream(
                 f"Adapter {get_adapter_info(importer).format!r} emits {ATIF_V2_FORMAT}, "
                 f"not {ATIF_V2_EVENTS_FORMAT}."
             )
-        res = _import_native_to_atif_e_stream(
+        res = _import_native_to_atif_stream(
             importer,
             stream,
             destination,
             options=eff_opts,
+            registry=registry,
             initial_nonempty=initial_nonempty,
             source_path=source_path,
+            sniff_content=True,
         )
         return ConvertResult(
             records_written=res.records_written,
@@ -617,12 +685,19 @@ def run_convert_stream(
             adapter_ids=res.adapter_ids,
         )
 
-    # Zero-dep fast path 2: atif@2.0 -> native Exporter (or atif-e@2.0 -> accepts atif-e@2.0).
-    if exporter is not None and (
-        (source_spec.is_atif_v2_trajectories and adapter_accepts_format(exporter) == ATIF_V2_FORMAT)
-        or (
-            source_spec.is_atif_v2_events
-            and adapter_accepts_format(exporter) == ATIF_V2_EVENTS_FORMAT
+    # Zero-dep fast path 2: atif@2.0 -> native Exporter (bypassed when normalizer is provided).
+    if (
+        exporter is not None
+        and normalizer is None
+        and (
+            (
+                source_spec.is_atif_v2_trajectories
+                and adapter_accepts_format(exporter) == ATIF_V2_FORMAT
+            )
+            or (
+                source_spec.is_atif_v2_events
+                and adapter_accepts_format(exporter) == ATIF_V2_EVENTS_FORMAT
+            )
         )
     ):
         raw_atif = stream.read()
@@ -633,6 +708,7 @@ def run_convert_stream(
             raw_atif,
             destination,
             options=eff_opts,
+            registry=registry,
         )
         return ConvertResult(
             records_written=exp_res.records_written,
@@ -642,7 +718,7 @@ def run_convert_stream(
             adapter_ids=exp_res.adapter_ids,
         )
 
-    # Zero-dependency fast path 3: atif@2.0 -> atif@2.0 identity copy when no normalizer requested.
+    # Zero-dep fast path 3: atif@2.0 -> atif@2.0 identity copy when no normalizer requested.
     if (
         source_spec.is_atif_v2_trajectories
         and target_spec.is_atif_v2_trajectories
@@ -656,7 +732,7 @@ def run_convert_stream(
             to_format=ATIF_V2_FORMAT,
         )
 
-    # Special case: native A -> native B where B accepts raw atif-e@2.0 directly!
+    # Special case: native A -> native B where B accepts raw atif-e@2.0 directly.
     if (
         exporter is not None
         and importer is not None
@@ -665,13 +741,15 @@ def run_convert_stream(
         and normalizer is None
     ):
         mid = io.BytesIO()
-        hop1 = _import_native_to_atif_e_stream(
+        hop1 = _import_native_to_atif_stream(
             importer,
             stream,
             mid,
             options=eff_opts,
+            registry=registry,
             initial_nonempty=initial_nonempty,
             source_path=source_path,
+            sniff_content=True,
         )
         hop2 = _export_from_v2_bytes(
             target_spec,
@@ -680,6 +758,7 @@ def run_convert_stream(
             mid.getvalue(),
             destination,
             options=eff_opts,
+            registry=registry,
         )
         return ConvertResult(
             records_written=hop2.records_written,
@@ -697,6 +776,7 @@ def run_convert_stream(
         options=eff_opts,
         self_contained=self_contained,
         normalizer=normalizer,
+        registry=registry,
         initial_nonempty=initial_nonempty,
         source_path=source_path,
     )
@@ -708,6 +788,7 @@ def run_convert_stream(
         v2_bytes,
         destination,
         options=eff_opts,
+        registry=registry,
         doc=doc,
     )
     return ConvertResult(
@@ -741,7 +822,13 @@ def run_convert_file(
     eff_opts = opts if opts.filename is not None else replace(opts, filename=str(src_path))
     target_spec, exporter, target_ver = _resolve_target(registry, to_format)
 
-    # Fast path A: PathImporter direct write when target matches adapter's emits_format.
+    if target_spec.is_atif_v2_events and normalizer is not None:
+        raise ValueError(
+            f"normalizer= requires consolidated trajectories ({ATIF_V2_FORMAT}) and cannot be "
+            f"used with to_format={ATIF_V2_EVENTS_FORMAT!r}; use ConvertOptions(normalize=False) "
+            "to disable built-in canonical action enrichment."
+        )
+
     if from_format is not None:
         source_spec, importer = _resolve_explicit_source(registry, from_format)
     else:
@@ -749,9 +836,7 @@ def run_convert_file(
             raise UnsupportedFormatError(
                 f"Cannot auto-detect format for directory {src_path}; pass from_format=<name>."
             )
-        with src_path.open("rb") as fh:
-            sample = _read_detect_sample_from_binary(fh, filename=str(src_path), restore_pos=False)
-        detected = _detect_source_spec_bytes(registry, sample, filename=str(src_path))
+        detected = registry.detect_source(src_path)
         if detected is None:
             raise UnsupportedFormatError(
                 f"Could not auto-detect format for {src_path}; pass from_format=<name> explicitly."
@@ -759,6 +844,7 @@ def run_convert_file(
         source_spec = detected
         importer = None if detected.is_atif else registry.get_importer(str(detected))
 
+    # Fast path A: PathImporter direct write when target matches adapter's emits_format.
     if (
         importer is not None
         and isinstance(importer, PathImporter)
@@ -766,7 +852,8 @@ def run_convert_file(
         and normalizer is None
         and not self_contained
     ):
-        info = get_adapter_info(importer)
+        info = registry.info_for(importer)
+        rt_id = adapter_runtime_id(info)
 
         def _write_via_path_importer(tmp_path: Path) -> ConvertResult:
             res = importer.import_path(src_path, tmp_path, options=eff_opts)
@@ -775,15 +862,16 @@ def run_convert_file(
                 findings=res.findings,
                 from_format=str(source_spec),
                 to_format=str(target_spec),
-                adapter_ids=res.adapter_ids or (info.format,),
+                adapter_ids=res.adapter_ids or (rt_id,),
             )
 
         return _atomic_file_write(dst_path, _write_via_path_importer)
 
-    # Fast path B: PathExporter direct write when source is already matching ATIF v2 format.
+    # Fast path B: PathExporter direct write when source matches and no normalizer requested.
     if (
         exporter is not None
         and isinstance(exporter, PathExporter)
+        and normalizer is None
         and (
             (
                 source_spec.is_atif_v2_trajectories
@@ -795,7 +883,8 @@ def run_convert_file(
             )
         )
     ):
-        info = get_adapter_info(exporter)
+        info = registry.info_for(exporter)
+        rt_id = adapter_runtime_id(info)
 
         def _write_via_path_exporter(tmp_path: Path) -> ConvertResult:
             res = exporter.export_path(
@@ -806,7 +895,7 @@ def run_convert_file(
                 findings=res.findings,
                 from_format=str(source_spec),
                 to_format=str(target_spec),
-                adapter_ids=res.adapter_ids or (info.format,),
+                adapter_ids=res.adapter_ids or (rt_id,),
             )
 
         return _atomic_file_write(dst_path, _write_via_path_exporter)
@@ -919,6 +1008,7 @@ def run_load(
             options=eff_opts,
             self_contained=self_contained,
             normalizer=normalizer,
+            registry=registry,
             initial_nonempty=initial_nonempty,
             source_path=src_path,
         )
@@ -933,7 +1023,7 @@ def run_load_bytes(
     registry: AdapterRegistry,
     data: BytesSource,
     *,
-    from_format: str | Importer | None = None,
+    from_format: str | Importer | PathImporter | None = None,
     options: ConvertOptions | None = None,
     self_contained: bool = False,
     normalizer: ActionNormalizer | None = None,
@@ -973,7 +1063,8 @@ def run_dump(
             with tempfile.TemporaryDirectory(prefix="atif-dump-exp-") as tmpdir:
                 in_path = Path(tmpdir) / "doc.atif.jsonl"
                 in_path.write_bytes(v2_bytes)
-                info = get_adapter_info(exporter)
+                info = registry.info_for(exporter)
+                rt_id = adapter_runtime_id(info)
                 res = exporter.export_path(
                     in_path, tmp_path, target_version=target_ver, options=opts
                 )
@@ -982,7 +1073,7 @@ def run_dump(
                     findings=res.findings,
                     from_format=ATIF_V2_FORMAT,
                     to_format=str(target_spec),
-                    adapter_ids=res.adapter_ids or (info.format,),
+                    adapter_ids=res.adapter_ids or (rt_id,),
                 )
         with tmp_path.open("wb") as fh:
             res = _export_from_v2_bytes(
@@ -992,6 +1083,7 @@ def run_dump(
                 v2_bytes,
                 fh,
                 options=opts,
+                registry=registry,
                 doc=document,
             )
             return ConvertResult(
@@ -1009,7 +1101,7 @@ def run_dump_bytes(
     registry: AdapterRegistry,
     document: AtifTrajectoriesDocument,
     *,
-    to_format: str | Exporter = ATIF_V2_FORMAT,
+    to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
     options: ConvertOptions | None = None,
     on_finding: Callable[[Finding], None] | None = None,
 ) -> bytes:
@@ -1027,6 +1119,7 @@ def run_dump_bytes(
         v2_bytes,
         buf,
         options=opts,
+        registry=registry,
         doc=document,
     )
     _emit_findings(res.findings, on_finding)
@@ -1039,6 +1132,7 @@ def _wrap_event_iterator(
     adapter_name: str,
     options: ConvertOptions,
     is_nonempty: Callable[[], bool],
+    allow_empty: bool = False,
     on_close: Callable[[], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
     saw_content = False
@@ -1053,7 +1147,7 @@ def _wrap_event_iterator(
                 if isinstance(ev, Mapping) and ("step" in ev or "action" in ev):
                     saw_content = True
             yield out
-        if is_nonempty() and not saw_content:
+        if is_nonempty() and not saw_content and not allow_empty:
             raise UnsupportedFormatError(
                 f"Adapter {adapter_name!r} produced no step or action events from non-empty input."
             )
@@ -1066,7 +1160,7 @@ def run_iter_events(
     registry: AdapterRegistry,
     source: StreamSource,
     *,
-    from_format: str | Importer | None = None,
+    from_format: str | Importer | PathImporter | None = None,
     options: ConvertOptions | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream ATIF-E ``EventRecord`` dicts from a path or open stream (zero-dependency)."""
@@ -1102,8 +1196,11 @@ def run_iter_events(
             )
         assert importer is not None
         info = get_adapter_info(importer)
+        allow_empty = adapter_allow_empty_output(importer)
 
-        if isinstance(importer, EventIteratorAdapter):
+        if isinstance(importer, EventIteratorAdapter) and not (
+            src_path is not None and src_path.is_dir()
+        ):
             tracker = TrackingBinaryIO(stream, initial_nonempty=initial_nonempty)
             raw_iter = importer.iter_events(cast(BinaryIO, tracker), options=eff_opts)
             return _wrap_event_iterator(
@@ -1111,32 +1208,34 @@ def run_iter_events(
                 adapter_name=info.format,
                 options=eff_opts,
                 is_nonempty=lambda: tracker.saw_nonwhitespace,
+                allow_empty=allow_empty,
                 on_close=close_fn,
             )
 
-        # Fallback for BinaryIO -> BinaryIO-only adapters (e.g. Rust/PyO3 or external plugins).
+        # Fallback for BinaryIO -> BinaryIO or PathImporter-only adapters.
         def _gen_from_import_stream() -> Iterator[dict[str, Any]]:
             buf = io.BytesIO()
-            _import_native_to_atif_e_stream(
+            _import_native_to_atif_stream(
                 importer,
                 stream,
                 buf,
                 options=eff_opts,
                 initial_nonempty=initial_nonempty,
                 source_path=src_path,
+                sniff_content=True,
             )
             raw = buf.getvalue()
             if not raw.strip():
                 return
-            for rec in atif.iter_raw_records(io.BytesIO(raw)):
-                if rec.get("type") != "meta":
-                    yield rec
+            _, parsed_events = _parse_emitted_atif_events(raw)
+            yield from parsed_events
 
         return _wrap_event_iterator(
             _gen_from_import_stream(),
             adapter_name=info.format,
             options=eff_opts,
-            is_nonempty=lambda: False,  # already validated by _import_native_to_atif_e_stream
+            is_nonempty=lambda: False,  # already validated by _import_native_to_atif_stream
+            allow_empty=allow_empty,
             on_close=close_fn,
         )
     except BaseException:
@@ -1149,7 +1248,7 @@ def run_iter_events_bytes(
     registry: AdapterRegistry,
     data: BytesSource,
     *,
-    from_format: str | Importer | None = None,
+    from_format: str | Importer | PathImporter | None = None,
     options: ConvertOptions | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream ATIF-E ``EventRecord`` dicts from an in-memory payload (zero-dependency)."""
@@ -1188,6 +1287,7 @@ def run_open_store(
             adapter_name=get_adapter_info(st).format,
             options=opts,
             is_nonempty=lambda: (ref.size or 0) > 0,
+            allow_empty=adapter_allow_empty_output(st),
         )
 
     def _load_ref(
@@ -1203,10 +1303,12 @@ def run_open_store(
         opts = options or ConvertOptions()
         if normalizer is not None and opts.normalize:
             opts = replace(opts, normalize=False)
-        # If the session exposes import_session and the store is not an EventIteratorAdapter,
-        # prefer import_session so Findings are preserved!
+        # Match _load_source_to_v2_doc(): only take iter_events() shortcut when marked lossless.
         import_session_fn = getattr(sess, "import_session", None)
-        if callable(import_session_fn) and not isinstance(st, EventIteratorAdapter):
+        use_fast_iter = isinstance(st, EventIteratorAdapter) and getattr(
+            st, "_fast_iter_events", False
+        )
+        if callable(import_session_fn) and not use_fast_iter:
             buf = io.BytesIO()
             res = cast(ConvertResult, import_session_fn(ref, buf, options=opts))
             findings = list(res.findings)
@@ -1214,9 +1316,9 @@ def run_open_store(
             _ensure_nonempty_events_content(
                 events,
                 saw_nonempty_input=(ref.size or 0) > 0,
-                adapter_name=get_adapter_info(st).format,
+                adapter=st,
             )
-            for ns, payload in _provenance_extensions(st).items():
+            for ns, payload in _provenance_extensions(st, registry=registry).items():
                 meta_ext.setdefault(ns, payload)
             doc = _consolidate_to_document(
                 events,
@@ -1230,7 +1332,7 @@ def run_open_store(
         events = _iter_ref(st, sess, ref, options=opts)
         return _consolidate_to_document(
             events,
-            meta_extensions=_provenance_extensions(st),
+            meta_extensions=_provenance_extensions(st, registry=registry),
             self_contained=self_contained,
             normalizer=normalizer,
         )
@@ -1241,26 +1343,38 @@ def run_open_store(
         ref: SessionRef,
         destination: PathLike,
         *,
+        from_format: str | Importer | PathImporter | None = None,
         to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
         options: ConvertOptions | None = None,
         self_contained: bool = False,
         normalizer: ActionNormalizer | None = None,
     ) -> ConvertResult:
         opts = options or ConvertOptions()
-        if ref.path is not None and isinstance(st, (Importer, PathImporter)):
+        if ref.path is not None and (
+            from_format is not None or isinstance(st, (Importer, PathImporter))
+        ):
+            eff_from: str | Importer | PathImporter = (
+                from_format if from_format is not None else cast(Importer | PathImporter, st)
+            )
             return run_convert_file(
                 registry,
                 ref.path,
                 destination,
-                from_format=st,
+                from_format=eff_from,
                 to_format=to_format,
                 options=opts,
                 self_contained=self_contained,
                 normalizer=normalizer,
             )
         target_spec, _, _ = _resolve_target(registry, to_format)
-        info = get_adapter_info(st)
+        info = registry.info_for(st)
+        rt_id = adapter_runtime_id(info)
         if target_spec.is_atif_v2_events:
+            if normalizer is not None:
+                raise ValueError(
+                    f"normalizer= requires consolidated trajectories ({ATIF_V2_FORMAT}) and cannot "
+                    f"be used with to_format={ATIF_V2_EVENTS_FORMAT!r}."
+                )
             from atif.adapters.streams import write_event_stream
 
             dst_path = Path(destination).expanduser()
@@ -1271,14 +1385,14 @@ def run_open_store(
                         fh,
                         _iter_ref(st, sess, ref, options=opts),
                         options=opts,
-                        meta_extensions=_provenance_extensions(st),
+                        meta_extensions=_provenance_extensions(st, registry=registry),
                     )
                 return ConvertResult(
                     records_written=res.records_written,
                     findings=res.findings,
                     from_format=info.format,
                     to_format=ATIF_V2_EVENTS_FORMAT,
-                    adapter_ids=(info.format,),
+                    adapter_ids=(rt_id,),
                 )
 
             return _atomic_file_write(dst_path, _write_ev)
@@ -1299,7 +1413,7 @@ def run_open_store(
             findings=tuple(hop1_findings) + hop2.findings,
             from_format=info.format,
             to_format=hop2.to_format,
-            adapter_ids=(info.format,) + hop2.adapter_ids,
+            adapter_ids=(rt_id,) + hop2.adapter_ids,
         )
 
     @contextmanager
@@ -1364,9 +1478,9 @@ def run_discover_sessions(
         seen_paths: set[str] = set()
         seen_formats: set[str] = set()
         for _, info, adapter in registry._all_loaded_adapters():
-            if info.format in seen_formats or not isinstance(
-                adapter, (SessionStore, SimpleSessionStore)
-            ):
+            if not isinstance(adapter, (SessionStore, SimpleSessionStore)):
+                continue
+            if info.format in seen_formats:
                 continue
             seen_formats.add(info.format)
             for ref in _discover_from_store(adapter, [None]):
@@ -1381,9 +1495,9 @@ def run_discover_sessions(
         seen_formats = set()
         detected_cache: dict[str, str | None] = {}
         for _, info, adapter in registry._all_loaded_adapters():
-            if info.format in seen_formats or not isinstance(
-                adapter, (SessionStore, SimpleSessionStore)
-            ):
+            if not isinstance(adapter, (SessionStore, SimpleSessionStore)):
+                continue
+            if info.format in seen_formats:
                 continue
             seen_formats.add(info.format)
             fmt = info.format
@@ -1410,6 +1524,7 @@ def run_discover_sessions(
 
 
 __all__ = [
+    "atomic_write_bytes",
     "run_convert_file",
     "run_convert_stream",
     "run_discover_sessions",

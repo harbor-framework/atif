@@ -29,6 +29,7 @@ from atif.adapters.protocol import (
     EmitsFormat,
 )
 from atif.adapters.streams import write_event_stream
+from atif.errors import UnsupportedFormatError
 
 from .buffer import looks_like_otel, translate_otel_to_atif_events
 
@@ -50,6 +51,7 @@ class OtelAdapter:
     format: ClassVar[str] = "otel"
     supported_versions: ClassVar[str | None] = None
     emits_format: ClassVar[EmitsFormat] = ATIF_V2_EVENTS_FORMAT
+    allow_empty_output: ClassVar[bool] = True
     _fast_iter_events: ClassVar[bool] = True
 
     info: ClassVar[AdapterInfo] = AdapterInfo(
@@ -71,18 +73,25 @@ class OtelAdapter:
         opts = options or ConvertOptions()
         extra = opts.adapter_options
         raw = stream.read()
-        yield from translate_otel_to_atif_events(
-            raw,
-            session_id=opts.session_id or "",
-            trajectory_id=opts.trajectory_id or "",
-            filename=opts.filename or "",
-            model=opts.model or "",
-            agent_version=opts.agent_version or "",
-            logs=extra.get("logs"),
-            content_type=extra.get("content_type"),
-            logs_content_type=extra.get("logs_content_type"),
-            limits=extra.get("limits"),
+        events = list(
+            translate_otel_to_atif_events(
+                raw,
+                session_id=opts.session_id or "",
+                trajectory_id=opts.trajectory_id or "",
+                filename=opts.filename or "",
+                model=opts.model or "",
+                agent_version=opts.agent_version or "",
+                logs=extra.get("logs"),
+                content_type=extra.get("content_type"),
+                logs_content_type=extra.get("logs_content_type"),
+                limits=extra.get("limits"),
+            )
         )
+        if raw.strip() and not events and not looks_like_otel(raw, filename=opts.filename or ""):
+            raise UnsupportedFormatError(
+                "Adapter 'otel' produced no step or action events from non-OTLP input."
+            )
+        yield from events
 
     def import_stream(
         self,

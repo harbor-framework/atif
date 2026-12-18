@@ -193,7 +193,95 @@ class TrackingBinaryIO:
         return getattr(self._inner, name)
 
 
+class ContentSniffingBinaryIO:
+    """Passthrough binary writer that sniffs for at least one content record without buffering.
+
+    Forwards every ``write()`` immediately to ``destination``. Once a line containing a
+    ``step``/``action`` event (for ``atif-e@2.0``) or ``step``/``trajectory`` record (for
+    ``atif@2.0``) is observed, JSON inspection stops for the remainder of the stream.
+    """
+
+    _MAX_SNIFF_LINE_BYTES = 16 * 1024 * 1024
+
+    def __init__(self, destination: BinaryIO, *, emits_format: str) -> None:
+        self._destination = destination
+        self._emits_events = emits_format == "atif-e@2.0"
+        self._line_buf = bytearray()
+        self._line_overflow = False
+        self.saw_content = False
+        self.bytes_written = 0
+
+    def _inspect_line(self, raw_line: bytes) -> None:
+        if self.saw_content:
+            return
+        text = raw_line.strip()
+        if not text or not text.startswith(b"{"):
+            return
+        try:
+            obj = json.loads(text)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(obj, Mapping):
+            return
+        rtype = obj.get("type")
+        if self._emits_events:
+            if rtype == "event":
+                ev = obj.get("event")
+                if isinstance(ev, Mapping) and ("step" in ev or "action" in ev):
+                    self.saw_content = True
+        elif rtype in ("step", "trajectory"):
+            self.saw_content = True
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        chunk = bytes(data) if not isinstance(data, bytes) else data
+        written = self._destination.write(chunk)
+        self.bytes_written += len(chunk)
+        if not self.saw_content and chunk:
+            start = 0
+            while not self.saw_content:
+                nl = chunk.find(b"\n", start)
+                if nl < 0:
+                    rem = chunk[start:]
+                    if not self._line_overflow:
+                        if len(self._line_buf) + len(rem) <= self._MAX_SNIFF_LINE_BYTES:
+                            self._line_buf.extend(rem)
+                        else:
+                            self._line_buf.clear()
+                            self._line_overflow = True
+                    break
+                segment = chunk[start:nl]
+                if not self._line_overflow:
+                    if self._line_buf:
+                        self._line_buf.extend(segment)
+                        self._inspect_line(bytes(self._line_buf))
+                        self._line_buf.clear()
+                    else:
+                        self._inspect_line(segment)
+                else:
+                    self._line_overflow = False
+                start = nl + 1
+            if self.saw_content:
+                self._line_buf.clear()
+        return written
+
+    def finalize(self) -> None:
+        """Inspect any trailing unterminated NDJSON line."""
+        if not self.saw_content and self._line_buf and not self._line_overflow:
+            self._inspect_line(bytes(self._line_buf))
+        self._line_buf.clear()
+
+    def flush(self) -> None:
+        self._destination.flush()
+
+    def writable(self) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._destination, name)
+
+
 __all__ = [
+    "ContentSniffingBinaryIO",
     "PrefixedBinaryIO",
     "TrackingBinaryIO",
     "build_events_meta",

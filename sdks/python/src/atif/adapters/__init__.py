@@ -17,13 +17,25 @@
 Every adapter converts to and/or from **ATIF v2.0** and lives in one colocated class
 implementing whichever capability protocols it supports:
 
-- :class:`Importer`: converts a native harness binary stream into ATIF v2.0 NDJSON
+- :class:`Importer`: converts a finite native harness binary stream into ATIF v2.0 NDJSON
   (``atif-e@2.0`` events or ``atif@2.0`` trajectories).
 - :class:`Exporter`: exports an ATIF v2.0 stream into a native harness format.
 - :class:`PathImporter` / :class:`PathExporter`: optional ``Path -> Path`` fast paths for
-  Rust/PyO3 native file I/O or companion-file harnesses.
+  Rust/PyO3 native file I/O or companion-file/directory harnesses.
 - :class:`SessionStore` / :class:`SimpleSessionStore`: discovers local sessions (directories
   or databases) for :func:`open_store`, :func:`discover_sessions`, and ``atif sync``.
+
+Dependency boundary:
+    ``iter_events()``, ``iter_events_bytes()``, and ``convert()`` / ``convert_stream()``
+    targeting ``atif-e@2.0`` have **zero runtime dependencies**. Default consolidated
+    ``to_format="atif@2.0"``, ``load()``, ``load_bytes()``, ``dump()``, ``dump_bytes()``,
+    and ``consolidate_events()`` lazily require ``atif[pydantic]`` and raise
+    :class:`~atif.errors.MissingExtraError` when absent.
+
+Stateful OTLP ingestion:
+    :func:`convert_stream` handles finite streams. For multi-request, out-of-order OTLP
+    ``/v1/traces`` + ``/v1/logs`` HTTP receivers, use :mod:`atif.adapters.otel`
+    (``OtlpBuffer``, ``OtlpLimits``, and the staged span/log reconstruction helpers).
 
 External packages register a single entry point under ``atif.adapters``::
 
@@ -47,7 +59,6 @@ from atif.adapters.discovery import (
     existing_locations,
     is_dir_no_symlink,
     make_file_session_ref,
-    open_store_session,
     walk_session_files,
 )
 from atif.adapters.formats import (
@@ -55,27 +66,17 @@ from atif.adapters.formats import (
     ATIF_V2_EVENTS_FORMAT,
     ATIF_V2_FORMAT,
     FormatSpec,
-    ParsedVersion,
-    canonicalize_atif_spec,
-    normalize_format_name,
     parse_format_spec,
-    parse_version,
-    validate_version_specifier,
     version_matches,
 )
 from atif.adapters.protocol import (
     ADAPTER_EXTENSION_NAMESPACE,
     ENTRY_POINT_GROUP,
-    AcceptsFormat,
     Adapter,
-    AdapterCapability,
     AdapterInfo,
-    AdapterSource,
-    BytesSource,
     ConvertOptions,
     ConvertResult,
     Detectable,
-    EmitsFormat,
     EventIteratorAdapter,
     Exporter,
     Finding,
@@ -88,13 +89,6 @@ from atif.adapters.protocol import (
     Severity,
     SimpleSessionStore,
     StoreSession,
-    StreamSource,
-    adapter_accepts_format,
-    adapter_capabilities,
-    adapter_default_locations,
-    adapter_emits_format,
-    adapter_export_versions,
-    adapter_supported_versions,
     get_adapter_info,
     has_step_or_action_events,
     normalize_agent_name,
@@ -106,6 +100,8 @@ from atif.adapters.registry import (
     convert_stream,
     detect_adapter,
     detect_adapter_bytes,
+    detect_source,
+    detect_source_bytes,
     discover_sessions,
     dump,
     dump_bytes,
@@ -126,7 +122,7 @@ from atif.adapters.registry import (
     open_store,
     reset_registry_cache,
 )
-from atif.adapters.streams import build_events_meta, write_event_stream
+from atif.adapters.streams import write_event_stream
 from atif.errors import AmbiguousAdapterError
 
 if TYPE_CHECKING:
@@ -148,21 +144,16 @@ __all__ = [
     "ATIF_V2_EVENTS_FORMAT",
     "ATIF_V2_FORMAT",
     "ENTRY_POINT_GROUP",
-    "AcceptsFormat",
     "Adapter",
-    "AdapterCapability",
     "AdapterInfo",
     "AdapterRegistry",
-    "AdapterSource",
     "AmbiguousAdapterError",
-    "BytesSource",
     "ClaudeCodeAdapter",
     "CodexAdapter",
     "ConvertOptions",
     "ConvertResult",
     "CursorAdapter",
     "Detectable",
-    "EmitsFormat",
     "EventIteratorAdapter",
     "Exporter",
     "FilesystemSessionMixin",
@@ -171,7 +162,6 @@ __all__ = [
     "Importer",
     "OpenedStore",
     "OtelAdapter",
-    "ParsedVersion",
     "PathExporter",
     "PathImporter",
     "PathLike",
@@ -180,22 +170,15 @@ __all__ = [
     "Severity",
     "SimpleSessionStore",
     "StoreSession",
-    "StreamSource",
-    "adapter_accepts_format",
-    "adapter_capabilities",
-    "adapter_default_locations",
-    "adapter_emits_format",
-    "adapter_export_versions",
     "adapter_meta_extensions",
-    "adapter_supported_versions",
-    "build_events_meta",
-    "canonicalize_atif_spec",
     "consolidate_events",
     "convert",
     "convert_stream",
     "dedup_roots",
     "detect_adapter",
     "detect_adapter_bytes",
+    "detect_source",
+    "detect_source_bytes",
     "discover_sessions",
     "dump",
     "dump_bytes",
@@ -219,13 +202,9 @@ __all__ = [
     "load_session",
     "make_file_session_ref",
     "normalize_agent_name",
-    "normalize_format_name",
     "open_store",
-    "open_store_session",
     "parse_format_spec",
-    "parse_version",
     "reset_registry_cache",
-    "validate_version_specifier",
     "version_matches",
     "walk_session_files",
     "write_event_stream",

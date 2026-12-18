@@ -150,7 +150,11 @@ def canonicalize_atif_spec(spec: FormatSpec) -> FormatSpec:
 
 @dataclass(frozen=True, slots=True)
 class ParsedVersion:
-    """PEP 440 parsed version with total ordering semantics."""
+    """PEP 440 parsed version with total ordering semantics.
+
+    Note: :meth:`sort_key` ignores ``+local`` build metadata and ordering comparisons include
+    pre-releases directly (intentionally permissive for coding-agent version labels).
+    """
 
     epoch: int
     release: tuple[int, ...]
@@ -166,7 +170,7 @@ class ParsedVersion:
         return tuple(parts)
 
     def sort_key(self) -> tuple[Any, ...]:
-        """Return a PEP 440 comparison tuple matching ``packaging.version.Version``."""
+        """Return a PEP 440 comparison tuple (ignoring ``+local`` metadata)."""
         rel = self._normalized_release()
         if self.pre is None and self.post is None and self.dev is not None:
             # Final dev release sorts before any pre-release of the same release.
@@ -277,13 +281,13 @@ def _clause_matches(version_str: str, parsed: ParsedVersion | None, op: str, tar
     raise ValueError(f"Unsupported version operator {op!r}.")
 
 
-def validate_version_specifier(spec: str | None) -> None:
-    """Validate a PEP 440 version specifier or exact label string."""
+def _parse_clauses(spec: str | None) -> list[tuple[str, str]]:
     if spec is None:
-        return
+        return []
     text = spec.strip()
     if not text or text == "*":
-        return
+        return []
+    clauses: list[tuple[str, str]] = []
     for raw_clause in text.split(","):
         m = _CLAUSE_RE.match(raw_clause)
         if m is None:
@@ -300,6 +304,22 @@ def validate_version_specifier(spec: str | None) -> None:
                 raise ValueError(f"Invalid version {ver!r} for operator {op!r} in {spec!r}.")
             if op == "~=" and len(pv.release) < 2:
                 raise ValueError(f"Compatible release '~=' requires >=2 segments in {spec!r}.")
+        clauses.append((op, ver))
+    return clauses
+
+
+def validate_version_specifier(spec: str | None) -> None:
+    """Validate a PEP 440 version specifier or exact label string."""
+    _parse_clauses(spec)
+
+
+def canonicalize_version_specifier(spec: str | None) -> str | None:
+    """Return a whitespace- and order-normalized specifier string, or ``None`` for unbounded."""
+    clauses = _parse_clauses(spec)
+    if not clauses:
+        return None
+    normalized = sorted(f"{op}{ver.strip()}" for op, ver in clauses)
+    return ",".join(normalized)
 
 
 def version_matches(version: str | None, spec: str | None) -> bool:
@@ -308,48 +328,30 @@ def version_matches(version: str | None, spec: str | None) -> bool:
     - ``spec is None`` or ``spec == "*"`` matches any version (including ``None``).
     - ``version is None`` matches any specifier (caller did not pin a version).
     - A bare label without an operator (e.g. ``"2.1.34"``) is treated as ``"==2.1.34"``.
+    - Ordering clauses include pre-releases and ignore ``+local`` segments.
     """
-    validate_version_specifier(spec)
-    if spec is None or spec.strip() in ("", "*"):
-        return True
-    if version is None:
+    clauses = _parse_clauses(spec)
+    if not clauses or version is None:
         return True
 
     parsed = parse_version(version)
-    for raw_clause in spec.split(","):
-        m = _CLAUSE_RE.match(raw_clause)
-        assert m is not None  # already validated
-        op = m.group("op") or "=="
-        target = m.group("ver")
-        if not _clause_matches(version, parsed, op, target):
-            return False
-    return True
+    return all(_clause_matches(version, parsed, op, target) for op, target in clauses)
 
 
 def specifier_specificity(spec: str | None) -> int:
     """Rank specifier narrowness for tie-breaking: exact (3) > bounded (2) > half (1) > any (0)."""
-    if spec is None or spec.strip() in ("", "*"):
+    clauses = _parse_clauses(spec)
+    if not clauses:
         return 0
-    validate_version_specifier(spec)
-    clauses = []
-    for raw_clause in spec.split(","):
-        m = _CLAUSE_RE.match(raw_clause)
-        assert m is not None
-        clauses.append((m.group("op") or "==", m.group("ver")))
+    if any(op in ("==", "===") and not ver.endswith(".*") for op, ver in clauses):
+        return 3
     ops = {op for op, _ in clauses}
-    if len(clauses) == 1:
-        op, ver = clauses[0]
-        if op in ("==", "===") and not ver.endswith(".*"):
-            return 3
-        if op in ("==", "~=") and (ver.endswith(".*") or op == "~="):
-            return 2
-        return 1
+    has_wildcard = any(op == "==" and ver.endswith(".*") for op, ver in clauses)
+    has_compat = "~=" in ops
     has_lower = bool(ops & {">", ">="})
     has_upper = bool(ops & {"<", "<="})
-    if has_lower and has_upper:
+    if has_wildcard or has_compat or (has_lower and has_upper):
         return 2
-    if ops & {"==", "==="}:
-        return 3
     return 1
 
 
@@ -361,6 +363,66 @@ def version_sort_key(version: str) -> tuple[int, Any]:
     return (0, version.lower())
 
 
+def _bumped_prefix_key(epoch: int, prefix: tuple[int, ...]) -> tuple[int, Any]:
+    bumped = (*prefix[:-1], prefix[-1] + 1)
+    return (1, ParsedVersion(epoch=epoch, release=bumped).sort_key())
+
+
+def specifier_version_rank(spec: str | None) -> tuple[int, tuple[int, Any], int, tuple[int, Any]]:
+    """Return a comparable rank favoring higher version ranges when auto-picking unpinned formats.
+
+    Unbounded (``None`` / ``"*"``) ranks below version-pinned ranges in this helper because
+    callers explicitly handle unbounded defaults before falling back to highest-version selection.
+    Among version-pinned specifiers, open-ended ranges (``>=X`` / ``>X`` / exclusion-only) outrank
+    bounded/exact ranges; bounded/exact ranges compare by their effective upper bound (tightest
+    ``min`` across upper clauses, with wildcard ``==1.2.*`` and compatible ``~=1.2.3`` treated as
+    exclusive ``<1.3``), breaking equal upper-bound ties by highest lower bound.
+    """
+    min_key: tuple[int, Any] = (0, "")
+    clauses = _parse_clauses(spec)
+    if not clauses:
+        return (0, min_key, 0, min_key)
+
+    exact_bounds: list[tuple[tuple[int, Any], int]] = []
+    upper_bounds: list[tuple[tuple[int, Any], int]] = []
+    lower_bounds: list[tuple[tuple[int, Any], int]] = []
+    for op, ver in clauses:
+        if ver.endswith(".*"):
+            epoch, prefix = _parse_wildcard(ver)
+            if op == "==":
+                lower_bounds.append(((1, ParsedVersion(epoch=epoch, release=prefix).sort_key()), 0))
+                upper_bounds.append((_bumped_prefix_key(epoch, prefix), -1))
+            continue
+
+        key = version_sort_key(ver)
+        if op in ("==", "==="):
+            exact_bounds.append((key, 0))
+            lower_bounds.append((key, 0))
+        elif op == "<=":
+            upper_bounds.append((key, 0))
+        elif op == "<":
+            upper_bounds.append((key, -1))
+        elif op == ">=":
+            lower_bounds.append((key, 0))
+        elif op == ">":
+            lower_bounds.append((key, 1))
+        elif op == "~=":
+            lower_bounds.append((key, 0))
+            pv = parse_version(ver)
+            if pv is not None and len(pv.release) >= 2:
+                upper_bounds.append((_bumped_prefix_key(pv.epoch, pv.release[:-1]), -1))
+
+    eff_lower_key, eff_lower_incl = max(lower_bounds) if lower_bounds else (min_key, -1)
+    if exact_bounds:
+        eff_upper_key, eff_upper_incl = min(exact_bounds)
+        return (2, eff_upper_key, eff_upper_incl, eff_lower_key)
+    if upper_bounds:
+        eff_upper_key, eff_upper_incl = min(upper_bounds)
+        return (2, eff_upper_key, eff_upper_incl, eff_lower_key)
+    # Open-ended (>=X, >X, or !=X only): covers arbitrarily high future versions.
+    return (3, eff_lower_key, eff_lower_incl, min_key)
+
+
 __all__ = [
     "ATIF_V1_FORMAT",
     "ATIF_V2_EVENTS_FORMAT",
@@ -368,10 +430,12 @@ __all__ = [
     "FormatSpec",
     "ParsedVersion",
     "canonicalize_atif_spec",
+    "canonicalize_version_specifier",
     "normalize_format_name",
     "parse_format_spec",
     "parse_version",
     "specifier_specificity",
+    "specifier_version_rank",
     "validate_version_specifier",
     "version_matches",
     "version_sort_key",

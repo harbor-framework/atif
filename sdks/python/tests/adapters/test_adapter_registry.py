@@ -192,11 +192,14 @@ def test_entry_points_registered_in_package_metadata() -> None:
         assert adapter.info.source == "builtin"
         assert adapters.get_adapter(name) is adapter
 
+    from atif.adapters.protocol import adapter_default_locations
+
     for name in ("claude-code", "codex", "cursor"):
         store = adapters.get_session_store(name)
         assert isinstance(store, adapters.SessionStore)
         assert store is adapters.get_adapter(name)
-        assert adapters.adapter_default_locations(store)
+        assert adapter_default_locations(store)
+    assert "adapter_default_locations" not in adapters.__all__
 
     assert adapters.find_session_store("otel") is None
     assert "OtlpBuffer" not in adapters.__all__

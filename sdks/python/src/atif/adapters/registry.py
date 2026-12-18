@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lazy, cached :class:`AdapterRegistry` with PEP 440 version resolution."""
+"""Lazy, thread-safe :class:`AdapterRegistry` with PEP 440 version resolution."""
 
 from __future__ import annotations
 
 import importlib
 import io
 import os
+import threading
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from importlib import metadata
@@ -29,9 +31,12 @@ from atif.adapters.discovery import OpenedStore, existing_locations, open_store_
 from atif.adapters.formats import (
     ATIF_V2_EVENTS_FORMAT,
     ATIF_V2_FORMAT,
+    FormatSpec,
+    canonicalize_version_specifier,
     normalize_format_name,
     parse_format_spec,
     specifier_specificity,
+    specifier_version_rank,
     version_matches,
     version_sort_key,
 )
@@ -59,7 +64,7 @@ from atif.adapters.protocol import (
     get_adapter_info,
 )
 from atif.adapters.streams import write_event_stream
-from atif.errors import AmbiguousAdapterError, UnsupportedFormatError
+from atif.errors import AmbiguousAdapterError, AtifDecodeError, UnsupportedFormatError
 from atif.findings import Finding
 
 if TYPE_CHECKING:
@@ -100,6 +105,7 @@ def _make_function_adapter(
         info: ClassVar[AdapterInfo] = adapter_info
         supported_versions: ClassVar[str | None] = None
         emits_format: ClassVar[str] = ATIF_V2_EVENTS_FORMAT
+        _fast_iter_events: ClassVar[bool] = True
 
         def iter_events(
             self, stream: BinaryIO, *, options: ConvertOptions | None = None
@@ -134,7 +140,6 @@ def _coerce_adapter_object(
     ep_name: str = "",
     ep_value: str = "",
     ep_version: str = "0.0.0",
-    source: str = "plugin",
 ) -> Any:
     obj = raw() if isinstance(raw, type) else raw
     if isinstance(obj, Adapter) and adapter_capabilities(obj):
@@ -207,12 +212,37 @@ def _read_detect_sample_from_path(path: Path) -> bytes:
         return _read_detect_sample_from_binary(fh, filename=str(path), restore_pos=False)
 
 
-class AdapterRegistry:
-    """Registry for built-in, entry-point plugin, and locally registered ATIF adapters.
+def _detect_atif_header(sample: bytes) -> FormatSpec | None:
+    """Detect explicit (non-headerless) ATIF v1.x / v2.0 documents from ``sample`` bytes."""
+    import atif
 
-    Use :meth:`default` for a registry pre-populated with built-ins and installed
-    ``atif.adapters`` entry points, or instantiate ``AdapterRegistry()`` with
-    ``include_builtins=False, include_entry_points=False`` for a clean isolated registry.
+    if not sample.strip():
+        return None
+    try:
+        detected = atif.detect_format(io.BytesIO(sample))
+    except (AtifDecodeError, UnsupportedFormatError, ValueError):
+        return None
+    if detected.headerless:
+        return None
+    if detected.kind == "v2_trajectories":
+        return FormatSpec("atif", "2.0")
+    if detected.kind == "v2_events":
+        return FormatSpec("atif-e", "2.0")
+    if detected.kind == "v1_trajectory":
+        ver = "1.8"
+        if detected.schema_version and detected.schema_version.startswith("ATIF-v"):
+            ver = detected.schema_version[len("ATIF-v") :]
+        return FormatSpec("atif", ver)
+    return None
+
+
+class AdapterRegistry:
+    """Thread-safe registry for built-in, entry-point plugin, and locally registered adapters.
+
+    Use :meth:`default` to obtain a **fresh** registry pre-populated with built-ins and
+    installed ``atif.adapters`` entry points (calling :meth:`register` on it never mutates
+    the module-level singleton used by top-level ``atif.adapters.convert()``), or instantiate
+    ``AdapterRegistry()`` for an empty isolated registry.
     """
 
     def __init__(
@@ -223,6 +253,7 @@ class AdapterRegistry:
     ) -> None:
         self._include_builtins = include_builtins
         self._include_entry_points = include_entry_points
+        self._lock = threading.RLock()
         self._local: list[tuple[AdapterInfo, Any]] = []
         self._entry_points_cache: tuple[metadata.EntryPoint, ...] | None = None
         self._plugin_loaded: dict[str, tuple[AdapterInfo, Any]] = {}
@@ -231,57 +262,67 @@ class AdapterRegistry:
 
     @classmethod
     def default(cls) -> AdapterRegistry:
-        """Create a registry backed by built-in adapters and ``atif.adapters`` entry points."""
+        """Create a fresh registry backed by built-ins and ``atif.adapters`` entry points."""
         return cls(include_builtins=True, include_entry_points=True)
 
     def reset_cache(self) -> None:
         """Clear cached entry-point scans and lazily instantiated adapters (keeps locals)."""
-        self._entry_points_cache = None
-        self._plugin_loaded.clear()
-        self._builtin_cache.clear()
-        self._builtin_info_cache.clear()
+        with self._lock:
+            self._entry_points_cache = None
+            self._plugin_loaded.clear()
+            self._builtin_cache.clear()
+            self._builtin_info_cache.clear()
 
     def register(self, adapter: Any) -> AdapterInfo:
-        """Register a local adapter instance or class (overrides plugins and built-ins)."""
-        obj = _coerce_adapter_object(adapter, source="local")
+        """Register a local adapter instance or class (overrides plugins and built-ins).
+
+        Only replaces an earlier local adapter when its format, canonicalized version bounds,
+        export versions, and capability set are identical, so registering an ``Importer``-only
+        local adapter never shadows a local ``Exporter`` or ``SessionStore`` for the same format.
+        """
+        obj = _coerce_adapter_object(adapter)
         info = get_adapter_info(obj, source="local")
-        # Replace any prior local adapter with the same (format, supported_versions).
-        self._local = [
-            (existing_info, existing_obj)
-            for existing_info, existing_obj in self._local
-            if not (
-                existing_info.format == info.format
-                and existing_info.supported_versions == info.supported_versions
-                and existing_info.export_versions == info.export_versions
-            )
-        ]
-        self._local.append((info, obj))
+        norm_spec = canonicalize_version_specifier(info.supported_versions)
+        with self._lock:
+            self._local = [
+                (existing_info, existing_obj)
+                for existing_info, existing_obj in self._local
+                if not (
+                    existing_info.format == info.format
+                    and canonicalize_version_specifier(existing_info.supported_versions)
+                    == norm_spec
+                    and existing_info.export_versions == info.export_versions
+                    and set(existing_info.capabilities) == set(info.capabilities)
+                )
+            ]
+            self._local.append((info, obj))
         return info
 
     def _iter_plugin_entry_points(self) -> tuple[metadata.EntryPoint, ...]:
         if not self._include_entry_points:
             return ()
-        if self._entry_points_cache is None:
-            eps = tuple(
-                ep
-                for ep in metadata.entry_points(group=ENTRY_POINT_GROUP)
-                if not _is_builtin_ep_value(ep.value)
-            )
-            self._entry_points_cache = eps
-        return self._entry_points_cache
+        with self._lock:
+            if self._entry_points_cache is None:
+                eps = tuple(
+                    ep
+                    for ep in metadata.entry_points(group=ENTRY_POINT_GROUP)
+                    if not _is_builtin_ep_value(ep.value)
+                )
+                self._entry_points_cache = eps
+            return self._entry_points_cache
 
     def _load_plugin_ep(self, ep: metadata.EntryPoint) -> tuple[AdapterInfo, Any]:
         ep_key = f"{ep.name}={ep.value}"
-        cached = self._plugin_loaded.get(ep_key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._plugin_loaded.get(ep_key)
+            if cached is not None:
+                return cached
         ver = _ep_version(ep)
         obj = _coerce_adapter_object(
             ep.load(),
             ep_name=ep.name,
             ep_value=ep.value,
             ep_version=ver,
-            source="plugin",
         )
         info = get_adapter_info(
             obj,
@@ -290,79 +331,150 @@ class AdapterRegistry:
             fallback_version=ver,
         )
         pair = (info, obj)
-        self._plugin_loaded[ep_key] = pair
-        return pair
+        with self._lock:
+            return self._plugin_loaded.setdefault(ep_key, pair)
+
+    def _try_load_plugin_ep(self, ep: metadata.EntryPoint) -> tuple[AdapterInfo, Any] | None:
+        """Load ``ep`` while isolating broken plugins during broad scans."""
+        try:
+            return self._load_plugin_ep(ep)
+        except Exception as exc:
+            warnings.warn(
+                f"Skipping broken ATIF adapter plugin {ep.name!r} ({ep.value}): {exc}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return None
 
     def _builtin_info(self, key: str) -> AdapterInfo:
-        cached = self._builtin_info_cache.get(key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._builtin_info_cache.get(key)
+            if cached is not None:
+                return cached
         adapter = self._get_builtin(key)
         info = get_adapter_info(adapter, source="builtin", entry_point=key)
-        self._builtin_info_cache[key] = info
-        return info
+        with self._lock:
+            return self._builtin_info_cache.setdefault(key, info)
 
     def _get_builtin(self, key: str) -> Any:
-        cached = self._builtin_cache.get(key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._builtin_cache.get(key)
+            if cached is not None:
+                return cached
         cls = _load_symbol(*_BUILTIN_ADAPTERS[key])
         inst = cls()
-        self._builtin_cache[key] = inst
-        return inst
+        with self._lock:
+            return self._builtin_cache.setdefault(key, inst)
 
-    def list_adapters(self) -> list[AdapterInfo]:
-        """Return adapter metadata without calling ``ep.load()`` on unloaded plugins."""
-        by_key: dict[tuple[str, str | None, str], AdapterInfo] = {}
+    def info_for(self, adapter: Any) -> AdapterInfo:
+        """Return cached registry :class:`AdapterInfo` for ``adapter`` if registered/loaded."""
+        with self._lock:
+            for info, obj in self._local:
+                if obj is adapter:
+                    return info
+            for info, obj in self._plugin_loaded.values():
+                if obj is adapter:
+                    return info
+            for bkey, obj in self._builtin_cache.items():
+                if obj is adapter:
+                    b_info = self._builtin_info_cache.get(bkey)
+                    if b_info is not None:
+                        return b_info
+                    return get_adapter_info(adapter, source="builtin", entry_point=bkey)
+        return get_adapter_info(adapter)
+
+    def list_adapters(self, *, load: bool = False) -> list[AdapterInfo]:
+        """Return adapter metadata.
+
+        When ``load=False`` (default), third-party entry points are listed from package metadata
+        without calling ``ep.load()`` (unloaded plugins report ``loaded=False`` and empty
+        ``capabilities``). Pass ``load=True`` to import installed plugins (isolating broken
+        plugins with a ``RuntimeWarning``) and populate full capabilities and version bounds.
+        """
+        entries: dict[tuple[str, str | None, str, str], AdapterInfo] = {}
         if self._include_builtins:
             for key in _BUILTIN_ADAPTERS:
                 info = self._builtin_info(key)
-                by_key[(info.format, info.supported_versions, "")] = info
+                b_spec = canonicalize_version_specifier(info.supported_versions)
+                entries[(info.format, b_spec, "builtin", key)] = info
 
         for ep in self._iter_plugin_entry_points():
             ep_key = f"{ep.name}={ep.value}"
-            loaded = self._plugin_loaded.get(ep_key)
+            with self._lock:
+                loaded = self._plugin_loaded.get(ep_key)
+            if loaded is None and load:
+                loaded = self._try_load_plugin_ep(ep)
             if loaded is not None:
                 info = loaded[0]
-                # Plugin overrides builtin with same (format, supported_versions)
-                by_key.pop((info.format, info.supported_versions, ""), None)
-                by_key[(info.format, info.supported_versions, info.entry_point)] = info
+                p_spec = canonicalize_version_specifier(info.supported_versions)
+                # Only supersede a built-in entry if the loaded plugin covers all its capabilities.
+                b_key = (info.format, p_spec, "builtin", info.format)
+                b_info = entries.get(b_key)
+                if b_info is not None and set(b_info.capabilities) <= set(info.capabilities):
+                    entries.pop(b_key, None)
+                entries[(info.format, p_spec, "plugin", info.entry_point)] = info
             else:
                 norm = normalize_format_name(ep.name)
-                by_key.pop((norm, None, ""), None)
-                by_key[(norm, None, ep.name)] = AdapterInfo(
+                entries[(norm, None, "plugin", ep.name)] = AdapterInfo(
                     format=norm,
                     label=ep.name,
                     version=_ep_version(ep),
                     description=f"Plugin adapter ({ep.value})",
                     source="plugin",
                     entry_point=ep.name,
+                    loaded=False,
                 )
 
-        for info, _ in self._local:
-            by_key.pop((info.format, info.supported_versions, ""), None)
-            by_key[(info.format, info.supported_versions, "local")] = info
+        with self._lock:
+            locals_snap = list(self._local)
+        for idx, (info, _) in enumerate(locals_snap):
+            l_spec = canonicalize_version_specifier(info.supported_versions)
+            b_key = (info.format, l_spec, "builtin", info.format)
+            b_info = entries.get(b_key)
+            if b_info is not None and set(b_info.capabilities) <= set(info.capabilities):
+                entries.pop(b_key, None)
+            entries[(info.format, l_spec, "local", f"local-{idx}")] = info
 
         return sorted(
-            by_key.values(), key=lambda a: (a.format, a.supported_versions or "", a.entry_point)
+            entries.values(),
+            key=lambda a: (a.format, a.supported_versions or "", a.source, a.entry_point),
         )
 
-    def list_stores(self) -> list[AdapterInfo]:
-        """Return metadata for adapters providing a :class:`SessionStore` (lazy)."""
+    def list_stores(self, *, load: bool = False) -> list[AdapterInfo]:
+        """Return metadata for adapters providing a :class:`SessionStore`.
+
+        When ``load=False`` (default), returns built-in stores, locally registered stores, and
+        already-loaded plugin stores without calling ``ep.load()`` on unloaded plugins. Pass
+        ``load=True`` to load installed plugin entry points (isolating broken plugins with a
+        ``RuntimeWarning``) for complete third-party store discovery.
+        """
         out: list[AdapterInfo] = []
         seen_formats: set[str] = set()
-        for info, obj in self._local:
-            if isinstance(obj, (SessionStore, SimpleSessionStore)):
+        with self._lock:
+            locals_snap = list(self._local)
+        for info, obj in locals_snap:
+            if (
+                isinstance(obj, (SessionStore, SimpleSessionStore))
+                and info.format not in seen_formats
+            ):
                 out.append(info)
                 seen_formats.add(info.format)
+
         for ep in self._iter_plugin_entry_points():
             ep_key = f"{ep.name}={ep.value}"
-            loaded = self._plugin_loaded.get(ep_key)
+            with self._lock:
+                loaded = self._plugin_loaded.get(ep_key)
+            if loaded is None and load:
+                loaded = self._try_load_plugin_ep(ep)
             if loaded is not None:
                 info, obj = loaded
-                if isinstance(obj, (SessionStore, SimpleSessionStore)):
+                if (
+                    isinstance(obj, (SessionStore, SimpleSessionStore))
+                    and info.format not in seen_formats
+                ):
                     out.append(info)
                     seen_formats.add(info.format)
+
         if self._include_builtins:
             for key in _BUILTIN_ADAPTERS:
                 if key in seen_formats:
@@ -370,6 +482,8 @@ class AdapterRegistry:
                 adapter = self._get_builtin(key)
                 if isinstance(adapter, (SessionStore, SimpleSessionStore)):
                     out.append(self._builtin_info(key))
+                    seen_formats.add(key)
+
         out.sort(key=lambda a: a.format)
         return out
 
@@ -377,15 +491,18 @@ class AdapterRegistry:
         """Return ``(source_rank, info, adapter)`` candidates matching ``fmt``.
 
         Source rank: local (2) > plugin (1) > builtin (0).
+        Direct entry-point matches propagate load errors; fallback scans over unrelated plugin
+        entry-point names isolate broken plugins with a ``RuntimeWarning``.
         """
         norm = normalize_format_name(fmt)
         candidates: list[tuple[int, AdapterInfo, Any]] = []
 
-        for info, obj in self._local:
+        with self._lock:
+            locals_snap = list(self._local)
+        for info, obj in locals_snap:
             if info.format == norm:
                 candidates.append((2, info, obj))
 
-        # First load entry points whose name matches `norm` or `norm-*`.
         remaining_eps: list[metadata.EntryPoint] = []
         for ep in self._iter_plugin_entry_points():
             ep_norm = normalize_format_name(ep.name)
@@ -396,43 +513,42 @@ class AdapterRegistry:
             else:
                 remaining_eps.append(ep)
 
-        # If no plugin matched by entry-point key prefix, inspect any remaining plugins lazily
-        # (handles custom entry-point keys registering another canonical format name).
-        if not candidates and remaining_eps:
-            for ep in remaining_eps:
-                info, obj = self._load_plugin_ep(ep)
-                if info.format == norm:
-                    candidates.append((1, info, obj))
-
         if self._include_builtins and norm in _BUILTIN_ADAPTERS:
             info = self._builtin_info(norm)
             candidates.append((0, info, self._get_builtin(norm)))
 
+        if not candidates and remaining_eps:
+            for ep in remaining_eps:
+                loaded = self._try_load_plugin_ep(ep)
+                if loaded is not None:
+                    info, obj = loaded
+                    if info.format == norm:
+                        candidates.append((1, info, obj))
+
         return candidates
 
     def _all_loaded_adapters(self) -> list[tuple[int, AdapterInfo, Any]]:
-        """Load and return all registered adapters ordered local > plugin > builtin."""
-        out: list[tuple[int, AdapterInfo, Any]] = []
-        seen_local_keys: set[tuple[str, str | None]] = set()
-        for info, obj in self._local:
-            out.append((2, info, obj))
-            seen_local_keys.add((info.format, info.supported_versions))
+        """Load and return all registered adapters ordered local > plugin > builtin.
 
-        seen_plugin_keys: set[tuple[str, str | None]] = set()
+        Does not deduplicate across capabilities so a plugin implementing only ``Importer``
+        never shadows a built-in ``SessionStore`` or ``Detectable``. Broken plugins are isolated
+        with a ``RuntimeWarning``.
+        """
+        out: list[tuple[int, AdapterInfo, Any]] = []
+        with self._lock:
+            locals_snap = list(self._local)
+        for info, obj in locals_snap:
+            out.append((2, info, obj))
+
         for ep in self._iter_plugin_entry_points():
-            info, obj = self._load_plugin_ep(ep)
-            key = (info.format, info.supported_versions)
-            if key in seen_local_keys:
-                continue
-            out.append((1, info, obj))
-            seen_plugin_keys.add(key)
+            loaded = self._try_load_plugin_ep(ep)
+            if loaded is not None:
+                info, obj = loaded
+                out.append((1, info, obj))
 
         if self._include_builtins:
             for bkey in _BUILTIN_ADAPTERS:
                 info = self._builtin_info(bkey)
-                key = (info.format, info.supported_versions)
-                if key in seen_local_keys or key in seen_plugin_keys:
-                    continue
                 out.append((0, info, self._get_builtin(bkey)))
         return out
 
@@ -446,17 +562,23 @@ class AdapterRegistry:
                 f"Unknown adapter {format_spec!r}. Available adapters: {available}"
             )
         if spec.version is not None:
-            matched = [
-                c
-                for c in candidates
-                if version_matches(spec.version, adapter_supported_versions(c[2]))
-                or spec.version in adapter_export_versions(c[2])
-            ]
+            matched: list[tuple[int, AdapterInfo, Any]] = []
+            for c in candidates:
+                obj = c[2]
+                imp_match = isinstance(obj, (Importer, PathImporter)) and version_matches(
+                    spec.version, adapter_supported_versions(obj)
+                )
+                exp_match = isinstance(
+                    obj, (Exporter, PathExporter)
+                ) and spec.version in adapter_export_versions(obj)
+                if imp_match or exp_match:
+                    matched.append(c)
             if not matched:
                 raise UnsupportedFormatError(
                     f"No adapter for {spec.format!r} supports version {spec.version!r}."
                 )
             candidates = matched
+
         best_rank = max(c[0] for c in candidates)
         top = [c for c in candidates if c[0] == best_rank]
         if len(top) == 1:
@@ -468,9 +590,21 @@ class AdapterRegistry:
             if len(best) == 1:
                 return best[0][2]
         else:
-            unbounded = [c for c in top if adapter_supported_versions(c[2]) is None]
+            unbounded = [
+                c
+                for c in top
+                if canonicalize_version_specifier(adapter_supported_versions(c[2])) is None
+            ]
             if len(unbounded) == 1:
                 return unbounded[0][2]
+            if not unbounded:
+                ranked = [
+                    (specifier_version_rank(adapter_supported_versions(c[2])), c) for c in top
+                ]
+                best_vr = max(vr for vr, _ in ranked)
+                best = [c for vr, c in ranked if vr == best_vr]
+                if len(best) == 1:
+                    return best[0][2]
         names = tuple(c[1].entry_point or c[1].format for c in top)
         raise AmbiguousAdapterError(
             f"Multiple adapters matched {format_spec!r}; pin a version with '{spec.format}@<ver>'.",
@@ -478,7 +612,12 @@ class AdapterRegistry:
         )
 
     def get_importer(self, format_spec: str) -> Importer | PathImporter:
-        """Resolve an :class:`Importer` (or :class:`PathImporter`) matching ``format_spec``."""
+        """Resolve an :class:`Importer` (or :class:`PathImporter`) matching ``format_spec``.
+
+        When ``format_spec`` omits ``@version`` and multiple version-split importers are
+        registered without an unbounded default, automatically picks the highest version range
+        (raising :class:`AmbiguousAdapterError` only on an exact tie).
+        """
         spec = parse_format_spec(format_spec, canonicalize_atif=False)
         all_candidates = self._candidates_for_format(spec.format)
         if not all_candidates:
@@ -503,11 +642,11 @@ class AdapterRegistry:
                 f"(supported: {', '.join(ranges)})."
             )
 
-        # Precedence: higher source rank wins when overriding the same version spec;
-        # among surviving candidates, prefer highest version specificity when pinned.
+        # Normalize whitespace/clause order so '>=1.0, <2.0' overrides '>=1.0,<2.0'.
         by_spec: dict[str | None, list[tuple[int, AdapterInfo, Any]]] = {}
         for item in matched:
-            by_spec.setdefault(adapter_supported_versions(item[2]), []).append(item)
+            canon = canonicalize_version_specifier(adapter_supported_versions(item[2]))
+            by_spec.setdefault(canon, []).append(item)
         filtered: list[tuple[int, AdapterInfo, Any]] = []
         for group in by_spec.values():
             max_rank = max(item[0] for item in group)
@@ -529,9 +668,22 @@ class AdapterRegistry:
             top_rank = [c for c in filtered if c[0] == max_rank]
             if len(top_rank) == 1:
                 return cast(Importer | PathImporter, top_rank[0][2])
-            unbounded = [c for c in top_rank if adapter_supported_versions(c[2]) is None]
+            unbounded = [
+                c
+                for c in top_rank
+                if canonicalize_version_specifier(adapter_supported_versions(c[2])) is None
+            ]
             if len(unbounded) == 1:
                 return cast(Importer | PathImporter, unbounded[0][2])
+            if not unbounded:
+                # Auto-pick the highest version range when version-split importers exist.
+                ranked = [
+                    (specifier_version_rank(adapter_supported_versions(c[2])), c) for c in top_rank
+                ]
+                best_vr = max(vr for vr, _ in ranked)
+                winners = [c for vr, c in ranked if vr == best_vr]
+                if len(winners) == 1:
+                    return cast(Importer | PathImporter, winners[0][2])
 
         names = tuple(c[1].entry_point or c[1].format for c in filtered)
         raise AmbiguousAdapterError(
@@ -556,16 +708,15 @@ class AdapterRegistry:
 
         if spec.version is not None:
             exact = [c for c in exporters if spec.version in adapter_export_versions(c[2])]
-            wild = [c for c in exporters if not adapter_export_versions(c[2])]
-            pool = exact or wild
-            if not pool:
+            if not exact:
                 avail = sorted({v for c in exporters for v in adapter_export_versions(c[2])})
+                avail_msg = ", ".join(avail) if avail else "unversioned only"
                 raise UnsupportedFormatError(
                     f"Adapter {spec.format!r} does not support exporting version {spec.version!r} "
-                    f"(supported export versions: {', '.join(avail)})."
+                    f"(supported export versions: {avail_msg})."
                 )
-            max_rank = max(c[0] for c in pool)
-            winners = [c for c in pool if c[0] == max_rank]
+            max_rank = max(c[0] for c in exact)
+            winners = [c for c in exact if c[0] == max_rank]
             if len(winners) > 1:
                 raise AmbiguousAdapterError(
                     f"Multiple exporters matched {format_spec!r}.",
@@ -576,6 +727,17 @@ class AdapterRegistry:
         max_rank = max(c[0] for c in exporters)
         winners = [c for c in exporters if c[0] == max_rank]
         if len(winners) > 1:
+            # Auto-pick highest concrete export version if distinct exporters declare versions.
+            with_vers = [
+                (max(adapter_export_versions(c[2]), key=version_sort_key), c)
+                for c in winners
+                if adapter_export_versions(c[2])
+            ]
+            if len(with_vers) == len(winners):
+                best_ver = max((version_sort_key(v) for v, _ in with_vers))
+                top_v = [(v, c) for v, c in with_vers if version_sort_key(v) == best_ver]
+                if len(top_v) == 1:
+                    return cast(Exporter | PathExporter, top_v[0][1][2]), top_v[0][0]
             raise AmbiguousAdapterError(
                 f"Multiple exporters registered for {spec.format!r}; "
                 f"specify '{spec.format}@<version>'.",
@@ -611,17 +773,21 @@ class AdapterRegistry:
         return store
 
     def detect_bytes(self, data: BytesSource, *, filename: str | None = None) -> str | None:
-        """Return the unique registered adapter format name matching ``data``, or ``None``."""
+        """Return the unique registered harness adapter format matching ``data``, or ``None``.
+
+        Filters to :class:`Detectable` adapters before deduplicating per format so an
+        ``Importer``-only plugin never shadows a built-in detector.
+        """
         sample = _coerce_bytes(data)
         matches: list[str] = []
         seen_formats: set[str] = set()
         for _, info, adapter in self._all_loaded_adapters():
-            if info.format in seen_formats:
-                continue
             if not isinstance(adapter, Detectable):
                 continue
+            if info.format in seen_formats:
+                continue
+            seen_formats.add(info.format)
             if adapter.detect(sample, filename=filename):
-                seen_formats.add(info.format)
                 matches.append(info.format)
         if not matches:
             return None
@@ -634,19 +800,45 @@ class AdapterRegistry:
         )
 
     def detect(self, source: StreamSource, *, filename: str | None = None) -> str | None:
-        """Return the unique registered adapter format matching a path or seekable stream."""
+        """Return the unique registered harness adapter format matching a path or stream."""
+        sample, eff_name = self._sample_from_source(source, filename=filename)
+        return self.detect_bytes(sample, filename=eff_name)
+
+    def detect_source_bytes(
+        self, data: BytesSource, *, filename: str | None = None
+    ) -> FormatSpec | None:
+        """Detect ATIF (v1.x, v2.0 events, v2.0 trajectories) or a registered harness adapter."""
+        sample = _coerce_bytes(data)
+        atif_spec = _detect_atif_header(sample)
+        if atif_spec is not None:
+            return atif_spec
+        detected_fmt = self.detect_bytes(sample, filename=filename)
+        if detected_fmt is not None:
+            return FormatSpec(detected_fmt, None)
+        return None
+
+    def detect_source(
+        self, source: StreamSource, *, filename: str | None = None
+    ) -> FormatSpec | None:
+        """Detect ATIF or registered harness format from a file path or seekable stream."""
+        sample, eff_name = self._sample_from_source(source, filename=filename)
+        return self.detect_source_bytes(sample, filename=eff_name)
+
+    def _sample_from_source(
+        self, source: StreamSource, *, filename: str | None
+    ) -> tuple[bytes, str | None]:
         if isinstance(source, (bytes, bytearray)):
             raise TypeError(
-                "Expected a file path or stream; use detect_adapter_bytes() for raw bytes."
+                "Expected a file path or stream; use detect_adapter_bytes() / "
+                "detect_source_bytes() for raw bytes."
             )
         if isinstance(source, (str, os.PathLike)):
             path = Path(source).expanduser()
-            sample = _read_detect_sample_from_path(path)
-            return self.detect_bytes(sample, filename=filename or str(path))
+            return _read_detect_sample_from_path(path), filename or str(path)
         if isinstance(source, io.TextIOBase):
             if not source.seekable():
                 raise UnsupportedFormatError(
-                    "Cannot auto-detect adapter from a non-seekable text stream; "
+                    "Cannot auto-detect format from a non-seekable text stream; "
                     "pass from_format=<name> explicitly."
                 )
             pos = source.tell()
@@ -656,21 +848,19 @@ class AdapterRegistry:
                     text_chunk += source.readline()
             finally:
                 source.seek(pos)
-            return self.detect_bytes(
-                text_chunk.encode("utf-8"), filename=filename or _stream_filename(source)
-            )
+            return text_chunk.encode("utf-8"), filename or _stream_filename(source)
         if hasattr(source, "read"):
             bin_stream = cast(BinaryIO, source)
             if not bin_stream.seekable():
                 raise UnsupportedFormatError(
-                    "Cannot auto-detect adapter from a non-seekable binary stream; "
+                    "Cannot auto-detect format from a non-seekable binary stream; "
                     "pass from_format=<name> explicitly."
                 )
             eff_name = filename or _stream_filename(bin_stream)
             sample = _read_detect_sample_from_binary(
                 bin_stream, filename=eff_name, restore_pos=True
             )
-            return self.detect_bytes(sample, filename=eff_name)
+            return sample, eff_name
         raise TypeError(
             f"Expected a file path (str | os.PathLike) or open stream; got {type(source).__name__}."
         )
@@ -707,8 +897,8 @@ class AdapterRegistry:
         source: BinaryIO,
         destination: BinaryIO,
         *,
-        from_format: str | Importer | None = None,
-        to_format: str | Exporter = ATIF_V2_FORMAT,
+        from_format: str | Importer | PathImporter | None = None,
+        to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
         options: ConvertOptions | None = None,
         self_contained: bool = False,
         normalizer: ActionNormalizer | None = None,
@@ -754,7 +944,7 @@ class AdapterRegistry:
         self,
         data: BytesSource,
         *,
-        from_format: str | Importer | None = None,
+        from_format: str | Importer | PathImporter | None = None,
         options: ConvertOptions | None = None,
         self_contained: bool = False,
         normalizer: ActionNormalizer | None = None,
@@ -790,7 +980,7 @@ class AdapterRegistry:
         self,
         document: AtifTrajectoriesDocument,
         *,
-        to_format: str | Exporter = ATIF_V2_FORMAT,
+        to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
         options: ConvertOptions | None = None,
         on_finding: Callable[[Finding], None] | None = None,
     ) -> bytes:
@@ -805,7 +995,7 @@ class AdapterRegistry:
         self,
         source: StreamSource,
         *,
-        from_format: str | Importer | None = None,
+        from_format: str | Importer | PathImporter | None = None,
         options: ConvertOptions | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream ATIF-E ``EventRecord`` dicts from a file path or open stream (zero-dep)."""
@@ -817,7 +1007,7 @@ class AdapterRegistry:
         self,
         data: BytesSource,
         *,
-        from_format: str | Importer | None = None,
+        from_format: str | Importer | PathImporter | None = None,
         options: ConvertOptions | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream ATIF-E ``EventRecord`` dicts from an in-memory payload (zero-dep)."""
@@ -878,6 +1068,7 @@ class AdapterRegistry:
         options: ConvertOptions | None = None,
         self_contained: bool = False,
         normalizer: ActionNormalizer | None = None,
+        on_finding: Callable[[Finding], None] | None = None,
     ) -> list[tuple[SessionRef, AtifTrajectoriesDocument]]:
         """Load every discovered session from ``from_format``'s store."""
         out: list[tuple[SessionRef, AtifTrajectoriesDocument]] = []
@@ -888,6 +1079,7 @@ class AdapterRegistry:
                     options=options,
                     self_contained=self_contained,
                     normalizer=normalizer,
+                    on_finding=on_finding,
                 )
                 out.append((ref, doc))
         return out
@@ -901,14 +1093,14 @@ def reset_registry_cache() -> None:
     _DEFAULT_REGISTRY.reset_cache()
 
 
-def list_adapters() -> list[AdapterInfo]:
-    """Return metadata for all built-in and installed plugin adapters without loading plugins."""
-    return _DEFAULT_REGISTRY.list_adapters()
+def list_adapters(*, load: bool = False) -> list[AdapterInfo]:
+    """Return metadata for registered adapters (lazy by default; ``load=True`` loads plugins)."""
+    return _DEFAULT_REGISTRY.list_adapters(load=load)
 
 
-def list_stores() -> list[AdapterInfo]:
-    """Return metadata for adapters providing a :class:`SessionStore`."""
-    return _DEFAULT_REGISTRY.list_stores()
+def list_stores(*, load: bool = False) -> list[AdapterInfo]:
+    """Return metadata for session-store adapters (``load=True`` includes unloaded plugins)."""
+    return _DEFAULT_REGISTRY.list_stores(load=load)
 
 
 def get_adapter(format_spec: str) -> Any:
@@ -963,13 +1155,23 @@ def adapter_meta_extensions(
 
 
 def detect_adapter_bytes(data: BytesSource, *, filename: str | None = None) -> str | None:
-    """Return the unique registered adapter format name matching ``data``, or ``None``."""
+    """Return the unique registered harness adapter format matching ``data``, or ``None``."""
     return _DEFAULT_REGISTRY.detect_bytes(data, filename=filename)
 
 
 def detect_adapter(source: StreamSource, *, filename: str | None = None) -> str | None:
-    """Return the unique registered adapter format matching a file path or seekable stream."""
+    """Return the unique registered harness adapter format matching a file path or stream."""
     return _DEFAULT_REGISTRY.detect(source, filename=filename)
+
+
+def detect_source_bytes(data: BytesSource, *, filename: str | None = None) -> FormatSpec | None:
+    """Detect ATIF (v1.x, v2.0 events/trajectories) or a registered harness adapter from bytes."""
+    return _DEFAULT_REGISTRY.detect_source_bytes(data, filename=filename)
+
+
+def detect_source(source: StreamSource, *, filename: str | None = None) -> FormatSpec | None:
+    """Detect ATIF or a registered harness adapter from a file path or seekable stream."""
+    return _DEFAULT_REGISTRY.detect_source(source, filename=filename)
 
 
 def convert(
@@ -998,8 +1200,8 @@ def convert_stream(
     source: BinaryIO,
     destination: BinaryIO,
     *,
-    from_format: str | Importer | None = None,
-    to_format: str | Exporter = ATIF_V2_FORMAT,
+    from_format: str | Importer | PathImporter | None = None,
+    to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
     options: ConvertOptions | None = None,
     self_contained: bool = False,
     normalizer: ActionNormalizer | None = None,
@@ -1039,7 +1241,7 @@ def load(
 def load_bytes(
     data: BytesSource,
     *,
-    from_format: str | Importer | None = None,
+    from_format: str | Importer | PathImporter | None = None,
     options: ConvertOptions | None = None,
     self_contained: bool = False,
     normalizer: ActionNormalizer | None = None,
@@ -1070,7 +1272,7 @@ def dump(
 def dump_bytes(
     document: AtifTrajectoriesDocument,
     *,
-    to_format: str | Exporter = ATIF_V2_FORMAT,
+    to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
     options: ConvertOptions | None = None,
     on_finding: Callable[[Finding], None] | None = None,
 ) -> bytes:
@@ -1083,7 +1285,7 @@ def dump_bytes(
 def iter_events(
     source: StreamSource,
     *,
-    from_format: str | Importer | None = None,
+    from_format: str | Importer | PathImporter | None = None,
     options: ConvertOptions | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream ATIF v2.0 ``EventRecord`` dicts from a file path or open stream (zero-dep)."""
@@ -1093,7 +1295,7 @@ def iter_events(
 def iter_events_bytes(
     data: BytesSource,
     *,
-    from_format: str | Importer | None = None,
+    from_format: str | Importer | PathImporter | None = None,
     options: ConvertOptions | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream ATIF v2.0 ``EventRecord`` dicts from an in-memory payload (zero-dep)."""
@@ -1151,6 +1353,7 @@ def load_all(
     options: ConvertOptions | None = None,
     self_contained: bool = False,
     normalizer: ActionNormalizer | None = None,
+    on_finding: Callable[[Finding], None] | None = None,
 ) -> list[tuple[SessionRef, AtifTrajectoriesDocument]]:
     """Load every discovered session from ``from_format``'s store."""
     return _DEFAULT_REGISTRY.load_all(
@@ -1159,6 +1362,7 @@ def load_all(
         options=options,
         self_contained=self_contained,
         normalizer=normalizer,
+        on_finding=on_finding,
     )
 
 
@@ -1169,6 +1373,8 @@ __all__ = [
     "convert_stream",
     "detect_adapter",
     "detect_adapter_bytes",
+    "detect_source",
+    "detect_source_bytes",
     "discover_sessions",
     "dump",
     "dump_bytes",

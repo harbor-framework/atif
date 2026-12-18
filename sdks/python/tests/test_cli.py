@@ -19,11 +19,15 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
+import stat
 import sys
 from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from importlib import metadata
 from pathlib import Path
-from typing import Any, ClassVar
+from types import SimpleNamespace
+from typing import Any, BinaryIO, ClassVar
 
 import pytest
 
@@ -304,7 +308,8 @@ def test_cli_convert_stdout_stdin_and_dual_output(
     partial_ev = tmp_path / "no_partial.atif-e.jsonl"
     with monkeypatch.context() as mp:
         mp.setattr(
-            "atif.adapters.engine.consolidate_events",
+            atif,
+            "consolidate",
             lambda *_a, **_kw: (_ for _ in ()).throw(
                 MissingExtraError(package="pydantic", extra="pydantic")
             ),
@@ -818,3 +823,183 @@ def test_cli_validate_inspect_diff_and_broken_pipe(
         )
         assert main(["convert", str(cc), "-o", str(tmp_path / "fail.atif.jsonl")]) == 1
         capsys.readouterr()
+
+
+def test_cli_review_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover --session @version, agents --json loaded, --events-out, stdin atomic, and umask."""
+    from atif.adapters.registry import _DEFAULT_REGISTRY
+
+    # 1. atif agents --json reports loaded=False & capabilities=None for unloaded entry points.
+    ep_loaded = {"called": False}
+
+    class _LazyEP:
+        name = "lazy-cli-plugin"
+        value = "lazy_pkg:adapter"
+        dist = SimpleNamespace(version="1.2.3")
+
+        def load(self) -> Any:
+            ep_loaded["called"] = True
+            raise AssertionError("agents --json must stay lazy")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            metadata,
+            "entry_points",
+            lambda *, group="": (_LazyEP(),) if group == adapters.ENTRY_POINT_GROUP else (),
+        )
+        adapters.reset_registry_cache()
+        try:
+            assert main(["agents", "--json"]) == 0
+            data = {item["name"]: item for item in json.loads(capsys.readouterr().out)}
+            assert ep_loaded["called"] is False
+            assert data["lazy-cli-plugin"]["loaded"] is False
+            assert data["lazy-cli-plugin"]["capabilities"] is None
+            assert data["claude-code"]["loaded"] is True
+            assert "import" in data["claude-code"]["capabilities"]
+        finally:
+            mp.setattr(metadata, "entry_points", lambda *, group="": ())
+            adapters.reset_registry_cache()
+
+    # 2. --session ID with -o preserves pinned @version on --from.
+    session_file = tmp_path / "ver-sess.jsonl"
+    session_file.write_text("hi\n", encoding="utf-8")
+
+    class _VersionedStoreAdapter:
+        format = "ver-cli"
+        emits_format = adapters.ATIF_V2_EVENTS_FORMAT
+
+        def __init__(self, spec: str | None, tag: str) -> None:
+            self.supported_versions = spec
+            self._tag = tag
+
+        def discover(self, location: Any = None) -> list[SessionRef]:
+            del location
+            return [SessionRef(agent=self.format, session_id="s-ver", path=session_file)]
+
+        def import_stream(
+            self, source: BinaryIO, destination: BinaryIO, *, options: ConvertOptions | None = None
+        ) -> adapters.ConvertResult:
+            del source
+            return adapters.write_event_stream(
+                destination,
+                [
+                    {
+                        "type": "event",
+                        "trajectory_id": f"t-{self._tag}",
+                        "event": {
+                            "event_id": "e0",
+                            "timestamp": "2026-10-30T10:00:00Z",
+                            "trajectory": {"agent": {"name": self._tag}},
+                        },
+                    },
+                    {
+                        "type": "event",
+                        "trajectory_id": f"t-{self._tag}",
+                        "event": {
+                            "event_id": "e1",
+                            "timestamp": "2026-10-30T10:00:01Z",
+                            "step": {"source": "user", "content": [{"text": self._tag}]},
+                        },
+                    },
+                ],
+                options=options,
+            )
+
+    _DEFAULT_REGISTRY.register(_VersionedStoreAdapter(">=1.0,<2.0", "v1"))
+    _DEFAULT_REGISTRY.register(_VersionedStoreAdapter(">=2.0,<3.0", "v2"))
+    try:
+        pinned_out = tmp_path / "pinned.atif.jsonl"
+        assert (
+            main(
+                [
+                    "convert",
+                    "--from",
+                    "ver-cli@1.5",
+                    "--session",
+                    "s-ver",
+                    "-o",
+                    str(pinned_out),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        doc = atif.load_trajectories(pinned_out)
+        assert doc.trajectories[0].trajectory_id == "t-v1"
+    finally:
+        _DEFAULT_REGISTRY._local.clear()
+
+    # 3. --events-out runs the importer only ONCE (not twice!).
+    import_calls = {"count": 0}
+
+    class _CountingImporter:
+        format = "once-only"
+        emits_format = adapters.ATIF_V2_EVENTS_FORMAT
+
+        def import_stream(
+            self, source: BinaryIO, destination: BinaryIO, *, options: ConvertOptions | None = None
+        ) -> adapters.ConvertResult:
+            del source
+            import_calls["count"] += 1
+            return adapters.write_event_stream(
+                destination,
+                [
+                    {
+                        "type": "event",
+                        "trajectory_id": "t-once",
+                        "event": {
+                            "event_id": "e1",
+                            "timestamp": "2026-10-30T10:00:00Z",
+                            "step": {"source": "user", "content": [{"text": "once"}]},
+                        },
+                    }
+                ],
+                options=options,
+            )
+
+    _DEFAULT_REGISTRY.register(_CountingImporter())
+    try:
+        src_once = tmp_path / "once.log"
+        src_once.write_text("payload\n", encoding="utf-8")
+        once_traj = tmp_path / "once.atif.jsonl"
+        once_ev = tmp_path / "once.atif-e.jsonl"
+        assert (
+            main(
+                [
+                    "convert",
+                    str(src_once),
+                    "--from",
+                    "once-only",
+                    "-o",
+                    str(once_traj),
+                    "--events-out",
+                    str(once_ev),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert import_calls["count"] == 1
+        assert once_traj.exists() and once_ev.exists()
+    finally:
+        _DEFAULT_REGISTRY._local.clear()
+
+    # 4. Stdin -o writes atomically (no truncated file if conversion fails) & respects umask.
+    cc = _copy_fixture(tmp_path, "claude_code/minimal.jsonl", "umask_src.jsonl")
+    stdin_fail_out = tmp_path / "stdin_atomic.atif.jsonl"
+    _set_stdin_bytes(monkeypatch, b'{"not": "valid claude code"}\n')
+    assert main(["convert", "-", "--from", "claude-code", "-o", str(stdin_fail_out)]) == 1
+    capsys.readouterr()
+    assert not stdin_fail_out.exists()
+
+    old_umask = os.umask(0o022)
+    try:
+        umask_out = tmp_path / "umask_out.atif.jsonl"
+        assert main(["convert", str(cc), "-o", str(umask_out)]) == 0
+        capsys.readouterr()
+        mode = stat.S_IMODE(umask_out.stat().st_mode)
+        assert mode == 0o644
+    finally:
+        os.umask(old_umask)

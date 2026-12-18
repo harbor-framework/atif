@@ -94,6 +94,7 @@ class AdapterInfo:
     emits_format: EmitsFormat = ATIF_V2_EVENTS_FORMAT
     capabilities: tuple[AdapterCapability, ...] = ()
     entry_point: str = ""
+    loaded: bool = True
 
     def __post_init__(self) -> None:
         norm = normalize_format_name(self.format)
@@ -357,6 +358,18 @@ def adapter_default_locations(adapter: Any) -> tuple[str, ...]:
     return tuple(str(loc) for loc in raw)
 
 
+def adapter_allow_empty_output(adapter: Any) -> bool:
+    """Return ``True`` if ``adapter`` explicitly permits valid empty-result outputs (e.g. OTLP)."""
+    return bool(getattr(adapter, "allow_empty_output", False))
+
+
+def adapter_runtime_id(info: AdapterInfo) -> str:
+    """Build a diagnostic identifier distinguishing built-in, plugin, and local adapters."""
+    if info.entry_point and info.entry_point != info.format:
+        return f"{info.format}:{info.entry_point}"
+    return f"{info.format}:{info.source}"
+
+
 def adapter_capabilities(adapter: Any) -> tuple[AdapterCapability, ...]:
     """Inspect which capability protocols ``adapter`` implements."""
     caps: list[AdapterCapability] = []
@@ -463,10 +476,12 @@ __all__ = [
     "StoreSession",
     "StreamSource",
     "adapter_accepts_format",
+    "adapter_allow_empty_output",
     "adapter_capabilities",
     "adapter_default_locations",
     "adapter_emits_format",
     "adapter_export_versions",
+    "adapter_runtime_id",
     "adapter_supported_versions",
     "get_adapter_info",
     "has_step_or_action_events",

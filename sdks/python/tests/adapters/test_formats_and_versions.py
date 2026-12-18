@@ -23,9 +23,11 @@ from atif.adapters.formats import (
     ATIF_V2_EVENTS_FORMAT,
     ATIF_V2_FORMAT,
     FormatSpec,
+    canonicalize_version_specifier,
     parse_format_spec,
     parse_version,
     specifier_specificity,
+    specifier_version_rank,
     validate_version_specifier,
     version_matches,
     version_sort_key,
@@ -111,15 +113,43 @@ def test_pep440_version_ordering_and_specifiers() -> None:
     # Specificity ranking: exact (3) > bounded/wildcard/~= (2) > half-bounded (1) > any (0).
     assert specifier_specificity("2.1.34") == 3
     assert specifier_specificity("==2.1.34") == 3
+    assert specifier_specificity(">=1.0,==1.2.3") == 3
     assert specifier_specificity(">=0.177.1, <0.180.0") == 2
     assert specifier_specificity("==1.2.*") == 2
+    assert specifier_specificity(">=1.0,==1.2.*") == 2
+    assert specifier_specificity("!=1.0,==1.2.*") == 2
     assert specifier_specificity("~=1.4.2") == 2
     assert specifier_specificity(">=2.0") == 1
     assert specifier_specificity(None) == 0
     assert specifier_specificity("*") == 0
 
+    # Canonical specifier normalization collapses whitespace and clause order.
+    assert canonicalize_version_specifier(None) is None
+    assert canonicalize_version_specifier("*") is None
+    assert canonicalize_version_specifier(">=1.0, <2.0") == canonicalize_version_specifier(
+        "<2.0,>=1.0"
+    )
+
     # Highest version sorting favors PEP 440 semantic order.
     assert max(["1.9.0", "1.10.0", "2.0.0rc1", "2.0.0"], key=version_sort_key) == "2.0.0"
+
+    # specifier_version_rank orders open-ended > higher upper > lower upper cleanly.
+    ranked_specs = [
+        None,
+        "2026-01-alpha",
+        "==1.0.0",
+        "==1.2.9",
+        "==1.2.*",
+        "~=1.4.0",
+        ">=1.0,<2.0,<=1.5",
+        ">=1.0,<2.0",
+        ">=1.5,<2.0",
+        ">=1.0",
+        ">=2.0",
+    ]
+    ranks = [specifier_version_rank(s) for s in ranked_specs]
+    assert ranks == sorted(ranks)
+    assert len(set(ranks)) == len(ranks)
 
 
 def test_invalid_version_specifiers_rejected() -> None:

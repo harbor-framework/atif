@@ -37,11 +37,13 @@ import re
 import stat
 import sys
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 import atif
 from atif import adapters
+from atif.adapters.engine import _create_umask_temp_file, atomic_write_bytes
 from atif.adapters.formats import (
     ATIF_V2_EVENTS_FORMAT,
     ATIF_V2_FORMAT,
@@ -201,9 +203,10 @@ def _cmd_agents(args: argparse.Namespace) -> int:
 
     registered = adapters.list_adapters()
     if args.json:
+        builtin_only = adapters.AdapterRegistry(include_builtins=True, include_entry_points=False)
         rows: list[dict[str, Any]] = []
         for a in registered:
-            store = adapters.find_session_store(a.format) if a.source == "builtin" else None
+            store = builtin_only.find_session_store(a.format) if a.source == "builtin" else None
             locs = list(adapter_default_locations(store)) if store is not None else []
             rows.append(
                 {
@@ -212,7 +215,8 @@ def _cmd_agents(args: argparse.Namespace) -> int:
                     "label": a.label,
                     "version": a.version,
                     "source": a.source,
-                    "capabilities": list(a.capabilities),
+                    "loaded": a.loaded,
+                    "capabilities": list(a.capabilities) if a.loaded else None,
                     "supported_versions": a.supported_versions,
                     "export_versions": list(a.export_versions),
                     "log_roots": locs,
@@ -221,7 +225,7 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         print(json.dumps(rows, indent=2))
         return 0
     for a in registered:
-        caps = ",".join(a.capabilities) if a.capabilities else "plugin"
+        caps = ",".join(a.capabilities) if a.loaded and a.capabilities else "unloaded plugin"
         print(f"{a.format:14s}  {a.label:14s}  v{a.version}  ({a.source}; {caps})")
     return 0
 
@@ -270,34 +274,94 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_events_sidecar(
+def _convert_with_events_sidecar(
     source_bytes: bytes | None,
     source_path: Path | None,
     *,
     from_format: str,
+    out_file: Path | None,
     events_out: Path,
     options: adapters.ConvertOptions,
-) -> None:
+    self_contained: bool,
+) -> adapters.ConvertResult:
+    """Run the importer once into ATIF-E events, consolidate to ATIF v2.0, and write atomically."""
     if source_path is not None:
-        adapters.convert(
-            source_path,
-            events_out,
-            from_format=from_format,
-            to_format=ATIF_V2_EVENTS_FORMAT,
-            options=options,
+        events_out.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ev = _create_umask_temp_file(events_out.parent)
+        try:
+            ev_res = adapters.convert(
+                source_path,
+                tmp_ev,
+                from_format=from_format,
+                to_format=ATIF_V2_EVENTS_FORMAT,
+                options=options,
+            )
+            if out_file is not None:
+                cons_res = adapters.convert(
+                    tmp_ev,
+                    out_file,
+                    from_format=ATIF_V2_EVENTS_FORMAT,
+                    to_format=ATIF_V2_FORMAT,
+                    options=options,
+                    self_contained=self_contained,
+                )
+            else:
+                traj_buf = io.BytesIO()
+                with tmp_ev.open("rb") as ev_fh:
+                    cons_res = adapters.convert_stream(
+                        ev_fh,
+                        traj_buf,
+                        from_format=ATIF_V2_EVENTS_FORMAT,
+                        to_format=ATIF_V2_FORMAT,
+                        options=options,
+                        self_contained=self_contained,
+                    )
+                _write_stdout_bytes(traj_buf.getvalue())
+            os.replace(tmp_ev, events_out)
+        except BaseException:
+            with suppress(OSError):
+                tmp_ev.unlink(missing_ok=True)
+            raise
+        return adapters.ConvertResult(
+            records_written=cons_res.records_written,
+            findings=ev_res.findings + cons_res.findings,
+            from_format=ev_res.from_format,
+            to_format=ATIF_V2_FORMAT,
+            adapter_ids=ev_res.adapter_ids + cons_res.adapter_ids,
         )
-        return
+
     assert source_bytes is not None
-    buf = io.BytesIO()
-    adapters.convert_stream(
+    ev_buf = io.BytesIO()
+    ev_res = adapters.convert_stream(
         io.BytesIO(source_bytes),
-        buf,
+        ev_buf,
         from_format=from_format,
         to_format=ATIF_V2_EVENTS_FORMAT,
         options=options,
     )
-    events_out.parent.mkdir(parents=True, exist_ok=True)
-    events_out.write_bytes(buf.getvalue())
+    ev_bytes = ev_buf.getvalue()
+    traj_buf = io.BytesIO()
+    cons_res = adapters.convert_stream(
+        io.BytesIO(ev_bytes),
+        traj_buf,
+        from_format=ATIF_V2_EVENTS_FORMAT,
+        to_format=ATIF_V2_FORMAT,
+        options=options,
+        self_contained=self_contained,
+    )
+    # Write both files only after consolidation succeeds (no partial sidecar on error).
+    if out_file is not None:
+        atomic_write_bytes(out_file, traj_buf.getvalue())
+    else:
+        _write_stdout_bytes(traj_buf.getvalue())
+    atomic_write_bytes(events_out, ev_bytes)
+    return adapters.ConvertResult(
+        records_written=cons_res.records_written,
+        findings=ev_res.findings + cons_res.findings,
+        from_format=ev_res.from_format,
+        to_format=ATIF_V2_FORMAT,
+        adapter_ids=ev_res.adapter_ids + cons_res.adapter_ids,
+    )
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
@@ -356,16 +420,33 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 _check_not_same_file(out_file, ref.path)
             if events_out is not None:
                 _check_not_same_file(events_out, ref.path)
-            if out_file is not None:
+            if events_out is not None and ref.path is not None:
+                result = _convert_with_events_sidecar(
+                    None,
+                    ref.path,
+                    from_format=args.from_format,
+                    out_file=out_file,
+                    events_out=events_out,
+                    options=opts,
+                    self_contained=args.self_contained,
+                )
+            elif out_file is not None:
                 result = opened.convert(
                     ref,
                     out_file,
+                    from_format=args.from_format,
                     to_format=args.to_format,
                     options=opts,
                     self_contained=args.self_contained,
                 )
                 if events_out is not None:
-                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                    opened.convert(
+                        ref,
+                        events_out,
+                        from_format=args.from_format,
+                        to_format=ATIF_V2_EVENTS_FORMAT,
+                        options=opts,
+                    )
             else:
                 out_buf = io.BytesIO()
                 if ref.path is not None:
@@ -404,7 +485,13 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                         to_format=str(to_spec),
                     )
                 if events_out is not None:
-                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                    opened.convert(
+                        ref,
+                        events_out,
+                        from_format=args.from_format,
+                        to_format=ATIF_V2_EVENTS_FORMAT,
+                        options=opts,
+                    )
                 _write_stdout_bytes(out_buf.getvalue())
         _print_findings_stderr(result.findings)
         return 1 if result.has_errors else 0
@@ -430,16 +517,33 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         if events_out is not None:
             _check_not_same_file(events_out, ref.path)
         with adapters.open_store(ref.agent) as opened:
-            if out_file is not None:
+            if events_out is not None and ref.path is not None:
+                result = _convert_with_events_sidecar(
+                    None,
+                    ref.path,
+                    from_format=resolved_fmt,
+                    out_file=out_file,
+                    events_out=events_out,
+                    options=opts,
+                    self_contained=args.self_contained,
+                )
+            elif out_file is not None:
                 result = opened.convert(
                     ref,
                     out_file,
+                    from_format=resolved_fmt,
                     to_format=args.to_format,
                     options=opts,
                     self_contained=args.self_contained,
                 )
                 if events_out is not None:
-                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                    opened.convert(
+                        ref,
+                        events_out,
+                        from_format=resolved_fmt,
+                        to_format=ATIF_V2_EVENTS_FORMAT,
+                        options=opts,
+                    )
             else:
                 out_buf = io.BytesIO()
                 if ref.path is not None:
@@ -478,7 +582,13 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                         to_format=str(to_spec),
                     )
                 if events_out is not None:
-                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                    opened.convert(
+                        ref,
+                        events_out,
+                        from_format=resolved_fmt,
+                        to_format=ATIF_V2_EVENTS_FORMAT,
+                        options=opts,
+                    )
                 _write_stdout_bytes(out_buf.getvalue())
         _print_findings_stderr(result.findings)
         return 1 if result.has_errors else 0
@@ -488,34 +598,37 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         raw = _read_stdin_bytes()
         resolved_from: str | None = args.from_format
         if resolved_from is None:
-            from atif.adapters.engine import _detect_source_spec_bytes
-            from atif.adapters.registry import _DEFAULT_REGISTRY
-
-            detected = _detect_source_spec_bytes(_DEFAULT_REGISTRY, raw)
+            detected = adapters.detect_source_bytes(raw)
             if detected is None:
                 raise UnsupportedFormatError(
                     "Could not auto-detect format from stdin; pass --from FORMAT."
                 )
             resolved_from = str(detected)
             print(f"detected format: {resolved_from} (<stdin>)", file=sys.stderr)
-        out_buf = io.BytesIO()
-        result = adapters.convert_stream(
-            io.BytesIO(raw),
-            out_buf,
-            from_format=resolved_from,
-            to_format=args.to_format,
-            options=opts,
-            self_contained=args.self_contained,
-        )
         if events_out is not None:
-            _write_events_sidecar(
-                raw, None, from_format=resolved_from, events_out=events_out, options=opts
+            result = _convert_with_events_sidecar(
+                raw,
+                None,
+                from_format=resolved_from,
+                out_file=out_file,
+                events_out=events_out,
+                options=opts,
+                self_contained=args.self_contained,
             )
-        if out_file is not None:
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            out_file.write_bytes(out_buf.getvalue())
         else:
-            _write_stdout_bytes(out_buf.getvalue())
+            out_buf = io.BytesIO()
+            result = adapters.convert_stream(
+                io.BytesIO(raw),
+                out_buf,
+                from_format=resolved_from,
+                to_format=args.to_format,
+                options=opts,
+                self_contained=args.self_contained,
+            )
+            if out_file is not None:
+                atomic_write_bytes(out_file, out_buf.getvalue())
+            else:
+                _write_stdout_bytes(out_buf.getvalue())
         _print_findings_stderr(result.findings)
         return 1 if result.has_errors else 0
 
@@ -539,14 +652,10 @@ def _cmd_convert(args: argparse.Namespace) -> int:
 
     resolved_from = args.from_format
     if resolved_from is None:
-        from atif.adapters.engine import _detect_source_spec_bytes
-        from atif.adapters.registry import _DEFAULT_REGISTRY, _read_detect_sample_from_path
-
         try:
-            sample = _read_detect_sample_from_path(src_path)
+            detected = adapters.detect_source(src_path)
         except OSError as exc:
             raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
-        detected = _detect_source_spec_bytes(_DEFAULT_REGISTRY, sample, filename=str(src_path))
         if detected is None:
             raise UnsupportedFormatError(
                 f"Could not auto-detect format for {src_path}; pass --from FORMAT."
@@ -554,7 +663,17 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         resolved_from = str(detected)
         print(f"detected format: {resolved_from} ({src_path.name})", file=sys.stderr)
 
-    if out_file is not None:
+    if events_out is not None:
+        result = _convert_with_events_sidecar(
+            None,
+            src_path,
+            from_format=resolved_from,
+            out_file=out_file,
+            events_out=events_out,
+            options=opts,
+            self_contained=args.self_contained,
+        )
+    elif out_file is not None:
         result = adapters.convert(
             src_path,
             out_file,
@@ -563,10 +682,6 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             options=opts,
             self_contained=args.self_contained,
         )
-        if events_out is not None:
-            _write_events_sidecar(
-                None, src_path, from_format=resolved_from, events_out=events_out, options=opts
-            )
     else:
         out_buf = io.BytesIO()
         with src_path.open("rb") as in_fh:
@@ -577,10 +692,6 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 to_format=args.to_format,
                 options=opts,
                 self_contained=args.self_contained,
-            )
-        if events_out is not None:
-            _write_events_sidecar(
-                None, src_path, from_format=resolved_from, events_out=events_out, options=opts
             )
         _write_stdout_bytes(out_buf.getvalue())
 
