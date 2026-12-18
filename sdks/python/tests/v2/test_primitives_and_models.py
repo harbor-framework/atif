@@ -560,3 +560,21 @@ def test_direct_submodule_import_resolves_forward_refs() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_ts_key_extreme_year_leap_second_raises_value_error_not_overflow() -> None:
+    from atif.hydration import _safe_ts_key
+
+    # Local 23:59:60-01:00 is 00:59:60 UTC of the next day: not a valid leap second, and the
+    # UTC conversion would overflow past year 9999.
+    with pytest.raises(ValueError, match="leap second"):
+        v2.ts_key("9999-12-31T23:59:60-01:00")
+    assert _safe_ts_key("9999-12-31T23:59:60-01:00") is None
+
+    # 00:59:60+01:00 is UTC 23:59:60 of the previous day, which would underflow year 1 if
+    # converted; it is a valid leap second and equals the next second.
+    assert v2.ts_key("0001-01-01T00:59:60+01:00") == v2.ts_key("0001-01-01T00:00:00Z")
+
+    # 00:00:60+01:00 is UTC 23:00:00 (not 23:59), so it is rejected.
+    with pytest.raises(ValueError, match="leap second"):
+        v2.ts_key("0001-01-01T00:00:60+01:00")

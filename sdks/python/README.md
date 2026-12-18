@@ -8,22 +8,33 @@ Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** 
 - **Pure-fold consolidation & standalone hydration:** Non-destructive, repeatable `StreamConsolidator` / `consolidate()` (Delta Mode & Self-Contained Mode) and idempotent Phase 3 `hydrate()` / `hydrate_trajectory()`.
 - **Lossless bidirectional `v1.x ↔ v2.0` migration:** Resolver-backed `upgrade_v1()` (forward `continued_trajectory_ref` chains, embedded & external subagents, sandboxed `media_root` SHA-256 digests, promote-by-copy `com.harborframework.v1` round-trip metadata) and multi-root `downgrade_to_v1()` guaranteed to produce valid `atif.v1.Trajectory` models.
 - **Action-scoped canonical normalization:** Opt-in `ActionNormalizer` protocol, `ActionNormalizerChain`, `NoopActionNormalizer`, `fold_tool_name`, and pure `normalize_*_actions()` helpers (built-in cross-harness mapping tables arrive in Wave 2; see [`ROADMAP.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/ROADMAP.md)).
+- **Harness adapters (`atif.adapters`):** Zero-dependency adapters that turn native agent logs into ATIF v2.0 events for Antigravity (`antigravity-cli`, covering CLI, App, and IDE), Claude Code (`claude-code`), Codex CLI (`codex`), Cursor (`cursor-cli`), and OpenTelemetry OTLP traces and GenAI logs (`otel`). Third-party packages add adapters through the `atif.adapters` entry-point group.
+- **`atif` command line tool:** `agents`, `sessions`, `convert`, `sync`, `migrate`, `consolidate`, `validate`, `inspect`, and `diff`.
 - **Lazy import isolation:** Top-level `atif` uses PEP 562 lazy attribute lookup so `import atif.v1` never loads `atif.v2`, and loading ATIF v2 documents never loads `atif.v1`. Model classes live strictly under `atif.v1` and `atif.v2` (never re-exported at top level).
 - **Versioning policy:** The SDK follows SemVer independently of spec minor releases; `atif.SCHEMA_VERSION` (`"ATIF-v2.0"`) declares the supported specification version.
 
 ## Installation
 
-This release candidate requires Python 3.12 or later. Pin the version to try it.
+Requires Python 3.12 or later. The package version follows its own semantic versioning and is independent of the spec version: `atif` 2.0.0 reads and writes ATIF v1.0 to v1.8 and v2.0.
 
 ```bash
 # Zero-dependency core (EventWriter with dict/Mapping, iter_raw_records, write_raw_records, detect_format, blobs, findings, errors)
-pip install 'atif==2.0.0rc1'          # or: uv add 'atif==2.0.0rc1'
+pip install atif               # or: uv add atif
 
 # Full SDK with Pydantic models, typed I/O, validation, consolidation, hydration, migration, and normalization
-pip install 'atif[pydantic]==2.0.0rc1'   # or: uv add 'atif[pydantic]==2.0.0rc1'
+pip install 'atif[pydantic]'   # or: uv add 'atif[pydantic]'
 ```
 
 Importing a Pydantic-backed module (`atif.v1`, `atif.v2`, `atif.validation`, `atif.hydration`, `atif.consolidation`, `atif.migration`, `atif.normalization`) or calling a typed codec helper (`load`, `loads`, `load_trajectories`, `dump`, `dumps`, `iter_records`, `write_records`, `parse_record`, `dump_record`) without `pydantic` installed raises `atif.MissingExtraError` (a subclass of both `AtifError` and `ImportError`).
+
+The harness adapters and the `atif` CLI are included in the package.
+
+| Extra | Adds |
+| :--- | :--- |
+| `atif[pydantic]` | Typed models, validation, consolidation, hydration, migration, and normalization |
+| `atif[adapters]` | Harness adapters (no extra dependencies today) |
+| `atif[cli]` | The `atif` command line tool and its Pydantic dependency |
+| `atif[all]` | Everything above |
 
 ## Quickstart
 
@@ -170,6 +181,41 @@ class BashNormalizer:
 chain = atif.ActionNormalizerChain([BashNormalizer(), atif.NoopActionNormalizer()])
 enriched_doc = atif.normalize_document_actions(v2_doc, chain, overwrite=False)
 ```
+
+### Convert Native Agent Logs (`atif.adapters`)
+
+```python
+from atif import adapters
+
+# File-to-file conversion via the ATIF v2.0 hub (to_format defaults to "atif@2.0")
+result = adapters.convert("session.jsonl", "trace.atif.jsonl", from_format="claude-code")
+for finding in result.findings:
+    print(f"{finding.severity}: {finding.message}")
+
+# Strongly typed ATIF SDK objects (in-memory, no temp files) & zero-dep event streaming
+events = list(adapters.iter_events("session.jsonl"))  # plain ATIF-E dicts, zero dependencies
+doc = adapters.load("session.jsonl")  # consolidated AtifTrajectoriesDocument (atif[pydantic])
+
+# In-memory raw payloads use iter_events_bytes() / load_bytes().
+for info in adapters.list_adapters():
+    print(info.format, info.label, info.capabilities)
+```
+
+The same conversions are available from the command line (`convert`, `migrate`, and `consolidate` accept `-` for stdin and write to stdout by default; pass `-o FILE` to save):
+
+```bash
+atif agents                                                        # supported adapters and capabilities
+atif sessions --from claude-code                                   # recent native sessions (with session IDs)
+atif convert session.jsonl --from claude-code -o session.atif.jsonl # omit -o to write to stdout
+atif convert --from codex --latest                                 # newest local Codex session -> stdout
+atif convert otlp-export.jsonl --to atif-e@2.0 -o run.atif-e.jsonl # zero-dep event stream
+atif sync --from claude-code --out ./atif-out                      # sync all sessions from a SessionStore
+atif migrate trajectory.json --to v2                               # ATIF v1 <-> v2 migration -> stdout
+atif validate --strict session.atif.jsonl                          # files, dirs, or '-'; --json for CI
+atif inspect session.atif.jsonl
+```
+
+To add a harness, see the [Write an Adapter](https://atif.harborframework.com/guides/writing-an-adapter) guide.
 
 ## Migrating from `atif==1.8.0` to `2.0.0`
 

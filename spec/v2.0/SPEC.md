@@ -3,8 +3,8 @@ title: "ATIF v2.0 Specification"
 description: "Core normative specification for Agent Trajectory Interchange Format v2.0 (dual-mode NDJSON, lineage, streaming consolidation, and canonical actions)."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
-release_date: "2026-11-25"
+status: "final"
+release_date: "2026-12-18"
 doc_type: "spec"
 order: 1
 source_ref: "harbor-framework/harbor#4134"
@@ -14,8 +14,8 @@ supersedes: "1.8"
 # Agent Trajectory Interchange Format (ATIF) v2.0 Specification
 
 - **Schema Version**: `ATIF-v2.0`
-- **Status**: Draft
-- **Released**: 2026-11-25
+- **Status**: Final
+- **Released**: 2026-12-18
 - **Supersedes**: [ATIF v1.8 Specification](../v1.8/SPEC.md)
 - **Origin**: [Harbor RFC 0004 (PR #4134)](https://github.com/harbor-framework/harbor/pull/4134)
 - **Companion Documents**:

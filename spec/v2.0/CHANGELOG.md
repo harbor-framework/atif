@@ -3,8 +3,8 @@ title: "ATIF v2.0 Changelog"
 description: "Summary of architectural changes, new features, and breaking changes from ATIF v1.8 to ATIF v2.0."
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
-status: "draft"
-release_date: "2026-11-25"
+status: "final"
+release_date: "2026-12-18"
 doc_type: "changelog"
 order: 90
 source_ref: "harbor-framework/harbor#4134"
@@ -13,8 +13,8 @@ supersedes: "1.8"
 
 # ATIF v2.0 Changelog
 
-- **Status**: Draft
-- **Released**: 2026-11-25
+- **Status**: Final
+- **Released**: 2026-12-18
 - **Schema Version**: `ATIF-v2.0`
 - **Supersedes**: [ATIF v1.8](../v1.8/SPEC.md)
 - **Provenance**: [Harbor RFC 0004 (PR #4134)](https://github.com/harbor-framework/harbor/pull/4134)

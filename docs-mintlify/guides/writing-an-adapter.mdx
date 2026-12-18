@@ -1,0 +1,339 @@
+---
+title: "Write an Adapter"
+sidebarTitle: "Write an Adapter"
+description: "Build bidirectional ATIF v2.0 harness adapters using colocated capability protocols, a single atif.adapters entry point, or unregistered local adapter instances."
+---
+
+An adapter translates between a native agent harness format and **ATIF v2.0**. ATIF v2.0 acts as the canonical hub: every adapter converts native logs into ATIF v2.0 (`.atif-e.jsonl` events or `.atif.jsonl` trajectories) and/or exports ATIF v2.0 back into a native format.
+
+When converting between two non-ATIF formats (`A -> B`), the SDK routes automatically through ATIF v2.0 (`A -> atif@2.0 -> B`) and aggregates structured `Finding` diagnostics from every hop into a single `ConvertResult`.
+
+## Architecture: Colocated Capability Protocols
+
+Each harness lives in **one colocated class** implementing whichever `@runtime_checkable` protocols it supports (pure structural typing — no base class required):
+
+- **`Importer`**: reads a **finite** native binary stream and writes ATIF v2.0 NDJSON (`import_stream(source: BinaryIO, destination: BinaryIO, *, options=None) -> ConvertResult`), avoiding temporary files for stdin, pipes, and bounded HTTP payloads. Declares optional PEP 440 `supported_versions` (e.g. `">=0.177.1,<0.180.0"`) and `emits_format` (`"atif-e@2.0"` by default, auto-consolidated by core when callers ask for `"atif@2.0"`). For unbounded live telemetry such as split, out-of-order OTLP `/v1/traces` + `/v1/logs` HTTP batches, use `atif.adapters.otel` (`OtlpBuffer` or staged helpers) rather than `convert_stream()`.
+- **`Exporter`**: exports an ATIF v2.0 stream into concrete native wire version(s) declared in `export_versions` (`export_stream(source: BinaryIO, destination: BinaryIO, *, target_version=None, options=None) -> ConvertResult`).
+- **`PathImporter` / `PathExporter`** *(optional)*: `Path -> Path` fast paths for Rust/PyO3 native file I/O or companion-file harnesses.
+- **`SessionStore` / `SimpleSessionStore`** *(optional)*: discovers local sessions for `open_store()`, `discover_sessions()`, `atif sessions`, `--latest` / `--session ID`, and `atif sync`. File-per-session harnesses can mix in `FilesystemSessionMixin` or implement a lightweight `discover(root=None) -> Iterator[SessionRef]` method; database-backed harnesses implement `open(location) -> ContextManager[StoreSession]`.
+- **`Detectable`** *(optional)*: implements `detect(sample: bytes, *, filename=None) -> bool` for content sniffing when `from_format` is omitted.
+
+## Built-in Adapters
+
+Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Five zero-dependency adapters ship under `sdks/python/src/atif/adapters/`:
+
+| Format | Harness | Capabilities | Default local store locations |
+| :--- | :--- | :--- | :--- |
+| `antigravity-cli` | Antigravity (CLI, App, IDE) | `import`, `store` | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, `~/.gemini/antigravity-ide`, `~/.agy/antigravity-cli` |
+| `claude-code` | Claude Code | `import`, `store` | `~/.claude`, `~/.config/claude` |
+| `codex` | Codex CLI | `import`, `store` | `~/.codex` |
+| `cursor-cli` | Cursor | `import`, `store` | `~/.cursor` |
+| `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
+
+<Note>
+  **Live OTLP HTTP receivers & durable staging:** `OtelAdapter` targets finite exported OTLP files and payloads. For live HTTP ingestion of split, out-of-order `/v1/traces` and `/v1/logs` batches, import from `atif.adapters.otel`: `OtlpBuffer`, `OtlpLimits`, and `OtlpLimitError` (for example, to map oversized requests to HTTP `413`), or the staged `extract_otel_span_records`, `extract_otel_log_records`, and `reconstruct_otlp_requests_from_staged` helpers for durable cross-request correlation.
+</Note>
+
+### Which Function Should I Call?
+
+Default consolidated conversions (`to_format="atif@2.0"`), typed loading (`load()` / `load_bytes()`), and exporting (`dump()` / `dump_bytes()`) require **`atif[pydantic]`**; raw event conversion (`to_format="atif-e@2.0"`) and `iter_events()` / `iter_events_bytes()` are **zero-dependency**.
+
+| Function | Use when you want to... | Requires `atif[pydantic]`? |
+| :--- | :--- | :--- |
+| `adapters.convert(src, dst, ...)` | Convert a file or directory atomically between any two formats via ATIF v2.0 | Yes for `atif@2.0` (default) & cross-harness; **No** for `to_format="atif-e@2.0"` |
+| `adapters.convert_stream(src, dst, ...)` | Convert a finite `BinaryIO` stream (stdin/stdout, pipes, bounded HTTP bodies) | Yes for `atif@2.0` (default); **No** for `to_format="atif-e@2.0"` |
+| `adapters.load(src)` / `load_bytes(raw)` | Parse any format into a typed `AtifTrajectoriesDocument` in memory | Yes |
+| `adapters.dump(doc, dst)` / `dump_bytes(doc)` | Export a typed `AtifTrajectoriesDocument` to ATIF v2.0, v1.x, or a native `Exporter` | Yes |
+| `adapters.iter_events(src)` / `iter_events_bytes(raw)` | Stream raw ATIF v2.0 `EventRecord` dicts with minimal memory | **No** (zero-dependency) |
+| `adapters.open_store(fmt)` | Discover and convert/load sessions from a harness `SessionStore` | Only for `store.load()` / `to_format="atif@2.0"` |
+| `atif.adapters.otel.OtlpBuffer` & staged helpers | Ingest live, split, out-of-order OTLP `/v1/traces` + `/v1/logs` HTTP batches | **No** (zero-dependency) |
+
+Top-level helpers in `atif.adapters` match `atif.load` / `atif.dump` and support file-to-file, stream-to-stream, typed SDK objects, and session stores:
+
+```python
+import io
+from atif import adapters
+
+# File-to-file conversion via the ATIF v2.0 hub (to_format defaults to "atif@2.0")
+result = adapters.convert("session.jsonl", "trace.atif.jsonl", from_format="claude-code")
+for finding in result.findings:
+    print(f"{finding.severity}: {finding.message}")
+
+# Zero-dependency raw event conversion (no pydantic required)
+result = adapters.convert(
+    "session.jsonl",
+    "trace.atif-e.jsonl",
+    from_format="claude-code",
+    to_format="atif-e@2.0",
+)
+
+# Stream-to-stream (stdin/stdout, HTTP bodies, in-memory pipes)
+out = io.BytesIO()
+with open("session.jsonl", "rb") as src:
+    result = adapters.convert_stream(src, out, from_format="claude-code", to_format="atif-e@2.0")
+
+# Strongly typed ATIF SDK objects (in-memory, no temp files)
+doc = adapters.load("session.jsonl", from_format="claude-code")  # -> AtifTrajectoriesDocument
+doc = adapters.load_bytes(raw_bytes, from_format="claude-code")
+result = adapters.dump(doc, "exported.jsonl", to_format="acme@1.4")
+
+# Zero-dependency event dict streaming
+events = list(adapters.iter_events("session.jsonl"))
+events = list(adapters.iter_events_bytes(raw_bytes, from_format="claude-code"))
+```
+
+## Ship as a Plugin (Recommended)
+
+You do not need to add your harness to `harbor-framework/atif`. Put all capabilities on one class and register a single entry point under `atif.adapters`. Both `atif.adapters` and the `atif` CLI discover it automatically once your package is installed.
+
+If your harness has a [Harbor agent](https://docs.harborframework.com/agents/pre-integrated-agents), use the Harbor agent name as `format` and as `agent.name` in the output (for example `antigravity-cli`, `claude-code`, `codex`, `cursor-cli`). Harbor and other tools that use those names then find your adapter with no mapping.
+
+Listing adapters (`list_adapters()`) and stores (`list_stores()`) reads entry-point metadata without calling `ep.load()` by default (pass `load=True` to load installed plugins), so heavy or broken third-party plugins are not imported just to list what is installed. Note that version matching (`get_adapter()`, `get_importer()`, `get_exporter()`) and content detection (`detect()`, `detect_source()`) do call `ep.load()` on matching or candidate plugins because `supported_versions` and `detect()` live on the adapter class rather than entry-point metadata; broken plugins emit a `RuntimeWarning` and are skipped during broad scans while still raising when named explicitly. PyPA recommends conservative entry-point names (avoiding `@` or `*`) for packaging tooling compatibility; format and version matching reads `format`, `supported_versions`, and `export_versions` on the adapter itself.
+
+### Full Colocated Adapter (Import + Export + Session Discovery)
+
+```toml
+# pyproject.toml (in your external package)
+[project.entry-points."atif.adapters"]
+acme = "atif_acme.adapter:AcmeAdapter"
+```
+
+```python
+# atif_acme/adapter.py
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from atif.adapters import (
+    ConvertOptions,
+    ConvertResult,
+    Finding,
+    SessionRef,
+    Severity,
+    write_event_stream,
+)
+
+
+class AcmeAdapter:
+    format = "acme"
+    supported_versions = ">=1.0,<2.0"  # PEP 440 range on import (or None for any)
+    emits_format = "atif-e@2.0"        # core auto-consolidates when caller requests atif@2.0
+    export_versions = ("1.4",)         # concrete native wire version(s) supported on export
+
+    def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
+        del filename
+        return b'"acme_run"' in sample[:2048]
+
+    # 1. Importer: Acme JSONL -> ATIF v2.0 events
+    def import_stream(
+        self,
+        source: BinaryIO,
+        destination: BinaryIO,
+        *,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        findings: list[Finding] = []
+        rows = [json.loads(line) for line in source if line.strip()]
+        if not rows:
+            return ConvertResult(records_written=0)
+
+        def events() -> Iterator[dict[str, Any]]:
+            tid = rows[0]["acme_run"]
+            yield {
+                "type": "event",
+                "trajectory_id": tid,
+                "event": {
+                    "event_id": "ev-0",
+                    "timestamp": rows[0]["ts"],
+                    "trajectory": {"agent": {"name": "acme"}},
+                },
+            }
+            for idx, row in enumerate(rows, start=1):
+                yield {
+                    "type": "event",
+                    "trajectory_id": tid,
+                    "event": {
+                        "event_id": f"ev-{idx}",
+                        "timestamp": row["ts"],
+                        "step": {
+                            "source": row["role"],
+                            "content": [{"text": row["text"]}],
+                            # Stash harness-only fields in a namespaced extension for richer round-trips
+                            "extensions": {"com.acme.agent": {"internal_tag": row.get("tag")}},
+                        },
+                    },
+                }
+
+        # Helper emits meta header, applies hints/normalization, writes NDJSON, returns ConvertResult
+        return write_event_stream(destination, events(), findings=findings, options=options)
+
+    # 2. Exporter: ATIF v2.0 trajectories -> Acme JSONL (omit if import-only)
+    def export_stream(
+        self,
+        source: BinaryIO,
+        destination: BinaryIO,
+        *,
+        target_version: str | None = None,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        del options
+        findings: list[Finding] = []
+        count = 0
+        for raw in source:
+            if not raw.strip():
+                continue
+            rec = json.loads(raw)
+            if rec.get("type") != "step":
+                continue
+            step = rec["step"]
+            acme_ext = (step.get("extensions") or {}).get("com.acme.agent")
+            if acme_ext is None:
+                findings.append(
+                    Finding(
+                        rule_id="acme-missing-extension",
+                        severity=Severity.WARNING,
+                        message="Missing com.acme.agent extension; using default tag",
+                        step_id=step.get("step_id"),
+                    )
+                )
+            text = "".join(p.get("text", "") for p in step.get("content", []) if isinstance(p, dict))
+            out = {
+                "acme_run": rec.get("trajectory_id", "traj-1"),
+                "wire_version": target_version or "1.4",
+                "role": step["source"],
+                "text": text,
+                "tag": (acme_ext or {}).get("internal_tag", "default"),
+            }
+            destination.write(json.dumps(out).encode("utf-8") + b"\n")
+            count += 1
+        return ConvertResult(records_written=count, findings=tuple(findings))
+
+    # 3. Session discovery (optional — powers `open_store`, `atif sessions`, `--latest`, `atif sync`)
+    def discover(self, root: Path | None = None) -> Iterator[SessionRef]:
+        base = root or (Path.home() / ".acme" / "sessions")
+        if base.is_dir():
+            for path in sorted(base.glob("*.jsonl")):
+                yield SessionRef(session_id=path.stem, path=path)
+```
+
+For filesystem stores with default directories, subdirectory filters, and symlink safety, mix in `FilesystemSessionMixin` (`default_locations`, `subdirs`, `skip_dirs`). For database-backed harnesses (such as SQLite), implement `open(location) -> AbstractContextManager[StoreSession]` directly so database connections have clean lifecycle management.
+
+### Unregistered / Private Local Adapters (No Packaging Required)
+
+Every top-level API accepts a live adapter instance directly in `from_format=`, `to_format=`, or `open_store()`, or you can register it into an isolated `AdapterRegistry`:
+
+```python
+from atif.adapters import AdapterRegistry, convert, load, open_store
+
+local = AcmeAdapter()
+
+# Pass directly without registering an entry point
+doc = load("run.jsonl", from_format=local)
+res = convert("claude.jsonl", "out.acme.jsonl", from_format="claude-code", to_format=local)
+
+with open_store(local, location="./acme-sessions") as store:
+    for ref in store.discover():
+        doc = store.load(ref)
+
+# Or register dynamically in an isolated registry (great for apps and tests).
+# Note: AdapterRegistry.default() returns a *fresh* copy and does not mutate
+# the module-level singleton used by top-level adapters.convert().
+reg = AdapterRegistry.default()
+reg.register(local)
+res = reg.convert("claude.jsonl", "out.acme.jsonl", from_format="claude-code", to_format="acme@1.4")
+```
+
+### Rust / PyO3 Native Adapters
+
+Compiled Rust/PyO3 wheels implement the exact same `Importer` / `Exporter` protocols (`import_stream(BinaryIO, BinaryIO) -> ConvertResult`) by streaming UTF-8 ATIF NDJSON bytes directly from Rust without allocating per-event Python dicts. They can optionally implement `PathImporter.import_path(Path, Path)` and `PathExporter.export_path(Path, Path)` for zero-GIL native file I/O, and register under the same `atif.adapters` entry-point group.
+
+### Version-Split Plugins
+
+If a harness undergoes breaking wire-format changes across versions, publish separate adapter classes that declare the same `format` with non-overlapping PEP 440 `supported_versions` ranges under distinct entry-point keys (`codex-v0`, `codex-v1`). Callers pin `--from codex@0.178.0` or `from_format="codex@0.178.0"` and the registry selects the most specific matching adapter. When `@version` is omitted, the registry selects an unbounded default if one exists, or otherwise automatically picks the highest version range (raising `AmbiguousAdapterError` only on an exact tie).
+
+## Action Normalization
+
+Adapters share the zero-dependency cross-harness canonical action rule table exposed as `atif.BuiltinActionNormalizer`:
+
+- **Default (`ConvertOptions(normalize=True)`):** adapters emit populated `action.canonical` payloads even in zero-dependency `iter_events()` / `convert(..., to_format="atif-e@2.0")` calls.
+- **Opt out (`ConvertOptions(normalize=False)`):** leaves `action.canonical` unset so you can inspect raw tool calls or normalize later with `atif.normalize_document_actions(doc, atif.BuiltinActionNormalizer())`.
+- **Custom override (`normalizer=`):** pass any `atif.ActionNormalizer` (such as `atif.NoopActionNormalizer()` or an `ActionNormalizerChain`) to `load()`, `load_bytes()`, `convert()`, or `convert_stream()`. `normalizer=` runs on consolidated `atif@2.0` paths (including `atif@2.0 -> native` exports, where it bypasses raw stream/path fast paths so the exporter receives normalized actions) and raises `ValueError` if combined with `to_format="atif-e@2.0"` (use `ConvertOptions(normalize=False)` on raw event streams instead).
+
+## Required ATIF v2.0 Invariants
+
+- **Emit only `EventRecord` rows with valid envelope routing:** Each event dict must have `"type": "event"` and `"event"` containing `"event_id"`, an RFC 3339 timestamp with explicit offset (prefer UTC trailing `Z`), and one payload key (`"session"`, `"trajectory"`, `"step"`, or `"action"`):
+  - **`"session"` events** MUST carry `"session_id"` and MUST omit `"trajectory_id"`.
+  - **`"trajectory"`, `"step"`, and `"action"` events** MUST carry `"trajectory_id"` (and MAY also include `"session_id"`).
+  - Let `write_event_stream()` write the line-1 `"meta"` record.
+- **Keep timestamps deterministic:** Never stamp wall-clock conversion time (`datetime.now()`) onto untimestamped records. Reuse the last timestamp seen in the stream, or fall back to `"1970-01-01T00:00:00Z"`, so repeated runs stay identical.
+- **Fail loudly on unreadable non-empty input:** The SDK raises `UnsupportedFormatError` when non-empty input produces no `step` or `action` events.
+- **Keep base runtime dependency-free:** Avoid importing `pydantic` at module import time so `to_format="atif-e@2.0"` and `iter_events()` work in zero-dependency environments.
+- **Use inclusive token counts:** `input_tokens` includes `cache_read_tokens` and `cache_write_tokens`; `output_tokens` includes `reasoning_tokens`.
+- **Keep late `metrics` and `stop_reason` patches minimal (R9):** Emit a step patch containing **only** `"source": "agent"` plus `"metrics"` and/or `"stop_reason"` so consolidation attaches it to the preceding agent step.
+- **Pair tool outputs to the original `action_id`:** Reuse the same `action_id` on the invocation and completion patch, preserving failures with `"errored": true` and `"error": {"message": "..."}`.
+- **Match canonical action schemas strictly:** Every `Action.canonical` variant is checked against `spec/v2.0/schema/canonical-actions.schema.json`.
+- **Namespace custom extensions and document export fidelity:** Use reverse-DNS keys (such as `"com.acme.agent"`) inside `trajectory.extensions`, `step.extensions`, or `action.extensions` to preserve harness-specific metadata across ATIF v2.0. Because consolidation can merge streaming deltas, fold intermediate updates, and normalize event boundaries, exporters should document their fidelity tier — **`byte-exact`** (rare; preserves wire framing), **`semantic`** (resumable/equivalent turns and tool calls via extensions), or **`best-effort`** (drops unsupported fields with structured `Finding` warnings) — rather than assuming universal lossless round-tripping.
+
+## Test and Validate
+
+Verify both `.atif-e.jsonl` and `.atif.jsonl` outputs with `atif.validate()` or via the CLI:
+
+```python
+from pathlib import Path
+import atif
+from atif import adapters
+from atif.findings import has_errors
+
+fixture = Path("tests/fixtures/minimal.jsonl")
+ev_path = Path("/tmp/run.atif-e.jsonl")
+traj_path = Path("/tmp/run.atif.jsonl")
+
+ev_res = adapters.convert(fixture, ev_path, from_format="acme", to_format="atif-e@2.0")
+assert not ev_res.has_errors
+assert not has_errors(atif.validate(ev_path))
+
+traj_res = adapters.convert(fixture, traj_path, from_format="acme", to_format="atif@2.0")
+assert not traj_res.has_errors
+assert not has_errors(atif.validate(traj_path))
+```
+
+Or interactively with the CLI:
+
+```bash
+atif agents
+atif convert session.jsonl --from acme -o out.atif.jsonl --events-out out.atif-e.jsonl
+atif convert out.atif.jsonl --from atif@2.0 --to acme@1.4 -o roundtrip.jsonl
+atif validate --strict out.atif.jsonl out.atif-e.jsonl
+atif inspect out.atif.jsonl
+
+# Stream via stdin/stdout:
+cat session.jsonl | atif convert - --from acme --to atif-e@2.0 | atif consolidate - | atif validate -
+```
+
+## Contributing an In-Repo Adapter
+
+For widely used harnesses that should ship inside `atif[adapters]`:
+
+1. Add a stdlib-only package under `sdks/python/src/atif/adapters/<name>/` exporting a single colocated `<Name>Adapter` class implementing `Importer` (and mixing in `FilesystemSessionMixin` or implementing `SessionStore` if it has local session storage).
+2. Register the lazy loader in `sdks/python/src/atif/adapters/registry.py`, add the lazy export in `sdks/python/src/atif/adapters/__init__.py`, and add one entry under `[project.entry-points."atif.adapters"]` in `sdks/python/pyproject.toml` without adding base dependencies.
+3. Add fixtures and goldens under `sdks/python/tests/adapters/fixtures/<name>/` and verify with:
+
+```bash
+cd sdks/python
+uv sync --dev --extra pydantic
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync ty check
+uv run --no-sync pytest
+```
+
+## Related Reading
+
+- [Quickstart](/guides/quickstart): emit, consolidate, and validate ATIF v2.0 files
+- [SDKs & Tooling](/guides/sdks-and-tooling): Python SDK layers, Buf codegen, and conformance suite
+- [ATIF v2.0 Specification](/spec/v2.0): event envelope, consolidation rules, and extensions
+- [Canonical Actions](/spec/v2.0/references/canonical-actions): normalized tool action variants
+- [Harness Examples](/spec/v2.0/references/harness-examples): end-to-end sample trajectories

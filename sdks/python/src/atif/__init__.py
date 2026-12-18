@@ -14,9 +14,11 @@ SCHEMA_VERSION = "ATIF-v2.0"
 _LAZY: dict[str, str] = {
     "ActionNormalizer": ".normalization",
     "ActionNormalizerChain": ".normalization",
+    "AmbiguousAdapterError": ".errors",
     "AtifDecodeError": ".errors",
     "AtifError": ".errors",
     "BlobStore": ".blobs",
+    "BuiltinActionNormalizer": ".normalization",
     "DetectedFormat": ".codec",
     "EventWriter": ".codec",
     "Finding": ".findings",
@@ -60,7 +62,7 @@ _LAZY: dict[str, str] = {
     "write_records": ".codec",
 }
 
-_LAZY_SUBPACKAGES: frozenset[str] = frozenset({"v1", "v2"})
+_LAZY_SUBPACKAGES: frozenset[str] = frozenset({"adapters", "v1", "v2"})
 _INTERNAL_SUBMODULES: frozenset[str] = frozenset(mod.lstrip(".") for mod in _LAZY.values())
 
 # Complete classification of all 17 top-level exports from PyPI `atif==1.8.0`:
@@ -96,9 +98,11 @@ _V1_ONLY: frozenset[str] = frozenset(
 __all__ = [
     "ActionNormalizer",
     "ActionNormalizerChain",
+    "AmbiguousAdapterError",
     "AtifDecodeError",
     "AtifError",
     "BlobStore",
+    "BuiltinActionNormalizer",
     "DetectedFormat",
     "EventWriter",
     "Finding",
@@ -145,6 +149,7 @@ __all__ = [
 ]
 
 if _TYPE_CHECKING:
+    from . import adapters as adapters
     from . import v1 as v1
     from . import v2 as v2
     from .blobs import BlobStore
@@ -167,6 +172,7 @@ if _TYPE_CHECKING:
     )
     from .consolidation import StreamConsolidator, consolidate
     from .errors import (
+        AmbiguousAdapterError,
         AtifDecodeError,
         AtifError,
         LimitExceededError,
@@ -181,6 +187,7 @@ if _TYPE_CHECKING:
     from .normalization import (
         ActionNormalizer,
         ActionNormalizerChain,
+        BuiltinActionNormalizer,
         NoopActionNormalizer,
         fold_tool_name,
         normalize_action,

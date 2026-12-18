@@ -25,6 +25,14 @@ class UnsupportedFormatError(AtifError):
     """Raised for unrecognized documents or unsupported wrapper formats (e.g. zstd, tar)."""
 
 
+class AmbiguousAdapterError(UnsupportedFormatError):
+    """Raised when multiple registered harness adapters match the same input."""
+
+    def __init__(self, message: str, *, matches: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.matches: tuple[str, ...] = matches
+
+
 class UnsupportedVersionError(AtifError):
     """Raised when a document declares an unsupported ATIF major version (e.g. ``ATIF-v3+``)."""
 
@@ -68,6 +76,7 @@ class MissingExtraError(AtifError, ImportError):
 
 
 __all__ = [
+    "AmbiguousAdapterError",
     "AtifDecodeError",
     "AtifError",
     "LimitExceededError",

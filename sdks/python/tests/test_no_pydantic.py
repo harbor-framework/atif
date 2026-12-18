@@ -774,3 +774,67 @@ def test_mixed_writer_validation_and_lazy_no_import_when_pydantic_installed(tmp_
         "assert 'atif.v2' not in sys.modules, 'atif.v2 was eagerly imported'\n"
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
+    """``atif.adapters`` emits ATIF-E events without importing ``pydantic``."""
+    import atif.adapters
+
+    assert {a.name for a in atif.adapters.list_adapters()} >= {
+        "antigravity-cli",
+        "claude-code",
+        "codex",
+        "cursor-cli",
+        "otel",
+    }
+
+    agy_line = (
+        '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",'
+        '"created_at":"2026-10-30T10:00:00Z","content":"hi"}\n'
+    )
+    assert atif.adapters.detect_adapter_bytes(agy_line) == "antigravity-cli"
+    agy_events = list(atif.adapters.iter_events_bytes(agy_line))
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in agy_events)
+
+    cc_line = (
+        '{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-10-30T10:00:00Z",'
+        '"message":{"role":"user","content":"hi"}}\n'
+    )
+    assert atif.adapters.detect_adapter_bytes(cc_line) == "claude-code"
+    cc_events = list(
+        atif.adapters.iter_events_bytes(
+            cc_line,
+            options=atif.adapters.ConvertOptions(model="gemini-4-neon", agent_version="1.0"),
+        )
+    )
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cc_events)
+
+    cx_line = (
+        '{"timestamp":"2026-10-30T10:00:00Z","type":"session_meta",'
+        '"payload":{"id":"cx1","cwd":"/repo","cli_version":"0.1.0"}}\n'
+        '{"timestamp":"2026-10-30T10:00:01Z","type":"response_item",'
+        '"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}\n'
+    )
+    assert atif.adapters.detect_adapter_bytes(cx_line) == "codex"
+    cx_events = list(atif.adapters.iter_events_bytes(cx_line))
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cx_events)
+
+    proc = _run_python(
+        "import io, sys, atif.adapters\n"
+        f"evs = list(atif.adapters.iter_events_bytes({cc_line!r}))\n"
+        "assert evs\n"
+        f"agy_evs = list(atif.adapters.iter_events_bytes({agy_line!r}))\n"
+        "assert agy_evs\n"
+        "out = io.BytesIO()\n"
+        f"res = atif.adapters.convert_stream(io.BytesIO({cc_line.encode()!r}), out, "
+        "from_format='claude-code', to_format='atif-e@2.0')\n"
+        "assert res.records_written >= 1 and out.getvalue()\n"
+        "assert 'pydantic' not in sys.modules\n"
+        "assert 'pydantic_core' not in sys.modules\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    if not HAS_PYDANTIC:
+        with pytest.raises(MissingExtraError) as exc_info:
+            atif.adapters.load_bytes(cc_line)
+        _assert_missing_pydantic(exc_info.value)

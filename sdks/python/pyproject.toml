@@ -2,7 +2,7 @@
 name = "atif"
 # Keep in sync with `src/atif/_version.py` (`uv_build` requires a static version;
 # parity is enforced in `tests/test_import.py`).
-version = "2.0.0rc1"
+version = "2.0.0"
 description = "Python SDK for the Agent Trajectory Interchange Format (ATIF)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -32,6 +32,21 @@ pydantic = [
     # matching Harbor's own Pydantic floor.
     "pydantic>=2.14.0",
 ]
+# Pure-Python harness adapters ship with zero extra dependencies today;
+# this extra reserves the hook for future compiled Rust adapter wheels.
+adapters = []
+cli = ["pydantic>=2.14.0"]
+all = ["pydantic>=2.14.0"]
+
+[project.scripts]
+atif = "atif.cli:main"
+
+[project.entry-points."atif.adapters"]
+antigravity-cli = "atif.adapters.antigravity_cli:AntigravityCliAdapter"
+claude-code = "atif.adapters.claude_code:ClaudeCodeAdapter"
+codex = "atif.adapters.codex:CodexAdapter"
+cursor-cli = "atif.adapters.cursor:CursorAdapter"
+otel = "atif.adapters.otel:OtelAdapter"
 
 [project.urls]
 Homepage = "https://github.com/harbor-framework/atif"

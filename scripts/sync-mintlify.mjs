@@ -501,6 +501,7 @@ function buildDocsJson(versions, latest) {
           'explainer',
           'guides/migrating-from-v1',
           'guides/sdks-and-tooling',
+          'guides/writing-an-adapter',
           'guides/opentelemetry',
           'guides/ecosystem',
           'guides/governance',

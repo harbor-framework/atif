@@ -402,7 +402,7 @@
     <section class="slide" data-title="ATIF v2.0 Interactive Explainer" data-sec="Orientation">
       <div class="grid2 hero-grid" style="align-items:center; gap:28px; margin-top:24px">
         <div>
-          <div class="kicker">ATIF-v2.0 · Working Draft</div>
+          <div class="kicker">ATIF-v2.0 Specification</div>
           <h1 class="title">ATIF v2.0 Interactive Explainer</h1>
           <p class="lede">A visual guide to ATIF v2.0 for engineers coming from 1.x: unified NDJSON (<code>events</code> and <code>trajectories</code>), deterministic stream consolidation, typed actions, branch lineage, and lossless <code>v1.x ↔ v2.0</code> migration.</p>
           <div class="flex flex-wrap gap-2 mb-4">
@@ -445,7 +445,7 @@
             <path d="M154 204 L236 204" class="sv-edge on" marker-end="url(#arrHero)"/>
             <text x="195" y="195" text-anchor="middle" class="sv-sub">consolidate</text>
             <path d="M160 72 C240 72 304 108 326 160" class="sv-edge" stroke-dasharray="4 4" marker-end="url(#arrHeroMuted)"/>
-            <text x="278" y="66" class="sv-sub">upgrade_v1_to_v2</text>
+            <text x="278" y="66" class="sv-sub">upgrade_v1()</text>
           </svg>
         </div>
       </div>
@@ -695,7 +695,7 @@
     <section class="slide" data-title="Step Structure: 1.x vs. 2.0" data-sec="Document model">
       <div class="kicker">StepRecord · Step</div>
       <h2 class="title"><code>Step</code> Structure: ATIF 1.x vs. ATIF 2.0</h2>
-      <p class="lede">Step 2 from ATIF v1.x's GOOGL example (two parallel tool calls), converted to ATIF 2.0 via <code>upgrade_v1_to_v2</code>. Click the buttons below to highlight how each field group maps between versions.</p>
+      <p class="lede">Step 2 from ATIF v1.x's GOOGL example (two parallel tool calls), converted to ATIF 2.0 via <code>upgrade_v1()</code>. Click the buttons below to highlight how each field group maps between versions.</p>
       <div class="flex gap-2 mb-3 flex-wrap" id="stepHl"></div>
       <div class="grid2">
         <div><div class="codehead"><span class="file">ATIF-v1.5 · steps[1]</span><span class="bad-t" id="stepHlL"></span></div><pre class="code tall" id="stepV1"></pre></div>
@@ -938,8 +938,8 @@ blobs/sha256/c0/c09f…2b</pre>
     <!-- ===================================================== 26 -->
     <section class="slide" data-title="Lossless v1.x ↔ v2.0 Migration" data-sec="Adoption">
       <div class="kicker">v1.x Migration Reference</div>
-      <h2 class="title">Lossless v1.x ↔ v2.0 Conversion (<code>upgrade_v1_to_v2</code>)</h2>
-      <p class="lede"><code>upgrade_v1_to_v2</code> converts any v1.0–v1.8 file (joining <code>continued_trajectory_ref</code> chains), and <code>downgrade_v2_to_v1</code> round-trips losslessly whenever <code>extensions["com.harborframework.v1"]</code> is preserved. Inspect a rule below:</p>
+      <h2 class="title">Lossless v1.x ↔ v2.0 Conversion (<code>upgrade_v1()</code>)</h2>
+      <p class="lede"><code>upgrade_v1()</code> converts any v1.0–v1.8 file (joining <code>continued_trajectory_ref</code> chains), and <code>downgrade_to_v1()</code> round-trips losslessly whenever <code>extensions["com.harborframework.v1"]</code> is preserved. Inspect a rule below:</p>
       <div class="grid2" style="grid-template-columns: 290px 1fr 1fr; gap:10px">
         <div class="card tight scroll" style="max-height:586px" id="migRules"></div>
         <div><div class="codehead"><span class="file">trajectory.json (ATIF-v1.5)</span></div><pre class="code" id="migV1" style="max-height:580px"></pre></div>
@@ -1048,7 +1048,7 @@ blobs/sha256/c0/c09f…2b</pre>
             <li>Filter training data on <code>original_trajectory_id == null</code> (replaces <code>is_copied_context</code>).</li>
             <li>Use one NDJSON reader for single- and multi-trajectory runs, filtering branches on <code>parent_reason</code>.</li>
             <li>Aggregate on <code>canonical.type</code> instead of maintaining per-harness tool-name lists.</li>
-            <li>Upgrade legacy v1.x files losslessly via <code>upgrade_v1_to_v2</code> (or <code>pip install 'atif[pydantic]'</code>).</li>
+            <li>Upgrade legacy v1.x files losslessly via <code>atif.upgrade_v1()</code> (<code>pip install 'atif[pydantic]'</code>).</li>
           </ul>
         </div>
       </div>

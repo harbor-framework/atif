@@ -1,0 +1,4 @@
+{"role":"user","timestamp":"2026-10-30T12:00:00Z","message":{"content":[{"type":"text","text":"Inspect README.md"}]}}
+{"role":"assistant","timestamp":"2026-10-30T12:00:02Z","message":{"content":[{"type":"text","text":"Reading the file now."},{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"README.md"}}]}}
+{"role":"user","timestamp":"2026-10-30T12:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"# Demo"}]}}
+{"role":"assistant","timestamp":"2026-10-30T12:00:04Z","message":{"content":[{"type":"text","text":"README has a single heading."}]}}
