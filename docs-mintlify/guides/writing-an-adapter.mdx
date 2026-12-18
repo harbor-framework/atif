@@ -8,6 +8,8 @@ An adapter translates between a native agent harness format and **ATIF v2.0**. A
 
 When converting between two non-ATIF formats (`A -> B`), the SDK routes automatically through ATIF v2.0 (`A -> atif@2.0 -> B`) and aggregates structured `Finding` diagnostics from every hop into a single `ConvertResult`.
 
+**Contribute an adapter for a Harbor agent.** Check the [built-in adapters](#built-in-adapters) below, then pick a [Harbor agent](https://docs.harborframework.com/agents/pre-integrated-agents) that still needs one. You can [ship it as a plugin](#ship-as-a-plugin-recommended) or [contribute it to the Python SDK](#contributing-an-in-repo-adapter).
+
 ## Architecture: Colocated Capability Protocols
 
 Each harness lives in **one colocated class** implementing whichever `@runtime_checkable` protocols it supports (pure structural typing — no base class required):
@@ -52,6 +54,7 @@ Top-level helpers in `atif.adapters` match `atif.load` / `atif.dump` and support
 
 ```python
 import io
+from pathlib import Path
 from atif import adapters
 
 # File-to-file conversion via the ATIF v2.0 hub (to_format defaults to "atif@2.0")
@@ -74,8 +77,9 @@ with open("session.jsonl", "rb") as src:
 
 # Strongly typed ATIF SDK objects (in-memory, no temp files)
 doc = adapters.load("session.jsonl", from_format="claude-code")  # -> AtifTrajectoriesDocument
+raw_bytes = Path("session.jsonl").read_bytes()
 doc = adapters.load_bytes(raw_bytes, from_format="claude-code")
-result = adapters.dump(doc, "exported.jsonl", to_format="acme@1.4")
+result = adapters.dump(doc, "exported.atif.jsonl", to_format="atif@2.0")
 
 # Zero-dependency event dict streaming
 events = list(adapters.iter_events("session.jsonl"))
@@ -203,6 +207,7 @@ class AcmeAdapter:
             out = {
                 "acme_run": rec.get("trajectory_id", "traj-1"),
                 "wire_version": target_version or "1.4",
+                "ts": step.get("start_time") or "1970-01-01T00:00:00Z",
                 "role": step["source"],
                 "text": text,
                 "tag": (acme_ext or {}).get("internal_tag", "default"),
@@ -269,7 +274,7 @@ Adapters share the zero-dependency cross-harness canonical action rule table exp
   - **`"trajectory"`, `"step"`, and `"action"` events** MUST carry `"trajectory_id"` (and MAY also include `"session_id"`).
   - Let `write_event_stream()` write the line-1 `"meta"` record.
 - **Keep timestamps deterministic:** Never stamp wall-clock conversion time (`datetime.now()`) onto untimestamped records. Reuse the last timestamp seen in the stream, or fall back to `"1970-01-01T00:00:00Z"`, so repeated runs stay identical.
-- **Fail loudly on unreadable non-empty input:** The SDK raises `UnsupportedFormatError` when non-empty input produces no `step` or `action` events.
+- **Handle empty output:** By default, the SDK raises `UnsupportedFormatError` when non-empty input produces no `step` or `action` events. If valid input can produce no events, set `allow_empty_output = True` on your adapter, as the OpenTelemetry adapter does.
 - **Keep base runtime dependency-free:** Avoid importing `pydantic` at module import time so `to_format="atif-e@2.0"` and `iter_events()` work in zero-dependency environments.
 - **Use inclusive token counts:** `input_tokens` includes `cache_read_tokens` and `cache_write_tokens`; `output_tokens` includes `reasoning_tokens`.
 - **Keep late `metrics` and `stop_reason` patches minimal (R9):** Emit a step patch containing **only** `"source": "agent"` plus `"metrics"` and/or `"stop_reason"` so consolidation attaches it to the preceding agent step.
