@@ -15,23 +15,19 @@ Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** 
 
 ## Installation
 
-This release candidate requires Python 3.12 or later. Pin the version to try it.
+Requires Python 3.12 or later. The package version follows its own semantic versioning and is independent of the spec version: `atif` 2.0.0 reads and writes ATIF v1.0 to v1.8 and v2.0.
 
 ```bash
 # Zero-dependency core (EventWriter with dict/Mapping, iter_raw_records, write_raw_records, detect_format, blobs, findings, errors)
-pip install 'atif==2.0.0rc1'          # or: uv add 'atif==2.0.0rc1'
+pip install atif               # or: uv add atif
 
 # Full SDK with Pydantic models, typed I/O, validation, consolidation, hydration, migration, and normalization
-pip install 'atif[pydantic]==2.0.0rc1'   # or: uv add 'atif[pydantic]==2.0.0rc1'
+pip install 'atif[pydantic]'   # or: uv add 'atif[pydantic]'
 ```
 
 Importing a Pydantic-backed module (`atif.v1`, `atif.v2`, `atif.validation`, `atif.hydration`, `atif.consolidation`, `atif.migration`, `atif.normalization`) or calling a typed codec helper (`load`, `loads`, `load_trajectories`, `dump`, `dumps`, `iter_records`, `write_records`, `parse_record`, `dump_record`) without `pydantic` installed raises `atif.MissingExtraError` (a subclass of both `AtifError` and `ImportError`).
 
-The harness adapters and the `atif` CLI landed after `2.0.0rc1` and ship in the next release. Until then, install them from source:
-
-```bash
-pip install 'atif[all] @ git+https://github.com/harbor-framework/atif#subdirectory=sdks/python'
-```
+The harness adapters and the `atif` CLI are included in the package.
 
 | Extra | Adds |
 | :--- | :--- |

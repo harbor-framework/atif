@@ -1,6 +1,6 @@
 # Agent Trajectory Interchange Format (ATIF)
 
-[Docs](https://atif.harborframework.com/) · [v2.0 Spec](./spec/v2.0/SPEC.md) · [PyPI (`1.8` / `2.0.0rc1`)](https://pypi.org/project/atif/2.0.0rc1/) · [ATIF & OpenTelemetry](https://atif.harborframework.com/guides/opentelemetry) · [Discord](https://discord.gg/QVvyhRw5UQ)
+[Docs](https://atif.harborframework.com/) · [v2.0 Spec](./spec/v2.0/SPEC.md) · [PyPI](https://pypi.org/project/atif/) · [ATIF & OpenTelemetry](https://atif.harborframework.com/guides/opentelemetry) · [Discord](https://discord.gg/QVvyhRw5UQ)
 
 **ATIF** is an open, vendor-neutral format for recording AI agent runs in one predictable shape—so you can debug, evaluate, query, and train on trajectories across harnesses without writing another parser.
 
@@ -40,8 +40,8 @@ Every `.atif.jsonl` file is plain newline-delimited JSON beginning with a header
 Install the zero-dependency core for raw NDJSON streaming, or add the `[pydantic]` extra for typed models, validation, consolidation, and v1/v2 migration:
 
 ```bash
-pip install 'atif==2.0.0rc1'             # zero-dep raw JSONL I/O and EventWriter
-pip install 'atif[pydantic]==2.0.0rc1'   # typed v1/v2 models, validation, consolidation, migration
+pip install atif               # zero-dep raw JSONL I/O and EventWriter
+pip install 'atif[pydantic]'   # typed v1/v2 models, validation, consolidation, migration
 ```
 
 ```python
@@ -89,7 +89,7 @@ Or connect the hosted Docs MCP server at `https://atif.harborframework.com/mcp` 
 
 ## Coming from ATIF v1.x?
 
-ATIF v1.8 stays readable and stable on PyPI (`pip install atif`). The `2.0.0rc1` SDK includes lossless `upgrade_v1()` and `downgrade_to_v1()` helpers, and Harbor plans to keep v1 supported through a dual-write period ahead of switching defaults on April 1, 2027. See the [v1.x to v2.0 Migration Guide](https://atif.harborframework.com/guides/migrating-from-v1).
+The v1-only package stays on PyPI as `atif` 1.8.0 (`pip install 'atif<2'`). The `atif` 2.0 SDK includes lossless `upgrade_v1()` and `downgrade_to_v1()` helpers, and Harbor plans to keep v1 supported through a dual-write period ahead of switching defaults on April 1, 2027. See the [v1.x to v2.0 Migration Guide](https://atif.harborframework.com/guides/migrating-from-v1).
 
 ## Why ATIF v2.0?
 
