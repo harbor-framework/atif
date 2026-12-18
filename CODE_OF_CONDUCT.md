@@ -36,7 +36,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the ATIF maintainers responsible for enforcement via GitHub private reporting or by contacting the repository maintainers listed in [`GOVERNANCE.md`](./GOVERNANCE.md).
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the ATIF maintainers responsible for enforcement via GitHub private reporting or by contacting the repository maintainers directly.
 
 All complaints will be reviewed and investigated promptly and fairly.
 

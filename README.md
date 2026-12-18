@@ -168,13 +168,12 @@ uv run ty check
 uv run pytest
 ```
 
-## Contributing & Governance
+## Contributing
 
 ATIF is maintained as an open, community-driven specification designed for vendor-neutral stewardship.
 
 - Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a pull request.
 - Propose specification changes through the [`rfcs/`](./rfcs/README.md) workflow.
-- Review [`GOVERNANCE.md`](./GOVERNANCE.md) for maintainer roles, decision-making, and versioning guarantees.
 - All participants are expected to uphold our [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
 
 ## License

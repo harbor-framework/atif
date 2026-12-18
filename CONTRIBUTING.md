@@ -2,7 +2,7 @@
 
 Thank you for contributing to the **Agent Trajectory Interchange Format (ATIF)**! We welcome contributions to the specification, machine-readable schemas, conformance suite, documentation site, and official SDKs.
 
-All contributors are expected to follow our [Code of Conduct](./CODE_OF_CONDUCT.md) and review [Governance](./GOVERNANCE.md) to understand how decisions are made.
+All contributors are expected to follow our [Code of Conduct](./CODE_OF_CONDUCT.md).
 
 ## Types of Contributions
 
