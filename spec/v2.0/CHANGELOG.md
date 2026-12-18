@@ -4,7 +4,7 @@ description: "Summary of architectural changes, new features, and breaking chang
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
 status: "final"
-release_date: "2026-11-25"
+release_date: "2026-12-18"
 doc_type: "changelog"
 order: 90
 source_ref: "harbor-framework/harbor#4134"
@@ -14,7 +14,7 @@ supersedes: "1.8"
 # ATIF v2.0 Changelog
 
 - **Status**: Final
-- **Released**: 2026-11-25
+- **Released**: 2026-12-18
 - **Schema Version**: `ATIF-v2.0`
 - **Supersedes**: [ATIF v1.8](../v1.8/SPEC.md)
 - **Provenance**: [Harbor RFC 0004 (PR #4134)](https://github.com/harbor-framework/harbor/pull/4134)

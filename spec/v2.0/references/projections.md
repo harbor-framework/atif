@@ -4,7 +4,7 @@ description: "Normative JSON Schema 2020-12 and Protocol Buffer wire projections
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
 status: "final"
-release_date: "2026-11-25"
+release_date: "2026-12-18"
 doc_type: "reference"
 order: 30
 source_ref: "harbor-framework/harbor#4134"

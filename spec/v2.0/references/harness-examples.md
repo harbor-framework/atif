@@ -4,7 +4,7 @@ description: "Non-normative 1:1 streaming translation examples for Claude Code, 
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
 status: "final"
-release_date: "2026-11-25"
+release_date: "2026-12-18"
 doc_type: "reference"
 order: 40
 source_ref: "harbor-framework/harbor#4134"

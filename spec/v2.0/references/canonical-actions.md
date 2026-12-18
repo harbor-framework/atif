@@ -4,7 +4,7 @@ description: "Normative semantic action overlay catalog (Action.canonical) norma
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
 status: "final"
-release_date: "2026-11-25"
+release_date: "2026-12-18"
 doc_type: "reference"
 order: 10
 source_ref: "harbor-framework/harbor#4134"

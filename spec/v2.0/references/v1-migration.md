@@ -4,7 +4,7 @@ description: "Normative format detection and lossless ATIF v1.0–v1.8 to v2.0 f
 atif_version: "2.0"
 schema_version: "ATIF-v2.0"
 status: "final"
-release_date: "2026-11-25"
+release_date: "2026-12-18"
 doc_type: "reference"
 order: 50
 source_ref: "harbor-framework/harbor#4134"

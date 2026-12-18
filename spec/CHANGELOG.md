@@ -3,7 +3,7 @@ title: "ATIF Specification Changelog (v1.0 – v2.0)"
 description: "Complete version timeline and release history for the Agent Trajectory Interchange Format from v1.0 through v2.0."
 atif_version: "all"
 status: "final"
-release_date: "2026-11-25"
+release_date: "2026-12-18"
 doc_type: "changelog"
 order: 99
 source_ref: "harbor-framework/atif"
@@ -17,7 +17,7 @@ This changelog summarizes every finalized release of the **Agent Trajectory Inte
 
 | Version | Date | Highlights |
 | :--- | :--- | :--- |
-| **[v2.0](./v2.0/SPEC.md)** ([notes](./v2.0/CHANGELOG.md)) | 2026-11-25 | **Major breaking release.** Dual-mode NDJSON (`events` `.atif-e.jsonl` + `trajectories` `.atif.jsonl`/`.atif.tar.zst`), `EventBranch` + 3-phase stream consolidation, Delta/Self-Contained lineage, interleaved `Step.content[]`, `Step.compaction`, colocated `Step.actions[]` + `Action.executor` + `CanonicalAction` catalog, `EnvironmentDefinition[]`, uniform truncation/blobs, expanded inclusive metrics, reverse-DNS `extensions`, and co-maintained Protobuf, SQL, and JSON Schema 2020-12 definitions. |
+| **[v2.0](./v2.0/SPEC.md)** ([notes](./v2.0/CHANGELOG.md)) | 2026-12-18 | **Major breaking release.** Dual-mode NDJSON (`events` `.atif-e.jsonl` + `trajectories` `.atif.jsonl`/`.atif.tar.zst`), `EventBranch` + 3-phase stream consolidation, Delta/Self-Contained lineage, interleaved `Step.content[]`, `Step.compaction`, colocated `Step.actions[]` + `Action.executor` + `CanonicalAction` catalog, `EnvironmentDefinition[]`, uniform truncation/blobs, expanded inclusive metrics, reverse-DNS `extensions`, and co-maintained Protobuf, SQL, and JSON Schema 2020-12 definitions. |
 | **[v1.8](./v1.8/SPEC.md)** ([notes](./v1.8/CHANGELOG.md)) | 2026-08-26 | Audio content parts (`AudioSourceSchema` with `media_type`, `path`, optional `duration_sec`) and strict `ContentPart` source validation. Final release of the v1.x series. |
 | **[v1.7](./v1.7/SPEC.md)** ([notes](./v1.7/CHANGELOG.md)) | 2026-04-27 | **Breaking vs. v1.6.** Embedded `subagent_trajectories`, `trajectory_id` resolution, optional `session_id`, `extra` on `ToolCall`/`ObservationResult`, `llm_call_count`, `is_copied_context`, and `context_management` convention. |
 | **[v1.6](./v1.6/SPEC.md)** ([notes](./v1.6/CHANGELOG.md)) | 2026-02-03 | Multimodal image support (`ContentPartSchema`, `ImageSourceSchema`) on `StepObject.message` and `ObservationResultSchema.content`. |
@@ -32,7 +32,7 @@ This changelog summarizes every finalized release of the **Agent Trajectory Inte
 
 ## Release Notes Summary
 
-### ATIF v2.0 (`2026-11-25`)
+### ATIF v2.0 (`2026-12-18`)
 See the full [ATIF v2.0 Changelog](./v2.0/CHANGELOG.md) and [v1.x to v2.0 Migration](./v2.0/references/v1-migration.md) ([harbor-framework/harbor#4134](https://github.com/harbor-framework/harbor/pull/4134)). Key milestones:
 - Unified NDJSON wire format with two document modes (`events` `.atif-e.jsonl` and `trajectories` `.atif.jsonl` / `.atif.tar.zst`) sharing one `AtifRecord` envelope.
 - Explicit DAG branching via `EventBranch` and a deterministic Three-Phase Stream Consolidation Algorithm producing linear `1..N` steps per trajectory.
