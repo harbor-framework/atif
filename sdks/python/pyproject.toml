@@ -47,11 +47,6 @@ codex = "atif.adapters.codex:CodexAdapter"
 cursor = "atif.adapters.cursor:CursorAdapter"
 otel = "atif.adapters.otel:OtelAdapter"
 
-[project.entry-points."atif.session_stores"]
-claude-code = "atif.adapters.claude_code:ClaudeCodeStore"
-codex = "atif.adapters.codex:CodexStore"
-cursor = "atif.adapters.cursor:CursorStore"
-
 [project.urls]
 Homepage = "https://github.com/harbor-framework/atif"
 Repository = "https://github.com/harbor-framework/atif"

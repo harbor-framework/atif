@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Claude Code harness adapter and session store for ATIF v2.0."""
+"""Claude Code harness adapter (Importer + SessionStore) for ATIF v2.0."""
 
 from __future__ import annotations
 
@@ -20,22 +20,40 @@ from collections.abc import Iterator
 from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters.discovery import FilesystemSessionStore
-from atif.adapters.protocol import AdapterInfo, ConvertOptions, StreamAdapter
+from atif.adapters.discovery import FilesystemSessionMixin
+from atif.adapters.formats import ATIF_V2_EVENTS_FORMAT
+from atif.adapters.protocol import (
+    ADAPTER_EXTENSION_NAMESPACE,
+    AdapterInfo,
+    ConvertOptions,
+    ConvertResult,
+    EmitsFormat,
+)
+from atif.adapters.streams import write_event_stream
 
 from .norm import looks_like_claude_code
 from .translator import translate_claude_code_to_atif_events
 
 
-class ClaudeCodeAdapter:
-    """Built-in ATIF v2.0 stream adapter for Claude Code JSONL session transcripts."""
+class ClaudeCodeAdapter(FilesystemSessionMixin):
+    """Built-in ATIF v2.0 adapter and filesystem session store for Claude Code JSONL logs."""
+
+    format: ClassVar[str] = "claude-code"
+    supported_versions: ClassVar[str | None] = None
+    emits_format: ClassVar[EmitsFormat] = ATIF_V2_EVENTS_FORMAT
+    default_locations: ClassVar[tuple[str, ...]] = ("~/.claude", "~/.config/claude")
+    subdirs: ClassVar[tuple[str, ...]] = ("projects",)
+    skip_dirs: ClassVar[frozenset[str]] = frozenset({"subagents"})
+    _fast_iter_events: ClassVar[bool] = True
 
     info: ClassVar[AdapterInfo] = AdapterInfo(
-        name="claude-code",
+        format="claude-code",
         label="Claude Code",
         version=__version__,
         description="Claude Code JSONL session transcripts.",
         source="builtin",
+        emits_format=ATIF_V2_EVENTS_FORMAT,
+        capabilities=("import", "store"),
     )
 
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
@@ -54,15 +72,24 @@ class ClaudeCodeAdapter:
             filename=opts.filename or "",
         )
 
+    def import_stream(
+        self,
+        source: BinaryIO,
+        destination: BinaryIO,
+        *,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        return write_event_stream(
+            destination,
+            self.iter_events(source, options=options),
+            options=options,
+            meta_extensions={
+                ADAPTER_EXTENSION_NAMESPACE: {
+                    "name": self.info.format,
+                    "version": self.info.version,
+                }
+            },
+        )
 
-class ClaudeCodeStore(FilesystemSessionStore):
-    """Built-in filesystem session store for Claude Code, skipping ``subagents/``."""
 
-    info: ClassVar[AdapterInfo] = ClaudeCodeAdapter.info
-    default_locations: ClassVar[tuple[str, ...]] = ("~/.claude", "~/.config/claude")
-    adapter_cls: ClassVar[type[StreamAdapter]] = ClaudeCodeAdapter
-    subdirs: ClassVar[tuple[str, ...]] = ("projects",)
-    skip_dirs: ClassVar[frozenset[str]] = frozenset({"subagents"})
-
-
-__all__ = ["ClaudeCodeAdapter", "ClaudeCodeStore"]
+__all__ = ["ClaudeCodeAdapter"]

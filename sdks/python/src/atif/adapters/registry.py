@@ -12,36 +12,55 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lazy, cached registry, detection, streaming conversion, and store orchestration."""
+"""Lazy, cached :class:`AdapterRegistry` with PEP 440 version resolution."""
 
 from __future__ import annotations
 
 import importlib
 import io
 import os
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 
-from atif.adapters._common.events import consolidate_events, iter_apply_hints
-from atif.adapters.discovery import existing_locations
+from atif.adapters.discovery import OpenedStore, existing_locations, open_store_session
+from atif.adapters.formats import (
+    ATIF_V2_EVENTS_FORMAT,
+    ATIF_V2_FORMAT,
+    normalize_format_name,
+    parse_format_spec,
+    specifier_specificity,
+    version_matches,
+    version_sort_key,
+)
 from atif.adapters.protocol import (
     ADAPTER_EXTENSION_NAMESPACE,
     ENTRY_POINT_GROUP,
-    STORE_ENTRY_POINT_GROUP,
+    Adapter,
     AdapterInfo,
     BytesSource,
     ConvertOptions,
+    ConvertResult,
+    Detectable,
+    Exporter,
+    Importer,
+    PathExporter,
+    PathImporter,
     PathLike,
     SessionRef,
     SessionStore,
-    StreamAdapter,
+    SimpleSessionStore,
     StreamSource,
-    normalize_agent_name,
+    adapter_capabilities,
+    adapter_export_versions,
+    adapter_supported_versions,
+    get_adapter_info,
 )
+from atif.adapters.streams import write_event_stream
 from atif.errors import AmbiguousAdapterError, UnsupportedFormatError
+from atif.findings import Finding
 
 if TYPE_CHECKING:
     from atif.normalization import ActionNormalizer
@@ -49,32 +68,13 @@ if TYPE_CHECKING:
 
 _DETECT_PREFIX_BYTES = 65_536
 _DETECT_MAX_BYTES = 16 * 1024 * 1024
+
 _BUILTIN_ADAPTERS: dict[str, tuple[str, str]] = {
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeAdapter"),
     "codex": ("atif.adapters.codex", "CodexAdapter"),
     "cursor": ("atif.adapters.cursor", "CursorAdapter"),
     "otel": ("atif.adapters.otel", "OtelAdapter"),
 }
-_BUILTIN_STORES: dict[str, tuple[str, str]] = {
-    "claude-code": ("atif.adapters.claude_code", "ClaudeCodeStore"),
-    "codex": ("atif.adapters.codex", "CodexStore"),
-    "cursor": ("atif.adapters.cursor", "CursorStore"),
-}
-
-_entry_points_cache: dict[str, tuple[metadata.EntryPoint, ...]] = {}
-_adapter_cache: dict[str, StreamAdapter] = {}
-_store_cache: dict[str, SessionStore] = {}
-_builtin_adapter_info_cache: dict[str, AdapterInfo] = {}
-_builtin_store_info_cache: dict[str, AdapterInfo] = {}
-
-
-def reset_registry_cache() -> None:
-    """Clear cached entry-point scans, adapter instances, and session store instances."""
-    _entry_points_cache.clear()
-    _adapter_cache.clear()
-    _store_cache.clear()
-    _builtin_adapter_info_cache.clear()
-    _builtin_store_info_cache.clear()
 
 
 def _is_builtin_ep_value(ep_value: str) -> bool:
@@ -85,236 +85,81 @@ def _ep_version(ep: metadata.EntryPoint) -> str:
     return str(getattr(getattr(ep, "dist", None), "version", None) or "0.0.0")
 
 
-def _iter_entry_points(group: str) -> tuple[metadata.EntryPoint, ...]:
-    cached = _entry_points_cache.get(group)
-    if cached is not None:
-        return cached
-    loaded = tuple(metadata.entry_points(group=group))
-    _entry_points_cache[group] = loaded
-    return loaded
-
-
 def _load_symbol(mod_name: str, attr_name: str) -> Any:
     return getattr(importlib.import_module(mod_name), attr_name)
-
-
-def _builtin_adapter_info(key: str) -> AdapterInfo:
-    cached = _builtin_adapter_info_cache.get(key)
-    if cached is not None:
-        return cached
-    cls = _load_symbol(*_BUILTIN_ADAPTERS[key])
-    info: AdapterInfo = cls.info
-    _builtin_adapter_info_cache[key] = info
-    return info
-
-
-def _builtin_store_info(key: str) -> AdapterInfo:
-    cached = _builtin_store_info_cache.get(key)
-    if cached is not None:
-        return cached
-    cls = _load_symbol(*_BUILTIN_STORES[key])
-    info: AdapterInfo = cls.info
-    _builtin_store_info_cache[key] = info
-    return info
 
 
 def _make_function_adapter(
     adapter_info: AdapterInfo,
     fn: Callable[[BinaryIO, ConvertOptions], Iterable[dict[str, Any]]],
-) -> StreamAdapter:
-    """Wrap a bare ``(stream, options) -> Iterable[dict]`` callable as a :class:`StreamAdapter`."""
+) -> Any:
+    """Wrap a bare ``(stream, options) -> Iterable[dict]`` callable as a colocated adapter."""
 
-    class _FunctionStreamAdapter:
+    class _FunctionImporterAdapter:
+        format: ClassVar[str] = adapter_info.format
         info: ClassVar[AdapterInfo] = adapter_info
-
-        def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
-            del sample, filename
-            return False
+        supported_versions: ClassVar[str | None] = None
+        emits_format: ClassVar[str] = ATIF_V2_EVENTS_FORMAT
 
         def iter_events(
             self, stream: BinaryIO, *, options: ConvertOptions | None = None
         ) -> Iterator[dict[str, Any]]:
             return iter(fn(stream, options or ConvertOptions()))
 
-    return cast(StreamAdapter, _FunctionStreamAdapter())
+        def import_stream(
+            self,
+            source: BinaryIO,
+            destination: BinaryIO,
+            *,
+            options: ConvertOptions | None = None,
+        ) -> ConvertResult:
+            return write_event_stream(
+                destination,
+                self.iter_events(source, options=options),
+                options=options,
+                meta_extensions={
+                    ADAPTER_EXTENSION_NAMESPACE: {
+                        "name": adapter_info.format,
+                        "version": adapter_info.version,
+                    }
+                },
+            )
+
+    return _FunctionImporterAdapter()
 
 
-def _coerce_adapter(
-    name: str,
-    loaded: Any,
-    ep_value: str,
+def _coerce_adapter_object(
+    raw: Any,
     *,
-    version: str = "0.0.0",
-) -> StreamAdapter:
-    if isinstance(loaded, type):
-        loaded = loaded()
-    if isinstance(loaded, StreamAdapter):
-        return loaded
-    if callable(loaded):
-        key = normalize_agent_name(name)
+    ep_name: str = "",
+    ep_value: str = "",
+    ep_version: str = "0.0.0",
+    source: str = "plugin",
+) -> Any:
+    obj = raw() if isinstance(raw, type) else raw
+    if isinstance(obj, Adapter) and adapter_capabilities(obj):
+        return obj
+    if callable(obj) and ep_name:
+        key = normalize_format_name(ep_name)
         info = AdapterInfo(
-            name=key,
-            label=name,
-            version=version,
+            format=key,
+            label=ep_name,
+            version=ep_version,
             description=f"Plugin adapter loaded from {ep_value}",
             source="plugin",
+            capabilities=("import",),
+            entry_point=ep_name,
         )
-        return _make_function_adapter(info, loaded)
-    raise TypeError(
-        f"Entry point {name!r} ({ep_value}) in group {ENTRY_POINT_GROUP!r} "
-        f"must resolve to a StreamAdapter or callable, got {type(loaded).__name__}."
+        return _make_function_adapter(info, obj)
+    origin = (
+        f"Entry point {ep_name!r} ({ep_value}) in group {ENTRY_POINT_GROUP!r}"
+        if ep_name
+        else f"Adapter {type(obj).__name__}"
     )
-
-
-def _coerce_store(name: str, loaded: Any, ep_value: str) -> SessionStore:
-    if isinstance(loaded, type):
-        loaded = loaded()
-    if isinstance(loaded, SessionStore):
-        return loaded
     raise TypeError(
-        f"Entry point {name!r} ({ep_value}) in group {STORE_ENTRY_POINT_GROUP!r} "
-        f"must resolve to a SessionStore, got {type(loaded).__name__}."
+        f"{origin} must declare 'format: str' and implement at least one capability "
+        "(Importer, Exporter, PathImporter, PathExporter, or SessionStore)."
     )
-
-
-def _find_entry_point(group: str, key: str, *, plugin_only: bool) -> metadata.EntryPoint | None:
-    for ep in _iter_entry_points(group):
-        if normalize_agent_name(ep.name) != key:
-            continue
-        is_builtin = _is_builtin_ep_value(ep.value)
-        if plugin_only and is_builtin:
-            continue
-        if not plugin_only and not is_builtin:
-            continue
-        return ep
-    return None
-
-
-def list_adapters() -> list[AdapterInfo]:
-    """Return metadata for all built-in and installed plugin stream adapters.
-
-    Does not call ``ep.load()`` on third-party plugins so listing adapters never executes
-    arbitrary plugin import code or masks broken plugins.
-    """
-    found: dict[str, AdapterInfo] = {k: _builtin_adapter_info(k) for k in _BUILTIN_ADAPTERS}
-    for ep in _iter_entry_points(ENTRY_POINT_GROUP):
-        if _is_builtin_ep_value(ep.value):
-            continue
-        key = normalize_agent_name(ep.name)
-        found[key] = AdapterInfo(
-            name=key,
-            label=ep.name,
-            version=_ep_version(ep),
-            description=f"Plugin adapter ({ep.value})",
-            source="plugin",
-        )
-    return [found[k] for k in sorted(found)]
-
-
-def list_stores() -> list[AdapterInfo]:
-    """Return metadata for all built-in and installed plugin session stores without loading them."""
-    found: dict[str, AdapterInfo] = {k: _builtin_store_info(k) for k in _BUILTIN_STORES}
-    for ep in _iter_entry_points(STORE_ENTRY_POINT_GROUP):
-        if _is_builtin_ep_value(ep.value):
-            continue
-        key = normalize_agent_name(ep.name)
-        found[key] = AdapterInfo(
-            name=key,
-            label=ep.name,
-            version=_ep_version(ep),
-            description=f"Plugin session store ({ep.value})",
-            source="plugin",
-        )
-    return [found[k] for k in sorted(found)]
-
-
-def get_adapter(name: str) -> StreamAdapter:
-    """Resolve and cache a :class:`StreamAdapter` by harness name (plugins override built-ins)."""
-    key = normalize_agent_name(name)
-    cached = _adapter_cache.get(key)
-    if cached is not None:
-        return cached
-    plugin_ep = _find_entry_point(ENTRY_POINT_GROUP, key, plugin_only=True)
-    if plugin_ep is not None:
-        adapter = _coerce_adapter(
-            plugin_ep.name, plugin_ep.load(), plugin_ep.value, version=_ep_version(plugin_ep)
-        )
-        _adapter_cache[key] = adapter
-        return adapter
-    spec = _BUILTIN_ADAPTERS.get(key)
-    if spec is not None:
-        adapter = cast(StreamAdapter, _load_symbol(*spec)())
-        _adapter_cache[key] = adapter
-        return adapter
-    if (
-        key in _store_cache
-        or key in _BUILTIN_STORES
-        or _find_entry_point(STORE_ENTRY_POINT_GROUP, key, plugin_only=True) is not None
-    ):
-        raise UnsupportedFormatError(
-            f"{name!r} is a SessionStore, not a StreamAdapter; use get_session_store({name!r})."
-        )
-    available = ", ".join(a.name for a in list_adapters())
-    raise UnsupportedFormatError(f"Unknown adapter {name!r}. Available adapters: {available}")
-
-
-def find_session_store(name: str) -> SessionStore | None:
-    """Resolve and cache a :class:`SessionStore` by harness name, or return ``None``."""
-    key = normalize_agent_name(name)
-    cached = _store_cache.get(key)
-    if cached is not None:
-        return cached
-    plugin_ep = _find_entry_point(STORE_ENTRY_POINT_GROUP, key, plugin_only=True)
-    if plugin_ep is not None:
-        store = _coerce_store(plugin_ep.name, plugin_ep.load(), plugin_ep.value)
-        _store_cache[key] = store
-        return store
-    spec = _BUILTIN_STORES.get(key)
-    if spec is not None:
-        store = cast(SessionStore, _load_symbol(*spec)())
-        _store_cache[key] = store
-        return store
-    return None
-
-
-def get_session_store(name: str) -> SessionStore:
-    """Resolve and cache a :class:`SessionStore` by harness name, raising if absent."""
-    store = find_session_store(name)
-    if store is None:
-        available = ", ".join(s.name for s in list_stores())
-        raise UnsupportedFormatError(
-            f"Unknown session store {name!r}. Available stores: {available}"
-        )
-    return store
-
-
-def existing_log_roots(agent: str) -> list[Path]:
-    """Return expanded, existing non-symlink default log locations for ``agent``."""
-    store = find_session_store(agent)
-    if store is None:
-        return []
-    return existing_locations(store)
-
-
-def adapter_meta_extensions(
-    adapter_or_info: StreamAdapter | SessionStore | AdapterInfo | str,
-) -> dict[str, dict[str, str]]:
-    """Build ``meta.extensions`` provenance recording the adapter name and version."""
-    if isinstance(adapter_or_info, str):
-        try:
-            info = get_adapter(adapter_or_info).info
-        except UnsupportedFormatError:
-            info = get_session_store(adapter_or_info).info
-    elif isinstance(adapter_or_info, AdapterInfo):
-        info = adapter_or_info
-    else:
-        info = adapter_or_info.info
-    return {
-        ADAPTER_EXTENSION_NAMESPACE: {
-            "name": info.name,
-            "version": info.version,
-        }
-    }
 
 
 def _stream_filename(stream: Any) -> str | None:
@@ -322,10 +167,12 @@ def _stream_filename(stream: Any) -> str | None:
     return str(raw) if isinstance(raw, (str, os.PathLike)) else None
 
 
-def _read_detect_sample_from_path(path: Path) -> bytes:
-    """Read a full JSON file or newline-aligned JSONL prefix up to ``_DETECT_MAX_BYTES``."""
-    with path.open("rb") as fh:
-        return _read_detect_sample_from_binary(fh, filename=str(path), restore_pos=False)
+def _coerce_bytes(data: BytesSource) -> bytes:
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    raise TypeError(f"Expected bytes, bytearray, or str; got {type(data).__name__}")
 
 
 def _read_detect_sample_from_binary(
@@ -355,549 +202,991 @@ def _read_detect_sample_from_binary(
             fh.seek(pos)
 
 
-def _coerce_bytes(data: BytesSource) -> bytes:
-    if isinstance(data, str):
-        return data.encode("utf-8")
-    if isinstance(data, (bytes, bytearray)):
-        return bytes(data)
-    raise TypeError(f"Expected bytes, bytearray, or str; got {type(data).__name__}")
+def _read_detect_sample_from_path(path: Path) -> bytes:
+    with path.open("rb") as fh:
+        return _read_detect_sample_from_binary(fh, filename=str(path), restore_pos=False)
 
 
-def detect_adapter_bytes(data: BytesSource, *, filename: str | None = None) -> str | None:
-    """Return the unique registered adapter name matching ``data``, or ``None``.
+class AdapterRegistry:
+    """Registry for built-in, entry-point plugin, and locally registered ATIF adapters.
 
-    Raises :class:`~atif.errors.AmbiguousAdapterError` when multiple adapters match, and lets
-    programming errors inside plugin ``detect()`` methods propagate.
+    Use :meth:`default` for a registry pre-populated with built-ins and installed
+    ``atif.adapters`` entry points, or instantiate ``AdapterRegistry()`` with
+    ``include_builtins=False, include_entry_points=False`` for a clean isolated registry.
     """
-    sample = _coerce_bytes(data)
-    matches: list[str] = []
-    for info in list_adapters():
-        adapter = get_adapter(info.name)
-        if adapter.detect(sample, filename=filename):
-            matches.append(info.name)
-    if not matches:
-        return None
-    if len(matches) == 1:
-        return matches[0]
-    raise AmbiguousAdapterError(
-        f"Multiple adapters matched input ({', '.join(matches)}); pass agent=<name> explicitly.",
-        matches=tuple(matches),
-    )
 
+    def __init__(
+        self,
+        *,
+        include_builtins: bool = False,
+        include_entry_points: bool = False,
+    ) -> None:
+        self._include_builtins = include_builtins
+        self._include_entry_points = include_entry_points
+        self._local: list[tuple[AdapterInfo, Any]] = []
+        self._entry_points_cache: tuple[metadata.EntryPoint, ...] | None = None
+        self._plugin_loaded: dict[str, tuple[AdapterInfo, Any]] = {}
+        self._builtin_cache: dict[str, Any] = {}
+        self._builtin_info_cache: dict[str, AdapterInfo] = {}
 
-def detect_adapter(source: StreamSource, *, filename: str | None = None) -> str | None:
-    """Return the unique registered adapter matching a file path or seekable stream, or ``None``.
+    @classmethod
+    def default(cls) -> AdapterRegistry:
+        """Create a registry backed by built-in adapters and ``atif.adapters`` entry points."""
+        return cls(include_builtins=True, include_entry_points=True)
 
-    ``str`` values are treated as filesystem paths; use :func:`detect_adapter_bytes` for
-    in-memory raw payloads.
-    """
-    if isinstance(source, (bytes, bytearray)):
-        raise TypeError("Expected a file path or stream; use detect_adapter_bytes() for raw bytes.")
-    if isinstance(source, (str, os.PathLike)):
-        path = Path(source).expanduser()
-        sample = _read_detect_sample_from_path(path)
-        return detect_adapter_bytes(sample, filename=filename or str(path))
-    if isinstance(source, io.TextIOBase):
-        if not source.seekable():
-            raise UnsupportedFormatError(
-                "Cannot auto-detect adapter from a non-seekable text stream; "
-                "pass agent=<name> explicitly."
+    def reset_cache(self) -> None:
+        """Clear cached entry-point scans and lazily instantiated adapters (keeps locals)."""
+        self._entry_points_cache = None
+        self._plugin_loaded.clear()
+        self._builtin_cache.clear()
+        self._builtin_info_cache.clear()
+
+    def register(self, adapter: Any) -> AdapterInfo:
+        """Register a local adapter instance or class (overrides plugins and built-ins)."""
+        obj = _coerce_adapter_object(adapter, source="local")
+        info = get_adapter_info(obj, source="local")
+        # Replace any prior local adapter with the same (format, supported_versions).
+        self._local = [
+            (existing_info, existing_obj)
+            for existing_info, existing_obj in self._local
+            if not (
+                existing_info.format == info.format
+                and existing_info.supported_versions == info.supported_versions
+                and existing_info.export_versions == info.export_versions
             )
-        pos = source.tell()
-        try:
-            text_chunk = source.read(_DETECT_PREFIX_BYTES)
-            if len(text_chunk) == _DETECT_PREFIX_BYTES and not text_chunk.endswith("\n"):
-                text_chunk += source.readline()
-        finally:
-            source.seek(pos)
-        return detect_adapter_bytes(
-            text_chunk.encode("utf-8"), filename=filename or _stream_filename(source)
+        ]
+        self._local.append((info, obj))
+        return info
+
+    def _iter_plugin_entry_points(self) -> tuple[metadata.EntryPoint, ...]:
+        if not self._include_entry_points:
+            return ()
+        if self._entry_points_cache is None:
+            eps = tuple(
+                ep
+                for ep in metadata.entry_points(group=ENTRY_POINT_GROUP)
+                if not _is_builtin_ep_value(ep.value)
+            )
+            self._entry_points_cache = eps
+        return self._entry_points_cache
+
+    def _load_plugin_ep(self, ep: metadata.EntryPoint) -> tuple[AdapterInfo, Any]:
+        ep_key = f"{ep.name}={ep.value}"
+        cached = self._plugin_loaded.get(ep_key)
+        if cached is not None:
+            return cached
+        ver = _ep_version(ep)
+        obj = _coerce_adapter_object(
+            ep.load(),
+            ep_name=ep.name,
+            ep_value=ep.value,
+            ep_version=ver,
+            source="plugin",
         )
-    if hasattr(source, "read"):
-        bin_stream = cast(BinaryIO, source)
-        if not bin_stream.seekable():
+        info = get_adapter_info(
+            obj,
+            source="plugin",
+            entry_point=ep.name,
+            fallback_version=ver,
+        )
+        pair = (info, obj)
+        self._plugin_loaded[ep_key] = pair
+        return pair
+
+    def _builtin_info(self, key: str) -> AdapterInfo:
+        cached = self._builtin_info_cache.get(key)
+        if cached is not None:
+            return cached
+        adapter = self._get_builtin(key)
+        info = get_adapter_info(adapter, source="builtin", entry_point=key)
+        self._builtin_info_cache[key] = info
+        return info
+
+    def _get_builtin(self, key: str) -> Any:
+        cached = self._builtin_cache.get(key)
+        if cached is not None:
+            return cached
+        cls = _load_symbol(*_BUILTIN_ADAPTERS[key])
+        inst = cls()
+        self._builtin_cache[key] = inst
+        return inst
+
+    def list_adapters(self) -> list[AdapterInfo]:
+        """Return adapter metadata without calling ``ep.load()`` on unloaded plugins."""
+        by_key: dict[tuple[str, str | None, str], AdapterInfo] = {}
+        if self._include_builtins:
+            for key in _BUILTIN_ADAPTERS:
+                info = self._builtin_info(key)
+                by_key[(info.format, info.supported_versions, "")] = info
+
+        for ep in self._iter_plugin_entry_points():
+            ep_key = f"{ep.name}={ep.value}"
+            loaded = self._plugin_loaded.get(ep_key)
+            if loaded is not None:
+                info = loaded[0]
+                # Plugin overrides builtin with same (format, supported_versions)
+                by_key.pop((info.format, info.supported_versions, ""), None)
+                by_key[(info.format, info.supported_versions, info.entry_point)] = info
+            else:
+                norm = normalize_format_name(ep.name)
+                by_key.pop((norm, None, ""), None)
+                by_key[(norm, None, ep.name)] = AdapterInfo(
+                    format=norm,
+                    label=ep.name,
+                    version=_ep_version(ep),
+                    description=f"Plugin adapter ({ep.value})",
+                    source="plugin",
+                    entry_point=ep.name,
+                )
+
+        for info, _ in self._local:
+            by_key.pop((info.format, info.supported_versions, ""), None)
+            by_key[(info.format, info.supported_versions, "local")] = info
+
+        return sorted(
+            by_key.values(), key=lambda a: (a.format, a.supported_versions or "", a.entry_point)
+        )
+
+    def list_stores(self) -> list[AdapterInfo]:
+        """Return metadata for adapters providing a :class:`SessionStore` (lazy)."""
+        out: list[AdapterInfo] = []
+        seen_formats: set[str] = set()
+        for info, obj in self._local:
+            if isinstance(obj, (SessionStore, SimpleSessionStore)):
+                out.append(info)
+                seen_formats.add(info.format)
+        for ep in self._iter_plugin_entry_points():
+            ep_key = f"{ep.name}={ep.value}"
+            loaded = self._plugin_loaded.get(ep_key)
+            if loaded is not None:
+                info, obj = loaded
+                if isinstance(obj, (SessionStore, SimpleSessionStore)):
+                    out.append(info)
+                    seen_formats.add(info.format)
+        if self._include_builtins:
+            for key in _BUILTIN_ADAPTERS:
+                if key in seen_formats:
+                    continue
+                adapter = self._get_builtin(key)
+                if isinstance(adapter, (SessionStore, SimpleSessionStore)):
+                    out.append(self._builtin_info(key))
+        out.sort(key=lambda a: a.format)
+        return out
+
+    def _candidates_for_format(self, fmt: str) -> list[tuple[int, AdapterInfo, Any]]:
+        """Return ``(source_rank, info, adapter)`` candidates matching ``fmt``.
+
+        Source rank: local (2) > plugin (1) > builtin (0).
+        """
+        norm = normalize_format_name(fmt)
+        candidates: list[tuple[int, AdapterInfo, Any]] = []
+
+        for info, obj in self._local:
+            if info.format == norm:
+                candidates.append((2, info, obj))
+
+        # First load entry points whose name matches `norm` or `norm-*`.
+        remaining_eps: list[metadata.EntryPoint] = []
+        for ep in self._iter_plugin_entry_points():
+            ep_norm = normalize_format_name(ep.name)
+            if ep_norm == norm or ep_norm.startswith(f"{norm}-"):
+                info, obj = self._load_plugin_ep(ep)
+                if info.format == norm:
+                    candidates.append((1, info, obj))
+            else:
+                remaining_eps.append(ep)
+
+        # If no plugin matched by entry-point key prefix, inspect any remaining plugins lazily
+        # (handles custom entry-point keys registering another canonical format name).
+        if not candidates and remaining_eps:
+            for ep in remaining_eps:
+                info, obj = self._load_plugin_ep(ep)
+                if info.format == norm:
+                    candidates.append((1, info, obj))
+
+        if self._include_builtins and norm in _BUILTIN_ADAPTERS:
+            info = self._builtin_info(norm)
+            candidates.append((0, info, self._get_builtin(norm)))
+
+        return candidates
+
+    def _all_loaded_adapters(self) -> list[tuple[int, AdapterInfo, Any]]:
+        """Load and return all registered adapters ordered local > plugin > builtin."""
+        out: list[tuple[int, AdapterInfo, Any]] = []
+        seen_local_keys: set[tuple[str, str | None]] = set()
+        for info, obj in self._local:
+            out.append((2, info, obj))
+            seen_local_keys.add((info.format, info.supported_versions))
+
+        seen_plugin_keys: set[tuple[str, str | None]] = set()
+        for ep in self._iter_plugin_entry_points():
+            info, obj = self._load_plugin_ep(ep)
+            key = (info.format, info.supported_versions)
+            if key in seen_local_keys:
+                continue
+            out.append((1, info, obj))
+            seen_plugin_keys.add(key)
+
+        if self._include_builtins:
+            for bkey in _BUILTIN_ADAPTERS:
+                info = self._builtin_info(bkey)
+                key = (info.format, info.supported_versions)
+                if key in seen_local_keys or key in seen_plugin_keys:
+                    continue
+                out.append((0, info, self._get_builtin(bkey)))
+        return out
+
+    def get_adapter(self, format_spec: str) -> Any:
+        """Resolve a registered adapter by format name (or ``{format}@{version}``)."""
+        spec = parse_format_spec(format_spec, canonicalize_atif=False)
+        candidates = self._candidates_for_format(spec.format)
+        if not candidates:
+            available = ", ".join(sorted({a.format for a in self.list_adapters()}))
             raise UnsupportedFormatError(
-                "Cannot auto-detect adapter from a non-seekable binary stream; "
-                "pass agent=<name> explicitly."
+                f"Unknown adapter {format_spec!r}. Available adapters: {available}"
             )
-        eff_name = filename or _stream_filename(bin_stream)
-        sample = _read_detect_sample_from_binary(bin_stream, filename=eff_name, restore_pos=True)
-        return detect_adapter_bytes(sample, filename=eff_name)
-    raise TypeError(
-        f"Expected a file path (str | os.PathLike) or open stream; got {type(source).__name__}."
-    )
-
-
-class _PrefixedBinaryIO:
-    """Replays an already-read prefix before forwarding reads to a non-seekable binary stream."""
-
-    def __init__(self, prefix: bytes, inner: BinaryIO) -> None:
-        self._buf = io.BytesIO(prefix)
-        self._inner = inner
-
-    def read(self, size: int = -1) -> bytes:
-        head = self._buf.read(size)
-        if size is None or size < 0:
-            return head + self._inner.read()
-        remaining = size - len(head)
-        if remaining <= 0:
-            return head
-        return head + self._inner.read(remaining)
-
-    def read1(self, size: int = -1) -> bytes:
-        head = self._buf.read(size)
-        if head:
-            return head
-        return self._inner.read(size)
-
-    def readline(self, size: int = -1) -> bytes:
-        head = self._buf.readline(size)
-        if head.endswith(b"\n") or (size is not None and size >= 0 and len(head) >= size):
-            return head
-        rem = -1 if (size is None or size < 0) else size - len(head)
-        return head + self._inner.readline(rem)
-
-    def __iter__(self) -> Iterator[bytes]:
-        while True:
-            line = self.readline()
-            if not line:
-                return
-            yield line
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return False
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
-class _TrackingBinaryIO:
-    """Wraps a binary stream to record whether any non-whitespace byte was consumed."""
-
-    def __init__(self, inner: Any, *, initial_nonempty: bool = False) -> None:
-        self._inner = inner
-        self.saw_nonwhitespace = initial_nonempty
-
-    def _note(self, data: bytes) -> bytes:
-        if not self.saw_nonwhitespace and data and data.strip():
-            self.saw_nonwhitespace = True
-        return data
-
-    def read(self, size: int = -1) -> bytes:
-        return self._note(self._inner.read(size))
-
-    def read1(self, size: int = -1) -> bytes:
-        fn = getattr(self._inner, "read1", self._inner.read)
-        return self._note(fn(size))
-
-    def readline(self, size: int = -1) -> bytes:
-        return self._note(self._inner.readline(size))
-
-    def readlines(self, hint: int = -1) -> list[bytes]:
-        lines: list[bytes] = self._inner.readlines(hint)
-        if not self.saw_nonwhitespace and any(line.strip() for line in lines):
-            self.saw_nonwhitespace = True
-        return lines
-
-    def __iter__(self) -> Iterator[bytes]:
-        while True:
-            line = self.readline()
-            if not line:
-                return
-            yield line
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
-def _strip_canonical_from_event(rec: dict[str, Any]) -> dict[str, Any]:
-    if rec.get("type") != "event":
-        return rec
-    ev = rec.get("event")
-    if not isinstance(ev, Mapping):
-        return rec
-    action = ev.get("action")
-    if isinstance(action, Mapping) and "canonical" in action:
-        new_action = {k: v for k, v in action.items() if k != "canonical"}
-        return {**rec, "event": {**ev, "action": new_action}}
-    step = ev.get("step")
-    if isinstance(step, Mapping):
-        actions = step.get("actions")
-        if isinstance(actions, list) and any(
-            isinstance(a, Mapping) and "canonical" in a for a in actions
-        ):
-            new_actions = [
-                {k: v for k, v in a.items() if k != "canonical"}
-                if isinstance(a, Mapping) and "canonical" in a
-                else a
-                for a in actions
+        if spec.version is not None:
+            matched = [
+                c
+                for c in candidates
+                if version_matches(spec.version, adapter_supported_versions(c[2]))
+                or spec.version in adapter_export_versions(c[2])
             ]
-            return {**rec, "event": {**ev, "step": {**step, "actions": new_actions}}}
-    return rec
-
-
-def _wrap_event_stream(
-    raw_events: Iterable[dict[str, Any]],
-    *,
-    adapter_name: str,
-    options: ConvertOptions,
-    is_nonempty: Callable[[], bool],
-    on_close: Callable[[], None] | None = None,
-) -> Iterator[dict[str, Any]]:
-    saw_content = False
-    try:
-        stream = iter_apply_hints(
-            raw_events, model=options.model, agent_version=options.agent_version
+            if not matched:
+                raise UnsupportedFormatError(
+                    f"No adapter for {spec.format!r} supports version {spec.version!r}."
+                )
+            candidates = matched
+        best_rank = max(c[0] for c in candidates)
+        top = [c for c in candidates if c[0] == best_rank]
+        if len(top) == 1:
+            return top[0][2]
+        if spec.version is not None:
+            scored = [(specifier_specificity(adapter_supported_versions(c[2])), c) for c in top]
+            max_spec = max(s for s, _ in scored)
+            best = [c for s, c in scored if s == max_spec]
+            if len(best) == 1:
+                return best[0][2]
+        else:
+            unbounded = [c for c in top if adapter_supported_versions(c[2]) is None]
+            if len(unbounded) == 1:
+                return unbounded[0][2]
+        names = tuple(c[1].entry_point or c[1].format for c in top)
+        raise AmbiguousAdapterError(
+            f"Multiple adapters matched {format_spec!r}; pin a version with '{spec.format}@<ver>'.",
+            matches=names,
         )
-        for rec in stream:
-            out = rec if options.normalize else _strip_canonical_from_event(rec)
-            if not saw_content and out.get("type") == "event":
-                ev = out.get("event")
-                if isinstance(ev, Mapping) and ("step" in ev or "action" in ev):
-                    saw_content = True
-            yield out
-        if is_nonempty() and not saw_content:
+
+    def get_importer(self, format_spec: str) -> Importer | PathImporter:
+        """Resolve an :class:`Importer` (or :class:`PathImporter`) matching ``format_spec``."""
+        spec = parse_format_spec(format_spec, canonicalize_atif=False)
+        all_candidates = self._candidates_for_format(spec.format)
+        if not all_candidates:
+            available = ", ".join(sorted({a.format for a in self.list_adapters()}))
             raise UnsupportedFormatError(
-                f"Adapter {adapter_name!r} produced no step or action events from non-empty input."
+                f"Unknown adapter {format_spec!r}. Available adapters: {available}"
             )
-    finally:
-        if on_close is not None:
-            on_close()
+        importers = [c for c in all_candidates if isinstance(c[2], (Importer, PathImporter))]
+        if not importers:
+            caps = ", ".join(adapter_capabilities(all_candidates[0][2])) or "none"
+            raise UnsupportedFormatError(
+                f"Adapter {spec.format!r} does not implement Importer/PathImporter "
+                f"(capabilities: {caps})."
+            )
+        matched = [
+            c for c in importers if version_matches(spec.version, adapter_supported_versions(c[2]))
+        ]
+        if not matched:
+            ranges = sorted({adapter_supported_versions(c[2]) or "*" for c in importers})
+            raise UnsupportedFormatError(
+                f"No importer for {spec.format!r} matches version {spec.version!r} "
+                f"(supported: {', '.join(ranges)})."
+            )
 
+        # Precedence: higher source rank wins when overriding the same version spec;
+        # among surviving candidates, prefer highest version specificity when pinned.
+        by_spec: dict[str | None, list[tuple[int, AdapterInfo, Any]]] = {}
+        for item in matched:
+            by_spec.setdefault(adapter_supported_versions(item[2]), []).append(item)
+        filtered: list[tuple[int, AdapterInfo, Any]] = []
+        for group in by_spec.values():
+            max_rank = max(item[0] for item in group)
+            filtered.extend(item for item in group if item[0] == max_rank)
 
-def _prepare_stream(
-    source: StreamSource, *, agent: str | None, options: ConvertOptions
-) -> tuple[StreamAdapter, Iterator[dict[str, Any]]]:
-    if isinstance(source, (bytes, bytearray)):
-        raise TypeError(
-            "Expected a file path or stream; "
-            "use iter_events_bytes() / convert_bytes() for raw bytes."
+        if len(filtered) == 1:
+            return cast(Importer | PathImporter, filtered[0][2])
+
+        if spec.version is not None:
+            scored = [
+                (specifier_specificity(adapter_supported_versions(c[2])), c[0], c) for c in filtered
+            ]
+            best_pair = max((s, r) for s, r, _ in scored)
+            winners = [c for s, r, c in scored if (s, r) == best_pair]
+            if len(winners) == 1:
+                return cast(Importer | PathImporter, winners[0][2])
+        else:
+            max_rank = max(c[0] for c in filtered)
+            top_rank = [c for c in filtered if c[0] == max_rank]
+            if len(top_rank) == 1:
+                return cast(Importer | PathImporter, top_rank[0][2])
+            unbounded = [c for c in top_rank if adapter_supported_versions(c[2]) is None]
+            if len(unbounded) == 1:
+                return cast(Importer | PathImporter, unbounded[0][2])
+
+        names = tuple(c[1].entry_point or c[1].format for c in filtered)
+        raise AmbiguousAdapterError(
+            f"Multiple importers matched {format_spec!r}; specify '{spec.format}@<version>'.",
+            matches=names,
         )
 
-    opened: BinaryIO | None = None
-    eff_name = options.filename
-    initial_nonempty = False
-    stream_obj: Any
+    def get_exporter(self, format_spec: str) -> tuple[Exporter | PathExporter, str | None]:
+        """Resolve an :class:`Exporter` (or :class:`PathExporter`) and concrete target version."""
+        spec = parse_format_spec(format_spec, canonicalize_atif=False)
+        all_candidates = self._candidates_for_format(spec.format)
+        if not all_candidates:
+            available = ", ".join(sorted({a.format for a in self.list_adapters()}))
+            raise UnsupportedFormatError(
+                f"Unknown adapter {format_spec!r}. Available adapters: {available}"
+            )
+        exporters = [c for c in all_candidates if isinstance(c[2], (Exporter, PathExporter))]
+        if not exporters:
+            raise UnsupportedFormatError(
+                f"Adapter {spec.format!r} does not implement Exporter (import-only)."
+            )
 
-    if isinstance(source, (str, os.PathLike)):
-        path = Path(source).expanduser()
-        eff_name = eff_name or str(path)
-        opened = path.open("rb")
-        stream_obj = opened
-        seekable = True
-    elif isinstance(source, io.TextIOBase):
-        eff_name = eff_name or _stream_filename(source)
-        raw_bytes = source.read().encode("utf-8")
-        initial_nonempty = bool(raw_bytes.strip())
-        stream_obj = io.BytesIO(raw_bytes)
-        seekable = True
-    elif hasattr(source, "read"):
-        eff_name = eff_name or _stream_filename(source)
-        stream_obj = cast(BinaryIO, source)
-        seekable = bool(getattr(source, "seekable", lambda: False)())
-    else:
+        if spec.version is not None:
+            exact = [c for c in exporters if spec.version in adapter_export_versions(c[2])]
+            wild = [c for c in exporters if not adapter_export_versions(c[2])]
+            pool = exact or wild
+            if not pool:
+                avail = sorted({v for c in exporters for v in adapter_export_versions(c[2])})
+                raise UnsupportedFormatError(
+                    f"Adapter {spec.format!r} does not support exporting version {spec.version!r} "
+                    f"(supported export versions: {', '.join(avail)})."
+                )
+            max_rank = max(c[0] for c in pool)
+            winners = [c for c in pool if c[0] == max_rank]
+            if len(winners) > 1:
+                raise AmbiguousAdapterError(
+                    f"Multiple exporters matched {format_spec!r}.",
+                    matches=tuple(c[1].entry_point or c[1].format for c in winners),
+                )
+            return cast(Exporter | PathExporter, winners[0][2]), spec.version
+
+        max_rank = max(c[0] for c in exporters)
+        winners = [c for c in exporters if c[0] == max_rank]
+        if len(winners) > 1:
+            raise AmbiguousAdapterError(
+                f"Multiple exporters registered for {spec.format!r}; "
+                f"specify '{spec.format}@<version>'.",
+                matches=tuple(c[1].entry_point or c[1].format for c in winners),
+            )
+        chosen = winners[0][2]
+        vers = adapter_export_versions(chosen)
+        default_ver = max(vers, key=version_sort_key) if vers else None
+        return cast(Exporter | PathExporter, chosen), default_ver
+
+    def find_session_store(self, format_spec: str) -> SessionStore | SimpleSessionStore | None:
+        """Resolve a :class:`SessionStore` / :class:`SimpleSessionStore` for ``format_spec``."""
+        spec = parse_format_spec(format_spec, canonicalize_atif=False)
+        candidates = [
+            c
+            for c in self._candidates_for_format(spec.format)
+            if isinstance(c[2], (SessionStore, SimpleSessionStore))
+        ]
+        if not candidates:
+            return None
+        max_rank = max(c[0] for c in candidates)
+        winners = [c for c in candidates if c[0] == max_rank]
+        return cast(SessionStore | SimpleSessionStore, winners[0][2])
+
+    def get_session_store(self, format_spec: str) -> SessionStore | SimpleSessionStore:
+        """Resolve a session store by harness name, raising if absent."""
+        store = self.find_session_store(format_spec)
+        if store is None:
+            available = ", ".join(s.format for s in self.list_stores())
+            raise UnsupportedFormatError(
+                f"Unknown session store {format_spec!r}. Available stores: {available}"
+            )
+        return store
+
+    def detect_bytes(self, data: BytesSource, *, filename: str | None = None) -> str | None:
+        """Return the unique registered adapter format name matching ``data``, or ``None``."""
+        sample = _coerce_bytes(data)
+        matches: list[str] = []
+        seen_formats: set[str] = set()
+        for _, info, adapter in self._all_loaded_adapters():
+            if info.format in seen_formats:
+                continue
+            if not isinstance(adapter, Detectable):
+                continue
+            if adapter.detect(sample, filename=filename):
+                seen_formats.add(info.format)
+                matches.append(info.format)
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return matches[0]
+        raise AmbiguousAdapterError(
+            f"Multiple adapters matched input ({', '.join(matches)}); "
+            "pass from_format=<name> explicitly.",
+            matches=tuple(matches),
+        )
+
+    def detect(self, source: StreamSource, *, filename: str | None = None) -> str | None:
+        """Return the unique registered adapter format matching a path or seekable stream."""
+        if isinstance(source, (bytes, bytearray)):
+            raise TypeError(
+                "Expected a file path or stream; use detect_adapter_bytes() for raw bytes."
+            )
+        if isinstance(source, (str, os.PathLike)):
+            path = Path(source).expanduser()
+            sample = _read_detect_sample_from_path(path)
+            return self.detect_bytes(sample, filename=filename or str(path))
+        if isinstance(source, io.TextIOBase):
+            if not source.seekable():
+                raise UnsupportedFormatError(
+                    "Cannot auto-detect adapter from a non-seekable text stream; "
+                    "pass from_format=<name> explicitly."
+                )
+            pos = source.tell()
+            try:
+                text_chunk = source.read(_DETECT_PREFIX_BYTES)
+                if len(text_chunk) == _DETECT_PREFIX_BYTES and not text_chunk.endswith("\n"):
+                    text_chunk += source.readline()
+            finally:
+                source.seek(pos)
+            return self.detect_bytes(
+                text_chunk.encode("utf-8"), filename=filename or _stream_filename(source)
+            )
+        if hasattr(source, "read"):
+            bin_stream = cast(BinaryIO, source)
+            if not bin_stream.seekable():
+                raise UnsupportedFormatError(
+                    "Cannot auto-detect adapter from a non-seekable binary stream; "
+                    "pass from_format=<name> explicitly."
+                )
+            eff_name = filename or _stream_filename(bin_stream)
+            sample = _read_detect_sample_from_binary(
+                bin_stream, filename=eff_name, restore_pos=True
+            )
+            return self.detect_bytes(sample, filename=eff_name)
         raise TypeError(
             f"Expected a file path (str | os.PathLike) or open stream; got {type(source).__name__}."
         )
 
-    try:
-        resolved_agent = agent
-        if not resolved_agent:
-            bin_obj = stream_obj
-            if seekable:
-                pos = bin_obj.tell()
-                sample = _read_detect_sample_from_binary(
-                    bin_obj, filename=eff_name, restore_pos=False
-                )
-                bin_obj.seek(pos)
-            else:
-                sample = _read_detect_sample_from_binary(
-                    bin_obj, filename=eff_name, restore_pos=False
-                )
-                stream_obj = _PrefixedBinaryIO(sample, bin_obj)
-            if sample.strip():
-                initial_nonempty = True
-            resolved_agent = detect_adapter_bytes(sample, filename=eff_name)
-            if not resolved_agent:
-                target = f" for {eff_name}" if eff_name else ""
-                raise UnsupportedFormatError(
-                    f"Could not auto-detect agent harness format{target}; "
-                    "pass agent=<name> explicitly."
-                )
+    # --- High-level SDK delegation methods (implemented via engine) ---
 
-        adapter = get_adapter(resolved_agent)
-        eff_opts = options if options.filename == eff_name else replace(options, filename=eff_name)
-        tracker = _TrackingBinaryIO(stream_obj, initial_nonempty=initial_nonempty)
-        raw_iter = adapter.iter_events(cast(BinaryIO, tracker), options=eff_opts)
-    except BaseException:
-        if opened is not None:
-            opened.close()
-        raise
+    def convert(
+        self,
+        source: PathLike,
+        destination: PathLike,
+        *,
+        from_format: str | Importer | PathImporter | None = None,
+        to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+    ) -> ConvertResult:
+        """Convert a file at ``source`` to ``destination`` via the ATIF v2.0 hub."""
+        from atif.adapters.engine import run_convert_file
 
-    events = _wrap_event_stream(
-        raw_iter,
-        adapter_name=adapter.info.name,
-        options=eff_opts,
-        is_nonempty=lambda: tracker.saw_nonwhitespace,
-        on_close=opened.close if opened is not None else None,
+        return run_convert_file(
+            self,
+            source,
+            destination,
+            from_format=from_format,
+            to_format=to_format,
+            options=options,
+            self_contained=self_contained,
+            normalizer=normalizer,
+        )
+
+    def convert_stream(
+        self,
+        source: BinaryIO,
+        destination: BinaryIO,
+        *,
+        from_format: str | Importer | None = None,
+        to_format: str | Exporter = ATIF_V2_FORMAT,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+    ) -> ConvertResult:
+        """Convert binary stream ``source`` to ``destination`` via the ATIF v2.0 hub."""
+        from atif.adapters.engine import run_convert_stream
+
+        return run_convert_stream(
+            self,
+            source,
+            destination,
+            from_format=from_format,
+            to_format=to_format,
+            options=options,
+            self_contained=self_contained,
+            normalizer=normalizer,
+        )
+
+    def load(
+        self,
+        source: StreamSource,
+        *,
+        from_format: str | Importer | PathImporter | None = None,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+        on_finding: Callable[[Finding], None] | None = None,
+    ) -> AtifTrajectoriesDocument:
+        """Load a native log path or stream into a consolidated ``AtifTrajectoriesDocument``."""
+        from atif.adapters.engine import run_load
+
+        return run_load(
+            self,
+            source,
+            from_format=from_format,
+            options=options,
+            self_contained=self_contained,
+            normalizer=normalizer,
+            on_finding=on_finding,
+        )
+
+    def load_bytes(
+        self,
+        data: BytesSource,
+        *,
+        from_format: str | Importer | None = None,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+        on_finding: Callable[[Finding], None] | None = None,
+    ) -> AtifTrajectoriesDocument:
+        """Load an in-memory native payload into a consolidated ``AtifTrajectoriesDocument``."""
+        from atif.adapters.engine import run_load_bytes
+
+        return run_load_bytes(
+            self,
+            data,
+            from_format=from_format,
+            options=options,
+            self_contained=self_contained,
+            normalizer=normalizer,
+            on_finding=on_finding,
+        )
+
+    def dump(
+        self,
+        document: AtifTrajectoriesDocument,
+        destination: PathLike,
+        *,
+        to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        """Export an ``AtifTrajectoriesDocument`` to ``destination`` in ``to_format``."""
+        from atif.adapters.engine import run_dump
+
+        return run_dump(self, document, destination, to_format=to_format, options=options)
+
+    def dump_bytes(
+        self,
+        document: AtifTrajectoriesDocument,
+        *,
+        to_format: str | Exporter = ATIF_V2_FORMAT,
+        options: ConvertOptions | None = None,
+        on_finding: Callable[[Finding], None] | None = None,
+    ) -> bytes:
+        """Export an ``AtifTrajectoriesDocument`` to ``bytes`` in ``to_format``."""
+        from atif.adapters.engine import run_dump_bytes
+
+        return run_dump_bytes(
+            self, document, to_format=to_format, options=options, on_finding=on_finding
+        )
+
+    def iter_events(
+        self,
+        source: StreamSource,
+        *,
+        from_format: str | Importer | None = None,
+        options: ConvertOptions | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream ATIF-E ``EventRecord`` dicts from a file path or open stream (zero-dep)."""
+        from atif.adapters.engine import run_iter_events
+
+        return run_iter_events(self, source, from_format=from_format, options=options)
+
+    def iter_events_bytes(
+        self,
+        data: BytesSource,
+        *,
+        from_format: str | Importer | None = None,
+        options: ConvertOptions | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream ATIF-E ``EventRecord`` dicts from an in-memory payload (zero-dep)."""
+        from atif.adapters.engine import run_iter_events_bytes
+
+        return run_iter_events_bytes(self, data, from_format=from_format, options=options)
+
+    def open_store(
+        self,
+        format: str | SessionStore | SimpleSessionStore,
+        *,
+        location: PathLike | None = None,
+    ) -> AbstractContextManager[OpenedStore]:
+        """Open a high-level :class:`OpenedStore` handle for a registered or local store."""
+        from atif.adapters.engine import run_open_store
+
+        return run_open_store(self, format, location=location)
+
+    def discover_sessions(
+        self,
+        from_format: str | SessionStore | SimpleSessionStore | None = None,
+        *,
+        location: PathLike | None = None,
+        roots: Sequence[PathLike] | None = None,
+        limit: int | None = None,
+    ) -> list[SessionRef]:
+        """Discover sessions sorted newest-first across registered or provided session stores."""
+        from atif.adapters.engine import run_discover_sessions
+
+        return run_discover_sessions(self, from_format, location=location, roots=roots, limit=limit)
+
+    def load_session(
+        self,
+        from_format: str | SessionStore | SimpleSessionStore,
+        session_id: str,
+        *,
+        location: PathLike | None = None,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+        on_finding: Callable[[Finding], None] | None = None,
+    ) -> AtifTrajectoriesDocument:
+        """Load a single session by ``session_id`` into an ``AtifTrajectoriesDocument``."""
+        with self.open_store(from_format, location=location) as store:
+            return store.load(
+                session_id,
+                options=options,
+                self_contained=self_contained,
+                normalizer=normalizer,
+                on_finding=on_finding,
+            )
+
+    def load_all(
+        self,
+        from_format: str | SessionStore | SimpleSessionStore,
+        *,
+        location: PathLike | None = None,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+    ) -> list[tuple[SessionRef, AtifTrajectoriesDocument]]:
+        """Load every discovered session from ``from_format``'s store."""
+        out: list[tuple[SessionRef, AtifTrajectoriesDocument]] = []
+        with self.open_store(from_format, location=location) as store:
+            for ref in store.discover():
+                doc = store.load(
+                    ref,
+                    options=options,
+                    self_contained=self_contained,
+                    normalizer=normalizer,
+                )
+                out.append((ref, doc))
+        return out
+
+
+_DEFAULT_REGISTRY = AdapterRegistry.default()
+
+
+def reset_registry_cache() -> None:
+    """Clear cached entry-point scans and lazily instantiated built-in/plugin adapters."""
+    _DEFAULT_REGISTRY.reset_cache()
+
+
+def list_adapters() -> list[AdapterInfo]:
+    """Return metadata for all built-in and installed plugin adapters without loading plugins."""
+    return _DEFAULT_REGISTRY.list_adapters()
+
+
+def list_stores() -> list[AdapterInfo]:
+    """Return metadata for adapters providing a :class:`SessionStore`."""
+    return _DEFAULT_REGISTRY.list_stores()
+
+
+def get_adapter(format_spec: str) -> Any:
+    """Resolve and cache a registered adapter by format name or ``{format}@{version}``."""
+    return _DEFAULT_REGISTRY.get_adapter(format_spec)
+
+
+def get_importer(format_spec: str) -> Importer | PathImporter:
+    """Resolve an :class:`Importer` or :class:`PathImporter` matching ``format_spec``."""
+    return _DEFAULT_REGISTRY.get_importer(format_spec)
+
+
+def get_exporter(format_spec: str) -> tuple[Exporter | PathExporter, str | None]:
+    """Resolve an :class:`Exporter` or :class:`PathExporter` and target version."""
+    return _DEFAULT_REGISTRY.get_exporter(format_spec)
+
+
+def find_session_store(format_spec: str) -> SessionStore | SimpleSessionStore | None:
+    """Resolve a session store for ``format_spec``, or return ``None``."""
+    return _DEFAULT_REGISTRY.find_session_store(format_spec)
+
+
+def get_session_store(format_spec: str) -> SessionStore | SimpleSessionStore:
+    """Resolve a session store for ``format_spec``, raising if absent."""
+    return _DEFAULT_REGISTRY.get_session_store(format_spec)
+
+
+def existing_log_roots(format_spec: str) -> list[Path]:
+    """Return expanded, existing non-symlink default log locations for ``format_spec``."""
+    store = find_session_store(format_spec)
+    if store is None:
+        return []
+    return existing_locations(store)
+
+
+def adapter_meta_extensions(
+    adapter_or_info: Any,
+) -> dict[str, dict[str, str]]:
+    """Build ``meta.extensions`` provenance recording the adapter format name and version."""
+    if isinstance(adapter_or_info, str):
+        info = get_adapter_info(get_adapter(adapter_or_info))
+    elif isinstance(adapter_or_info, AdapterInfo):
+        info = adapter_or_info
+    else:
+        info = get_adapter_info(adapter_or_info)
+    return {
+        ADAPTER_EXTENSION_NAMESPACE: {
+            "name": info.format,
+            "version": info.version,
+        }
+    }
+
+
+def detect_adapter_bytes(data: BytesSource, *, filename: str | None = None) -> str | None:
+    """Return the unique registered adapter format name matching ``data``, or ``None``."""
+    return _DEFAULT_REGISTRY.detect_bytes(data, filename=filename)
+
+
+def detect_adapter(source: StreamSource, *, filename: str | None = None) -> str | None:
+    """Return the unique registered adapter format matching a file path or seekable stream."""
+    return _DEFAULT_REGISTRY.detect(source, filename=filename)
+
+
+def convert(
+    source: PathLike,
+    destination: PathLike,
+    *,
+    from_format: str | Importer | PathImporter | None = None,
+    to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
+    options: ConvertOptions | None = None,
+    self_contained: bool = False,
+    normalizer: ActionNormalizer | None = None,
+) -> ConvertResult:
+    """Convert ``source`` file to ``destination`` file via the ATIF v2.0 hub."""
+    return _DEFAULT_REGISTRY.convert(
+        source,
+        destination,
+        from_format=from_format,
+        to_format=to_format,
+        options=options,
+        self_contained=self_contained,
+        normalizer=normalizer,
     )
-    return adapter, events
+
+
+def convert_stream(
+    source: BinaryIO,
+    destination: BinaryIO,
+    *,
+    from_format: str | Importer | None = None,
+    to_format: str | Exporter = ATIF_V2_FORMAT,
+    options: ConvertOptions | None = None,
+    self_contained: bool = False,
+    normalizer: ActionNormalizer | None = None,
+) -> ConvertResult:
+    """Convert binary stream ``source`` into ``destination`` via the ATIF v2.0 hub."""
+    return _DEFAULT_REGISTRY.convert_stream(
+        source,
+        destination,
+        from_format=from_format,
+        to_format=to_format,
+        options=options,
+        self_contained=self_contained,
+        normalizer=normalizer,
+    )
+
+
+def load(
+    source: StreamSource,
+    *,
+    from_format: str | Importer | PathImporter | None = None,
+    options: ConvertOptions | None = None,
+    self_contained: bool = False,
+    normalizer: ActionNormalizer | None = None,
+    on_finding: Callable[[Finding], None] | None = None,
+) -> AtifTrajectoriesDocument:
+    """Load a native harness log path or stream into an ``AtifTrajectoriesDocument``."""
+    return _DEFAULT_REGISTRY.load(
+        source,
+        from_format=from_format,
+        options=options,
+        self_contained=self_contained,
+        normalizer=normalizer,
+        on_finding=on_finding,
+    )
+
+
+def load_bytes(
+    data: BytesSource,
+    *,
+    from_format: str | Importer | None = None,
+    options: ConvertOptions | None = None,
+    self_contained: bool = False,
+    normalizer: ActionNormalizer | None = None,
+    on_finding: Callable[[Finding], None] | None = None,
+) -> AtifTrajectoriesDocument:
+    """Load an in-memory native harness payload into an ``AtifTrajectoriesDocument``."""
+    return _DEFAULT_REGISTRY.load_bytes(
+        data,
+        from_format=from_format,
+        options=options,
+        self_contained=self_contained,
+        normalizer=normalizer,
+        on_finding=on_finding,
+    )
+
+
+def dump(
+    document: AtifTrajectoriesDocument,
+    destination: PathLike,
+    *,
+    to_format: str | Exporter | PathExporter = ATIF_V2_FORMAT,
+    options: ConvertOptions | None = None,
+) -> ConvertResult:
+    """Export an ``AtifTrajectoriesDocument`` to ``destination`` in ``to_format``."""
+    return _DEFAULT_REGISTRY.dump(document, destination, to_format=to_format, options=options)
+
+
+def dump_bytes(
+    document: AtifTrajectoriesDocument,
+    *,
+    to_format: str | Exporter = ATIF_V2_FORMAT,
+    options: ConvertOptions | None = None,
+    on_finding: Callable[[Finding], None] | None = None,
+) -> bytes:
+    """Export an ``AtifTrajectoriesDocument`` to ``bytes`` in ``to_format``."""
+    return _DEFAULT_REGISTRY.dump_bytes(
+        document, to_format=to_format, options=options, on_finding=on_finding
+    )
 
 
 def iter_events(
     source: StreamSource,
     *,
-    agent: str | None = None,
+    from_format: str | Importer | None = None,
     options: ConvertOptions | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stream ATIF v2.0 ``EventRecord`` dicts from a file path or open stream (zero-dep).
-
-    ``str`` values are treated as filesystem paths (matching :func:`atif.load` and
-    :func:`atif.validate`). Use :func:`iter_events_bytes` for in-memory raw payloads.
-    """
-    _, events = _prepare_stream(source, agent=agent, options=options or ConvertOptions())
-    return events
+    """Stream ATIF v2.0 ``EventRecord`` dicts from a file path or open stream (zero-dep)."""
+    return _DEFAULT_REGISTRY.iter_events(source, from_format=from_format, options=options)
 
 
 def iter_events_bytes(
     data: BytesSource,
     *,
-    agent: str | None = None,
+    from_format: str | Importer | None = None,
     options: ConvertOptions | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream ATIF v2.0 ``EventRecord`` dicts from an in-memory payload (zero-dep)."""
-    raw = _coerce_bytes(data)
-    _, events = _prepare_stream(io.BytesIO(raw), agent=agent, options=options or ConvertOptions())
-    return events
+    return _DEFAULT_REGISTRY.iter_events_bytes(data, from_format=from_format, options=options)
 
 
-def _finalize_document(
-    events: Iterable[dict[str, Any]],
+def open_store(
+    format: str | SessionStore | SimpleSessionStore,
     *,
-    adapter_or_info: StreamAdapter | SessionStore | AdapterInfo,
-    self_contained: bool,
-    normalizer: ActionNormalizer | None,
-) -> AtifTrajectoriesDocument:
-    doc = consolidate_events(
-        events,
-        bundle=True,
-        self_contained=self_contained,
-        meta_extensions=adapter_meta_extensions(adapter_or_info),
-    )
-    if normalizer is not None:
-        from atif.normalization import normalize_document_actions
-
-        doc = normalize_document_actions(doc, normalizer, overwrite=True)
-    return doc
-
-
-def convert(
-    source: StreamSource,
-    *,
-    agent: str | None = None,
-    options: ConvertOptions | None = None,
-    self_contained: bool = False,
-    normalizer: ActionNormalizer | None = None,
-) -> AtifTrajectoriesDocument:
-    """Convert a file path or open stream into a consolidated ``AtifTrajectoriesDocument``.
-
-    Requires ``atif[pydantic]``; raises :class:`~atif.errors.MissingExtraError` otherwise.
-    When ``normalizer`` is supplied, built-in adapter canonicalization is disabled and
-    ``normalizer`` is applied via :func:`atif.normalization.normalize_document_actions`.
-    """
-    opts = options or ConvertOptions()
-    if normalizer is not None and opts.normalize:
-        opts = replace(opts, normalize=False)
-    adapter, events = _prepare_stream(source, agent=agent, options=opts)
-    return _finalize_document(
-        events, adapter_or_info=adapter, self_contained=self_contained, normalizer=normalizer
-    )
-
-
-def convert_bytes(
-    data: BytesSource,
-    *,
-    agent: str | None = None,
-    options: ConvertOptions | None = None,
-    self_contained: bool = False,
-    normalizer: ActionNormalizer | None = None,
-) -> AtifTrajectoriesDocument:
-    """Convert an in-memory raw payload into a consolidated ``AtifTrajectoriesDocument``.
-
-    Requires ``atif[pydantic]``; raises :class:`~atif.errors.MissingExtraError` otherwise.
-    """
-    raw = _coerce_bytes(data)
-    opts = options or ConvertOptions()
-    if normalizer is not None and opts.normalize:
-        opts = replace(opts, normalize=False)
-    adapter, events = _prepare_stream(io.BytesIO(raw), agent=agent, options=opts)
-    return _finalize_document(
-        events, adapter_or_info=adapter, self_contained=self_contained, normalizer=normalizer
-    )
-
-
-def _discover_from_store(
-    store: SessionStore,
-    locations: Sequence[PathLike | None],
-) -> list[SessionRef]:
-    refs: list[SessionRef] = []
-    seen: set[str] = set()
-    for loc in locations:
-        with store.open(loc) as sess:
-            for ref in sess.discover():
-                dedup_key = (
-                    f"path:{os.path.realpath(ref.path)}"
-                    if ref.path is not None
-                    else f"id:{ref.agent or store.info.name}:{ref.session_id}"
-                )
-                if dedup_key in seen:
-                    continue
-                seen.add(dedup_key)
-                refs.append(ref if ref.agent else replace(ref, agent=store.info.name))
-    return refs
+    location: PathLike | None = None,
+) -> AbstractContextManager[OpenedStore]:
+    """Open a high-level :class:`OpenedStore` context manager for a registered or local store."""
+    return _DEFAULT_REGISTRY.open_store(format, location=location)
 
 
 def discover_sessions(
-    agent: str | None = None,
+    from_format: str | SessionStore | SimpleSessionStore | None = None,
     *,
     location: PathLike | None = None,
     roots: Sequence[PathLike] | None = None,
     limit: int | None = None,
 ) -> list[SessionRef]:
-    """Discover sessions sorted newest-first across registered :class:`SessionStore`s."""
-    if location is not None and roots is not None:
-        raise ValueError("Pass either location= or roots=, not both.")
-    norm_agent = normalize_agent_name(agent) if agent else None
-    explicit_locs: list[PathLike | None] = (
-        [location] if location is not None else (list(roots) if roots is not None else [None])
+    """Discover sessions sorted newest-first across registered or provided session stores."""
+    return _DEFAULT_REGISTRY.discover_sessions(
+        from_format, location=location, roots=roots, limit=limit
     )
-    has_explicit = location is not None or roots is not None
-
-    results: list[SessionRef] = []
-    if norm_agent is not None:
-        store = get_session_store(norm_agent)
-        results.extend(_discover_from_store(store, explicit_locs))
-    elif not has_explicit:
-        seen_paths: set[str] = set()
-        for info in list_stores():
-            store = get_session_store(info.name)
-            for ref in _discover_from_store(store, [None]):
-                if ref.path is not None:
-                    rp = os.path.realpath(ref.path)
-                    if rp in seen_paths:
-                        continue
-                    seen_paths.add(rp)
-                results.append(ref)
-    else:
-        seen_paths = set()
-        detected_cache: dict[str, str | None] = {}
-        for info in list_stores():
-            store = get_session_store(info.name)
-            for ref in _discover_from_store(store, explicit_locs):
-                if ref.path is None:
-                    results.append(ref)
-                    continue
-                rp = os.path.realpath(ref.path)
-                if rp in seen_paths:
-                    continue
-                if rp not in detected_cache:
-                    try:
-                        detected_cache[rp] = detect_adapter(ref.path)
-                    except AmbiguousAdapterError:
-                        detected_cache[rp] = None
-                if detected_cache[rp] == store.info.name:
-                    seen_paths.add(rp)
-                    results.append(replace(ref, agent=store.info.name))
-
-    results.sort(key=lambda r: (r.modified_at or 0.0, str(r.path or r.session_id)), reverse=True)
-    if limit is not None and limit >= 0:
-        return results[:limit]
-    return results
 
 
-def convert_session(
-    agent: str,
+def load_session(
+    from_format: str | SessionStore | SimpleSessionStore,
     session_id: str,
     *,
     location: PathLike | None = None,
     options: ConvertOptions | None = None,
     self_contained: bool = False,
     normalizer: ActionNormalizer | None = None,
+    on_finding: Callable[[Finding], None] | None = None,
 ) -> AtifTrajectoriesDocument:
-    """Convert a single session identified by ``session_id`` from ``agent``'s store."""
-    store = get_session_store(agent)
-    opts = options or ConvertOptions()
-    if normalizer is not None and opts.normalize:
-        opts = replace(opts, normalize=False)
-    with store.open(location) as sess:
-        match = next((r for r in sess.discover() if r.session_id == session_id), None)
-        if match is None:
-            raise FileNotFoundError(
-                f"Session {session_id!r} not found in {store.info.name!r} store."
-            )
-        events = _wrap_event_stream(
-            sess.iter_events(match, options=opts),
-            adapter_name=store.info.name,
-            options=opts,
-            is_nonempty=lambda: (match.size or 0) > 0,
-        )
-        return _finalize_document(
-            events, adapter_or_info=store, self_contained=self_contained, normalizer=normalizer
-        )
+    """Load a single session by ``session_id`` into an ``AtifTrajectoriesDocument``."""
+    return _DEFAULT_REGISTRY.load_session(
+        from_format,
+        session_id,
+        location=location,
+        options=options,
+        self_contained=self_contained,
+        normalizer=normalizer,
+        on_finding=on_finding,
+    )
 
 
-def convert_all(
-    agent: str,
+def load_all(
+    from_format: str | SessionStore | SimpleSessionStore,
     *,
     location: PathLike | None = None,
     options: ConvertOptions | None = None,
     self_contained: bool = False,
     normalizer: ActionNormalizer | None = None,
 ) -> list[tuple[SessionRef, AtifTrajectoriesDocument]]:
-    """Convert every discovered session in ``agent``'s store."""
-    store = get_session_store(agent)
-    opts = options or ConvertOptions()
-    if normalizer is not None and opts.normalize:
-        opts = replace(opts, normalize=False)
-    out: list[tuple[SessionRef, AtifTrajectoriesDocument]] = []
-    with store.open(location) as sess:
-        for ref in sess.discover():
-            events = _wrap_event_stream(
-                sess.iter_events(ref, options=opts),
-                adapter_name=store.info.name,
-                options=opts,
-                is_nonempty=lambda r=ref: (r.size or 0) > 0,
-            )
-            doc = _finalize_document(
-                events,
-                adapter_or_info=store,
-                self_contained=self_contained,
-                normalizer=normalizer,
-            )
-            out.append((ref, doc))
-    return out
+    """Load every discovered session from ``from_format``'s store."""
+    return _DEFAULT_REGISTRY.load_all(
+        from_format,
+        location=location,
+        options=options,
+        self_contained=self_contained,
+        normalizer=normalizer,
+    )
 
 
 __all__ = [
+    "AdapterRegistry",
     "adapter_meta_extensions",
-    "consolidate_events",
     "convert",
-    "convert_all",
-    "convert_bytes",
-    "convert_session",
+    "convert_stream",
     "detect_adapter",
     "detect_adapter_bytes",
     "discover_sessions",
+    "dump",
+    "dump_bytes",
     "existing_log_roots",
     "find_session_store",
     "get_adapter",
+    "get_exporter",
+    "get_importer",
     "get_session_store",
     "iter_events",
     "iter_events_bytes",
     "list_adapters",
     "list_stores",
+    "load",
+    "load_all",
+    "load_bytes",
+    "load_session",
+    "open_store",
+    "open_store_session",
     "reset_registry_cache",
 ]

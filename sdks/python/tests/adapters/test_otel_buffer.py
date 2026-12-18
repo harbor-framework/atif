@@ -162,7 +162,7 @@ def test_otel_registry_jsonl_and_cli_convert(tmp_path: Path) -> None:
     assert adapters.detect_adapter(inp) == "otel"
     events = translate_otel_to_atif_events(jsonl)
     validate_events_strict(events)
-    doc = adapters.convert(inp)
+    doc = adapters.load(inp)
     validate_trajectories_document_strict(doc)
     assert len(doc.trajectories) == 1
     traj = doc.trajectories[0].trajectory
@@ -756,8 +756,8 @@ def test_otel_adapter_untimestamped_determinism_options_and_public_all() -> None
             ]
         }
     )
-    e1 = list(adapters.iter_events_bytes(otlp_zero, agent="otel"))
-    e2 = list(adapters.iter_events_bytes(otlp_zero, agent="otel"))
+    e1 = list(adapters.iter_events_bytes(otlp_zero, from_format="otel"))
+    e2 = list(adapters.iter_events_bytes(otlp_zero, from_format="otel"))
     assert e1 == e2
     assert e1 and e1[0]["event"]["timestamp"] == EPOCH_ISO
 
@@ -767,7 +767,7 @@ def test_otel_adapter_untimestamped_determinism_options_and_public_all() -> None
         list(
             adapters.iter_events_bytes(
                 otlp_zero,
-                agent="otel",
+                from_format="otel",
                 options=adapters.ConvertOptions(adapter_options={"limits": tight}),
             )
         )
@@ -797,7 +797,7 @@ def test_otel_adapter_untimestamped_determinism_options_and_public_all() -> None
     with_logs = list(
         adapters.iter_events_bytes(
             otlp_zero,
-            agent="otel",
+            from_format="otel",
             options=adapters.ConvertOptions(adapter_options={"logs": companion_logs}),
         )
     )

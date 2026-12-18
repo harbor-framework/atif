@@ -811,9 +811,13 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
     assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cx_events)
 
     proc = _run_python(
-        "import sys, atif.adapters\n"
+        "import io, sys, atif.adapters\n"
         f"evs = list(atif.adapters.iter_events_bytes({cc_line!r}))\n"
         "assert evs\n"
+        "out = io.BytesIO()\n"
+        f"res = atif.adapters.convert_stream(io.BytesIO({cc_line.encode()!r}), out, "
+        "from_format='claude-code', to_format='atif-e@2.0')\n"
+        "assert res.records_written >= 1 and out.getvalue()\n"
         "assert 'pydantic' not in sys.modules\n"
         "assert 'pydantic_core' not in sys.modules\n"
     )
@@ -821,5 +825,5 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
 
     if not HAS_PYDANTIC:
         with pytest.raises(MissingExtraError) as exc_info:
-            atif.adapters.convert_bytes(cc_line)
+            atif.adapters.load_bytes(cc_line)
         _assert_missing_pydantic(exc_info.value)

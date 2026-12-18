@@ -81,8 +81,9 @@ def _make_db_store(
             return None
 
     class _DbStore:
+        format: ClassVar[str] = name
         info: ClassVar[AdapterInfo] = AdapterInfo(
-            name=name,
+            format=name,
             label=f"{name} DB",
             version="0.9.0",
             description="Synthetic DB-backed session store",
@@ -104,7 +105,7 @@ def _make_db_store(
 
 def _sample_claude_events() -> list[dict[str, Any]]:
     return list(
-        adapters.iter_events(FIXTURES / "claude_code" / "minimal.jsonl", agent="claude-code")
+        adapters.iter_events(FIXTURES / "claude_code" / "minimal.jsonl", from_format="claude-code")
     )
 
 
@@ -115,9 +116,9 @@ def test_cli_agents_version_and_no_schema(
     text = capsys.readouterr().out
     assert "claude-code" in text and "codex" in text and "cursor" in text
 
-    assert main(["agents", "--json"]) == 0
+    assert main(["adapters", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
-    assert {r["name"] for r in rows} >= {"claude-code", "codex", "cursor", "otel"}
+    assert {r["format"] for r in rows} >= {"claude-code", "codex", "cursor", "otel"}
 
     monkeypatch.setattr(adapters, "existing_locations", lambda _store: [])
     assert main(["agents", "claude-code"]) == 0
@@ -130,31 +131,28 @@ def test_cli_agents_version_and_no_schema(
 
     assert main(["agents", "claude-code", "--json"]) == 0
     detail = json.loads(capsys.readouterr().out)
+    assert detail["format"] == "claude-code"
     assert detail["name"] == "claude-code"
+    assert set(detail["capabilities"]) == {"import", "store"}
     assert detail["existing_roots"] == [str(tmp_path)]
 
     # Custom plugin log_roots reported as detected in `atif agents <name>`.
     plugin_root = tmp_path / "custom_plugin_logs"
     plugin_root.mkdir()
 
-    class _CustomAdapter:
-        info = AdapterInfo(name="custom-plug", label="Custom", version="1.2.3", source="plugin")
+    class _CustomAdapter(adapters.FilesystemSessionMixin):
+        format = "custom-plug"
+        default_locations = (str(plugin_root),)
+        info = AdapterInfo(format="custom-plug", label="Custom", version="1.2.3", source="plugin")
 
-        def detect(self, _raw: bytes, *, filename: str | None = None) -> bool:
-            del filename
-            return False
-
-        def iter_events(self, _stream: Any, *, options: ConvertOptions | None = None) -> Any:
+        def import_stream(
+            self, _src: Any, _dst: Any, *, options: ConvertOptions | None = None
+        ) -> adapters.ConvertResult:
             del options
-            return iter(())
+            return adapters.ConvertResult()
 
-    custom_store = adapters.FilesystemSessionStore.for_adapter(
-        _CustomAdapter,  # ty: ignore[invalid-argument-type]
-        default_locations=(str(plugin_root),),
-    )
     with monkeypatch.context() as mp:
         mp.setattr(adapters, "get_adapter", lambda _name: _CustomAdapter())
-        mp.setattr(adapters, "find_session_store", lambda _name: custom_store)
         mp.setattr(adapters, "existing_locations", lambda _store: [plugin_root])
         assert main(["agents", "custom-plug", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["existing_roots"] == [str(plugin_root)]
@@ -211,10 +209,17 @@ def test_cli_sessions_prints_session_id(
         return found
 
     monkeypatch.setattr(adapters, "discover_sessions", fake_discover)
-    assert main(["sessions", "claude_code", "--limit", "5"]) == 0
+    assert main(["sessions", "--from", "claude_code", "--limit", "5"]) == 0
     out = capsys.readouterr().out
     assert "claude-code" in out and "sess-abc-123" in out and str(sample) in out
     assert seen_calls[-1] == ("claude-code", 5)
+
+    assert main(["sessions", "claude_code", "--limit", "5"]) == 0
+    capsys.readouterr()
+    assert seen_calls[-1] == ("claude-code", 5)
+
+    assert main(["sessions", "claude-code", "--from", "claude-code"]) == 2
+    capsys.readouterr()
 
     assert main(["sessions", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -232,7 +237,7 @@ def test_cli_convert_stdout_stdin_and_dual_output(
     # Default output goes to stdout; nothing is written beside the input file.
     assert main(["convert", str(cc)]) == 0
     cap = capsys.readouterr()
-    assert "detected adapter: claude-code" in cap.err
+    assert "detected format: claude-code" in cap.err
     assert set(tmp_path.iterdir()) == before_files
     doc = atif.load_trajectories(io.BytesIO(cap.out.encode("utf-8")))
     assert len(doc.trajectories) == 1
@@ -270,26 +275,26 @@ def test_cli_convert_stdout_stdin_and_dual_output(
         == expected_ext
     )
 
-    # --format events writes zero-dep .atif-e.jsonl to stdout and -o FILE.
-    assert main(["convert", str(cc), "--format", "events"]) == 0
+    # --to atif-e@2.0 writes zero-dep .atif-e.jsonl to stdout and -o FILE.
+    assert main(["convert", str(cc), "--to", "atif-e@2.0"]) == 0
     ev_stdout = capsys.readouterr().out.encode("utf-8")
     assert atif.detect_format(io.BytesIO(ev_stdout)).kind == "v2_events"
 
     ev_only = tmp_path / "only.atif-e.jsonl"
-    assert main(["convert", str(cc), "--format", "events", "-o", str(ev_only)]) == 0
+    assert main(["convert", str(cc), "--to", "atif-e@2.0", "-o", str(ev_only)]) == 0
     assert capsys.readouterr().out == ""
     assert atif.detect_format(ev_only).kind == "v2_events"
 
-    # `-` reads stdin (auto-detect and explicit --agent).
+    # `-` reads stdin (auto-detect and explicit --from).
     raw = cc.read_bytes()
     _set_stdin_bytes(monkeypatch, raw)
     assert main(["convert", "-"]) == 0
     cap = capsys.readouterr()
-    assert "detected adapter: claude-code (<stdin>)" in cap.err
+    assert "detected format: claude-code (<stdin>)" in cap.err
     assert atif.detect_format(io.BytesIO(cap.out.encode("utf-8"))).kind == "v2_trajectories"
 
     _set_stdin_bytes(monkeypatch, raw)
-    assert main(["convert", "-", "--agent", "claude-code", "--format", "events"]) == 0
+    assert main(["convert", "-", "--from", "claude-code", "--to", "atif-e@2.0"]) == 0
     cap = capsys.readouterr()
     assert cap.err == ""
     assert atif.detect_format(io.BytesIO(cap.out.encode("utf-8"))).kind == "v2_events"
@@ -299,8 +304,7 @@ def test_cli_convert_stdout_stdin_and_dual_output(
     partial_ev = tmp_path / "no_partial.atif-e.jsonl"
     with monkeypatch.context() as mp:
         mp.setattr(
-            adapters,
-            "consolidate_events",
+            "atif.adapters.engine.consolidate_events",
             lambda *_a, **_kw: (_ for _ in ()).throw(
                 MissingExtraError(package="pydantic", extra="pydantic")
             ),
@@ -323,8 +327,8 @@ def test_cli_convert_session_latest_and_db_store(
     work_dir.mkdir()
     monkeypatch.chdir(work_dir)
     for info in adapters.list_stores():
-        monkeypatch.setattr(type(adapters.get_session_store(info.name)), "default_locations", ())
-    monkeypatch.setattr(adapters.ClaudeCodeStore, "default_locations", (str(home_logs),))
+        monkeypatch.setattr(type(adapters.get_session_store(info.format)), "default_locations", ())
+    monkeypatch.setattr(adapters.ClaudeCodeAdapter, "default_locations", (str(home_logs),))
     adapters.reset_registry_cache()
 
     # --latest writes to stdout; neither agent log dir nor cwd is modified.
@@ -335,14 +339,14 @@ def test_cli_convert_session_latest_and_db_store(
     assert list(proj.iterdir()) == [native]
     assert atif.detect_format(io.BytesIO(cap.out.encode("utf-8"))).kind == "v2_trajectories"
 
-    # --session ID --agent NAME works and rejects missing/unqualified usage.
-    assert main(["convert", "--agent", "claude-code", "--session", "sess-1"]) == 0
+    # --session ID --from FORMAT works and rejects missing/unqualified usage.
+    assert main(["convert", "--from", "claude-code", "--session", "sess-1"]) == 0
     assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
         "v2_trajectories"
     )
     assert main(["convert", "--session", "sess-1"]) == 2
-    assert "--session requires --agent" in capsys.readouterr().err
-    assert main(["convert", "--agent", "claude-code", "--session", "does-not-exist"]) == 2
+    assert "--session requires --from" in capsys.readouterr().err
+    assert main(["convert", "--from", "claude-code", "--session", "does-not-exist"]) == 2
     assert "not found" in capsys.readouterr().err
 
     # DB-backed SessionStore (ref.path is None) works with --session and --latest.
@@ -352,38 +356,20 @@ def test_cli_convert_session_latest_and_db_store(
         {"row-1": events, "row-2": events},
         modified_at={"row-1": 100.0, "row-2": 200.0},
     )
-    orig_find = adapters.find_session_store
-    orig_get_store = adapters.get_session_store
-    orig_discover = adapters.discover_sessions
-    monkeypatch.setattr(
-        adapters, "find_session_store", lambda n: db_store if n == "fake-db" else orig_find(n)
-    )
-    monkeypatch.setattr(
-        adapters, "get_session_store", lambda n: db_store if n == "fake-db" else orig_get_store(n)
-    )
-    monkeypatch.setattr(
-        "atif.adapters.registry.get_session_store",
-        lambda n: db_store if n == "fake-db" else orig_get_store(n),
-    )
+    from atif.adapters.registry import _DEFAULT_REGISTRY
 
-    def _fake_discover(agent: str | None = None, **kw: Any) -> list[SessionRef]:
-        if agent == "fake-db":
-            with db_store.open(kw.get("location")) as sess:
-                refs = sorted(sess.discover(), key=lambda r: r.modified_at or 0.0, reverse=True)
-            limit = kw.get("limit")
-            return refs[:limit] if limit is not None else refs
-        return orig_discover(agent, **kw)
-
-    monkeypatch.setattr(adapters, "discover_sessions", _fake_discover)
-
-    assert main(["convert", "--agent", "fake-db", "--session", "row-1"]) == 0
-    assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
-        "v2_trajectories"
-    )
-    assert main(["convert", "--agent", "fake-db", "--latest", "--format", "events"]) == 0
-    assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
-        "v2_events"
-    )
+    _DEFAULT_REGISTRY.register(db_store)
+    try:
+        assert main(["convert", "--from", "fake-db", "--session", "row-1"]) == 0
+        assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
+            "v2_trajectories"
+        )
+        assert main(["convert", "--from", "fake-db", "--latest", "--to", "atif-e@2.0"]) == 0
+        assert atif.detect_format(io.BytesIO(capsys.readouterr().out.encode("utf-8"))).kind == (
+            "v2_events"
+        )
+    finally:
+        _DEFAULT_REGISTRY._local.clear()
 
 
 def test_cli_convert_usage_and_data_errors(
@@ -396,13 +382,14 @@ def test_cli_convert_usage_and_data_errors(
     # Usage errors exit 2.
     assert main(["convert"]) == 2
     assert main(["convert", str(cc), "--latest"]) == 2
-    assert main(["convert", str(cc), "--session", "s1", "--agent", "claude-code"]) == 2
-    assert main(["convert", "--latest", "--session", "s1", "--agent", "claude-code"]) == 2
+    assert main(["convert", str(cc), "--session", "s1", "--from", "claude-code"]) == 2
+    assert main(["convert", "--latest", "--session", "s1", "--from", "claude-code"]) == 2
     assert (
-        main(["convert", str(cc), "--format", "events", "--events-out", str(tmp_path / "e")]) == 2
+        main(["convert", str(cc), "--to", "atif-e@2.0", "--events-out", str(tmp_path / "e")]) == 2
     )
     assert main(["convert", str(tmp_path / "missing.jsonl")]) == 2
-    assert main(["convert", str(cc), "--agent", "no-such-agent"]) == 2
+    assert main(["convert", str(cc), "--from", "no-such-agent"]) == 2
+    assert main(["convert", str(cc), "--to", "no-such-exporter"]) == 2
     assert main(["convert", str(cc), "-o", str(sub_dir)]) == 2
     assert main(["convert", str(cc), "-o", f"{tmp_path / 'newdir'}/"]) == 2
     assert main(["convert", str(cc), "-o", ""]) == 2
@@ -444,7 +431,7 @@ def test_cli_sync_store_resilience_and_db_store(
         main(
             [
                 "sync",
-                "--agent",
+                "--from",
                 "claude-code",
                 "--in",
                 str(cc_projects),
@@ -467,26 +454,26 @@ def test_cli_sync_store_resilience_and_db_store(
 
     # Re-running excludes nested --out directory (no out/out/).
     assert (
-        main(["sync", "--agent", "claude-code", "--in", str(cc_projects), "--out", str(nested_out)])
+        main(["sync", "--from", "claude-code", "--in", str(cc_projects), "--out", str(nested_out)])
         == 0
     )
     capsys.readouterr()
     assert not (nested_out / "out").exists()
 
-    # --format events writes .atif-e.jsonl files only.
+    # --to atif-e@2.0 writes .atif-e.jsonl files only.
     ev_out = tmp_path / "ev_only_out"
     assert (
         main(
             [
                 "sync",
-                "--agent",
+                "--from",
                 "claude-code",
                 "--in",
                 str(cc_projects),
                 "--out",
                 str(ev_out),
-                "--format",
-                "events",
+                "--to",
+                "atif-e@2.0",
             ]
         )
         == 0
@@ -502,7 +489,7 @@ def test_cli_sync_store_resilience_and_db_store(
         main(
             [
                 "sync",
-                "--agent",
+                "--from",
                 "claude-code",
                 "--in",
                 str(empty_dir),
@@ -521,7 +508,7 @@ def test_cli_sync_store_resilience_and_db_store(
         main(
             [
                 "sync",
-                "--agent",
+                "--from",
                 "claude-code",
                 "--in",
                 str(stray_dir),
@@ -534,21 +521,21 @@ def test_cli_sync_store_resilience_and_db_store(
     capsys.readouterr()
 
     # Per-session failure logs the failing path, keeps syncing the rest, and exits 1.
-    orig_iter = adapters.iter_events
+    orig_convert = adapters.convert
 
-    def _flaky_iter(source: Any, **kw: Any) -> Any:
+    def _flaky_convert(source: Any, dest: Any, **kw: Any) -> Any:
         if "sess-2.jsonl" in str(source):
             raise ValueError("boom on sess-2")
-        return orig_iter(source, **kw)
+        return orig_convert(source, dest, **kw)
 
     flaky_out = tmp_path / "flaky_out"
     with monkeypatch.context() as mp:
-        mp.setattr(adapters, "iter_events", _flaky_iter)
+        mp.setattr(adapters, "convert", _flaky_convert)
         assert (
             main(
                 [
                     "sync",
-                    "--agent",
+                    "--from",
                     "claude-code",
                     "--in",
                     str(cc_projects),
@@ -567,15 +554,15 @@ def test_cli_sync_store_resilience_and_db_store(
     blocker = tmp_path / "blocker"
     blocker.write_text("x", encoding="utf-8")
     assert (
-        main(["sync", "--agent", "claude-code", "--in", str(cc_projects), "--out", str(blocker)])
+        main(["sync", "--from", "claude-code", "--in", str(cc_projects), "--out", str(blocker)])
         == 2
     )
-    assert main(["sync", "--agent", "claude-code", "--in", str(cc_projects), "--out", ""]) == 2
+    assert main(["sync", "--from", "claude-code", "--in", str(cc_projects), "--out", ""]) == 2
     assert (
         main(
             [
                 "sync",
-                "--agent",
+                "--from",
                 "claude-code",
                 "--in",
                 str(tmp_path / "nope"),
@@ -585,19 +572,19 @@ def test_cli_sync_store_resilience_and_db_store(
         )
         == 2
     )
-    assert main(["sync", "--agent", "no-such-agent", "--out", str(tmp_path / "o")]) == 2
+    assert main(["sync", "--from", "no-such-agent", "--out", str(tmp_path / "o")]) == 2
     assert (
         main(
             [
                 "sync",
-                "--agent",
+                "--from",
                 "claude-code",
                 "--in",
                 str(cc_projects),
                 "--out",
                 str(tmp_path / "o"),
-                "--format",
-                "events",
+                "--to",
+                "atif-e@2.0",
                 "--events",
             ]
         )
@@ -608,37 +595,22 @@ def test_cli_sync_store_resilience_and_db_store(
     # Storeless adapter without --in exits 2.
     with monkeypatch.context() as mp:
         mp.setattr(adapters, "find_session_store", lambda _n: None)
-        assert main(["sync", "--agent", "claude-code", "--out", str(tmp_path / "o")]) == 2
+        assert main(["sync", "--from", "claude-code", "--out", str(tmp_path / "o")]) == 2
         assert "no default session store" in capsys.readouterr().err
 
     # DB-backed store disambiguates colliding sanitized session_ids.
     events = _sample_claude_events()
     db_store = _make_db_store("fake-db", {"a/b": events, "a:b": events})
-    orig_find = adapters.find_session_store
-    orig_get_store = adapters.get_session_store
-    monkeypatch.setattr(
-        adapters, "find_session_store", lambda n: db_store if n == "fake-db" else orig_find(n)
-    )
-    monkeypatch.setattr(
-        adapters, "get_session_store", lambda n: db_store if n == "fake-db" else orig_get_store(n)
-    )
-    monkeypatch.setattr(
-        "atif.adapters.registry.get_session_store",
-        lambda n: db_store if n == "fake-db" else orig_get_store(n),
-    )
+    from atif.adapters.registry import _DEFAULT_REGISTRY
 
-    def _db_discover(agent: str | None = None, **kw: Any) -> list[SessionRef]:
-        del kw
-        if agent == "fake-db":
-            with db_store.open(None) as sess:
-                return sess.discover()
-        return []
-
-    monkeypatch.setattr(adapters, "discover_sessions", _db_discover)
-    db_out = tmp_path / "db_out"
-    assert main(["sync", "--agent", "fake-db", "--out", str(db_out)]) == 0
-    assert "synced 2 session(s)" in capsys.readouterr().err
-    assert sorted(p.name for p in db_out.iterdir()) == ["a_b-2.atif.jsonl", "a_b.atif.jsonl"]
+    _DEFAULT_REGISTRY.register(db_store)
+    try:
+        db_out = tmp_path / "db_out"
+        assert main(["sync", "--from", "fake-db", "--out", str(db_out)]) == 0
+        assert "synced 2 session(s)" in capsys.readouterr().err
+        assert sorted(p.name for p in db_out.iterdir()) == ["a_b-2.atif.jsonl", "a_b.atif.jsonl"]
+    finally:
+        _DEFAULT_REGISTRY._local.clear()
 
 
 def test_cli_migrate_consolidate_and_pipeline(
@@ -646,8 +618,8 @@ def test_cli_migrate_consolidate_and_pipeline(
 ) -> None:
     cc = _copy_fixture(tmp_path, "claude_code/minimal.jsonl", "cc.jsonl")
 
-    # End-to-end Unix pipeline: convert --format events | consolidate - | inspect - & validate -
-    assert main(["convert", str(cc), "--format", "events"]) == 0
+    # End-to-end Unix pipeline: convert --to atif-e@2.0 | consolidate - | inspect - & validate -
+    assert main(["convert", str(cc), "--to", "atif-e@2.0"]) == 0
     ev_bytes = capsys.readouterr().out.encode("utf-8")
 
     _set_stdin_bytes(monkeypatch, ev_bytes)
@@ -832,15 +804,16 @@ def test_cli_validate_inspect_diff_and_broken_pipe(
     # Unreadable input exits 2, while output write OSError exits 1.
     with monkeypatch.context() as mp:
         mp.setattr(
-            adapters,
-            "detect_adapter",
-            lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")),
+            Path,
+            "open",
+            lambda _self, *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")),
         )
         assert main(["convert", str(cc)]) == 2
         capsys.readouterr()
     with monkeypatch.context() as mp:
         mp.setattr(
-            "atif.cli._write_document",
+            adapters,
+            "convert",
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
         )
         assert main(["convert", str(cc), "-o", str(tmp_path / "fail.atif.jsonl")]) == 1

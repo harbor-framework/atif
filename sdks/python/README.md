@@ -191,27 +191,31 @@ enriched_doc = atif.normalize_document_actions(v2_doc, chain, overwrite=False)
 ```python
 from atif import adapters
 
-# Paths (str | Path) or open streams match atif.load / atif.validate.
-# Harness is auto-detected from the file name and first lines; pass agent="codex" to override.
-events = list(adapters.iter_events("session.jsonl"))  # plain ATIF-E dicts, zero dependencies
-doc = adapters.convert("session.jsonl")  # consolidated AtifTrajectoriesDocument (atif[pydantic])
+# File-to-file conversion via the ATIF v2.0 hub (to_format defaults to "atif@2.0")
+result = adapters.convert("session.jsonl", "trace.atif.jsonl", from_format="claude-code")
+for finding in result.findings:
+    print(f"{finding.severity}: {finding.message}")
 
-# In-memory raw payloads use iter_events_bytes() / convert_bytes().
+# Strongly typed ATIF SDK objects (in-memory, no temp files) & zero-dep event streaming
+events = list(adapters.iter_events("session.jsonl"))  # plain ATIF-E dicts, zero dependencies
+doc = adapters.load("session.jsonl")  # consolidated AtifTrajectoriesDocument (atif[pydantic])
+
+# In-memory raw payloads use iter_events_bytes() / load_bytes().
 for info in adapters.list_adapters():
-    print(info.name, info.label)
+    print(info.format, info.label, info.capabilities)
 ```
 
 The same conversions are available from the command line (`convert`, `migrate`, and `consolidate` accept `-` for stdin and write to stdout by default; pass `-o FILE` to save):
 
 ```bash
-atif agents                                        # supported adapters and their log roots
-atif sessions claude-code                          # recent native sessions (with session IDs)
-atif convert session.jsonl -o session.atif.jsonl   # omit -o to write to stdout
-atif convert --agent codex --latest                # newest local Codex session -> stdout
-atif convert otlp-export.jsonl --format events -o run.atif-e.jsonl  # zero-dep event stream
-atif sync --agent claude-code --out ./atif-out     # sync all sessions from a SessionStore
-atif migrate trajectory.json --to v2               # ATIF v1 <-> v2 migration -> stdout
-atif validate --strict session.atif.jsonl          # files, dirs, or '-'; --json for CI
+atif agents                                                        # supported adapters and capabilities
+atif sessions --from claude-code                                   # recent native sessions (with session IDs)
+atif convert session.jsonl --from claude-code -o session.atif.jsonl # omit -o to write to stdout
+atif convert --from codex --latest                                 # newest local Codex session -> stdout
+atif convert otlp-export.jsonl --to atif-e@2.0 -o run.atif-e.jsonl # zero-dep event stream
+atif sync --from claude-code --out ./atif-out                      # sync all sessions from a SessionStore
+atif migrate trajectory.json --to v2                               # ATIF v1 <-> v2 migration -> stdout
+atif validate --strict session.atif.jsonl                          # files, dirs, or '-'; --json for CI
 atif inspect session.atif.jsonl
 ```
 

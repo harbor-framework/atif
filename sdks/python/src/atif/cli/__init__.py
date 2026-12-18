@@ -12,16 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standalone ``atif`` command-line interface (issue #10 item #14).
+"""Standalone ``atif`` command-line interface.
 
 Single-output commands (``convert``, ``migrate``, ``consolidate``) follow a uniform
 Unix filter contract: accept ``-`` for stdin, write the output stream to stdout by
-default (or to ``-o FILE``), and emit diagnostics/errors to stderr.
+default (or to ``-o FILE``), and emit diagnostics/findings/errors to stderr.
 
 Exit codes:
     - ``0``: success (valid document, identical diff, or clean conversion/sync).
     - ``1``: runtime/data failure (validation findings, diff differences, corrupt or
-      unrecognized input, missing optional extra, write failure, or sync failure).
+      unrecognized input, conversion error findings, missing optional extra, write failure,
+      or sync failure).
     - ``2``: CLI usage error or missing/unreadable input source.
 """
 
@@ -35,12 +36,22 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 import atif
 from atif import adapters
+from atif.adapters.formats import (
+    ATIF_V2_EVENTS_FORMAT,
+    ATIF_V2_FORMAT,
+    FormatSpec,
+    parse_format_spec,
+)
+from atif.adapters.protocol import (
+    adapter_default_locations,
+    get_adapter_info,
+)
 from atif.errors import AtifError, MissingExtraError, UnsupportedFormatError
 from atif.findings import Finding, Severity, has_errors
 
@@ -117,36 +128,6 @@ def _check_not_same_file(dest: Path, src: Path | None) -> None:
         raise _CliUsageError(f"refusing to overwrite input file {src}; choose a different path")
 
 
-def _build_events_meta(extensions: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
-    meta_body: dict[str, Any] = {
-        "schema_version": atif.SCHEMA_VERSION,
-        "document_type": "events",
-    }
-    if extensions:
-        meta_body["extensions"] = {k: dict(v) for k, v in extensions.items()}
-    return {"type": "meta", "meta": meta_body}
-
-
-def _events_to_bytes(
-    events: Sequence[Mapping[str, Any]],
-    *,
-    extensions: Mapping[str, Mapping[str, Any]] | None = None,
-) -> bytes:
-    buf = io.BytesIO()
-    atif.write_raw_records([_build_events_meta(extensions), *events], buf, atomic=False)
-    return buf.getvalue()
-
-
-def _write_events_file(
-    events: Sequence[Mapping[str, Any]],
-    dest: Path,
-    *,
-    extensions: Mapping[str, Mapping[str, Any]] | None = None,
-) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    atif.write_raw_records([_build_events_meta(extensions), *events], dest, atomic=True)
-
-
 def _write_document(doc: Any, dest: Path | None) -> None:
     if dest is None:
         _write_stdout_bytes(atif.dumps(doc))
@@ -155,90 +136,110 @@ def _write_document(doc: Any, dest: Path | None) -> None:
     atif.dump(doc, dest)
 
 
-def _require_known_agent(raw: str) -> str:
-    agent = adapters.normalize_agent_name(raw)
-    if adapters.find_session_store(agent) is not None:
-        return agent
+def _print_findings_stderr(findings: Sequence[Finding]) -> None:
+    for f in findings:
+        loc = f" (line {f.line})" if f.line is not None else ""
+        print(f"{f.severity.value.lower()} [{f.rule_id}]{loc}: {f.message}", file=sys.stderr)
+
+
+def _parse_cli_format(raw: str, *, flag: str) -> FormatSpec:
     try:
-        adapters.get_adapter(agent)
+        return parse_format_spec(raw, canonicalize_atif=True)
+    except (ValueError, UnsupportedFormatError) as exc:
+        raise _CliUsageError(f"invalid {flag} value {raw!r}: {exc}") from exc
+
+
+def _require_known_adapter_format(raw: str) -> str:
+    spec = _parse_cli_format(raw, flag="--from")
+    if spec.is_atif:
+        raise _CliUsageError(f"expected a harness adapter name, got ATIF format {raw!r}")
+    try:
+        adapters.get_adapter(raw)
     except UnsupportedFormatError as exc:
         raise _CliUsageError(str(exc)) from exc
-    return agent
-
-
-def _agent_info_and_locations(
-    name: str,
-) -> tuple[adapters.AdapterInfo, tuple[str, ...], list[str]]:
-    store = adapters.find_session_store(name)
-    try:
-        info = adapters.get_adapter(name).info
-    except UnsupportedFormatError as exc:
-        if store is None:
-            raise _CliUsageError(str(exc)) from exc
-        info = store.info
-    locations = store.default_locations if store is not None else ()
-    existing = [str(p) for p in adapters.existing_locations(store)] if store is not None else []
-    return info, locations, existing
+    return spec.format
 
 
 def _cmd_agents(args: argparse.Namespace) -> int:
     if args.name:
-        info, locations, existing = _agent_info_and_locations(args.name)
+        try:
+            adapter = adapters.get_adapter(args.name)
+        except (ValueError, UnsupportedFormatError) as exc:
+            raise _CliUsageError(str(exc)) from exc
+        info = get_adapter_info(adapter)
+        locations = adapter_default_locations(adapter)
+        existing = [str(p) for p in adapters.existing_locations(adapter)] if locations else []
         payload = {
-            "name": info.name,
+            "format": info.format,
+            "name": info.format,
             "label": info.label,
             "version": info.version,
             "source": info.source,
             "description": info.description,
+            "capabilities": list(info.capabilities),
+            "supported_versions": info.supported_versions,
+            "export_versions": list(info.export_versions),
+            "emits_format": info.emits_format,
             "log_roots": list(locations),
             "existing_roots": existing,
         }
         if args.json:
             print(json.dumps(payload, indent=2))
             return 0
-        print(f"{info.name} ({info.label}) v{info.version} [{info.source}]")
+        caps = ", ".join(info.capabilities) or "none"
+        print(f"{info.format} ({info.label}) v{info.version} [{info.source}] ({caps})")
         if info.description:
             print(f"  {info.description}")
+        if info.supported_versions:
+            print(f"  import versions: {info.supported_versions}")
+        if info.export_versions:
+            print(f"  export versions: {', '.join(info.export_versions)}")
         if locations:
             print(f"  log roots: {', '.join(locations)}")
             print(f"  detected:  {', '.join(existing) if existing else 'none'}")
         return 0
 
-    by_name: dict[str, adapters.AdapterInfo] = {a.name: a for a in adapters.list_adapters()}
-    for s in adapters.list_stores():
-        by_name.setdefault(s.name, s)
-    registered = [by_name[k] for k in sorted(by_name)]
+    registered = adapters.list_adapters()
     if args.json:
         rows: list[dict[str, Any]] = []
         for a in registered:
-            store = adapters.find_session_store(a.name) if a.source == "builtin" else None
+            store = adapters.find_session_store(a.format) if a.source == "builtin" else None
+            locs = list(adapter_default_locations(store)) if store is not None else []
             rows.append(
                 {
-                    "name": a.name,
+                    "format": a.format,
+                    "name": a.format,
                     "label": a.label,
                     "version": a.version,
                     "source": a.source,
-                    "log_roots": list(store.default_locations) if store is not None else [],
+                    "capabilities": list(a.capabilities),
+                    "supported_versions": a.supported_versions,
+                    "export_versions": list(a.export_versions),
+                    "log_roots": locs,
                 }
             )
         print(json.dumps(rows, indent=2))
         return 0
     for a in registered:
-        print(f"{a.name:14s}  {a.label:14s}  v{a.version}  ({a.source})")
+        caps = ",".join(a.capabilities) if a.capabilities else "plugin"
+        print(f"{a.format:14s}  {a.label:14s}  v{a.version}  ({a.source}; {caps})")
     return 0
 
 
 def _cmd_sessions(args: argparse.Namespace) -> int:
     if args.limit < 0:
         raise _CliUsageError("--limit must be >= 0")
-    agent = _require_known_agent(args.agent) if args.agent else None
-    if agent is not None and adapters.find_session_store(agent) is None:
+    if args.from_format and args.agent:
+        raise _CliUsageError("pass either --from FORMAT or positional AGENT, not both")
+    raw_fmt = args.from_format or args.agent
+    fmt = _require_known_adapter_format(raw_fmt) if raw_fmt else None
+    if fmt is not None and adapters.find_session_store(fmt) is None:
         if args.json:
             print("[]")
         else:
             print("No local sessions found.")
         return 0
-    sessions = adapters.discover_sessions(agent, limit=args.limit)
+    sessions = adapters.discover_sessions(fmt, limit=args.limit)
     if args.json:
         print(
             json.dumps(
@@ -269,50 +270,34 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
-def _read_store_ref_events(
-    store: adapters.SessionStore,
-    ref: adapters.SessionRef,
+def _write_events_sidecar(
+    source_bytes: bytes | None,
+    source_path: Path | None,
     *,
-    location: Path | None,
+    from_format: str,
+    events_out: Path,
     options: adapters.ConvertOptions,
-) -> list[dict[str, Any]]:
-    if ref.path is not None:
-        return list(adapters.iter_events(ref.path, agent=store.info.name, options=options))
-    with store.open(location) as sess:
-        events = list(sess.iter_events(ref, options=options))
-    if (ref.size or 0) > 0 and not adapters.has_step_or_action_events(events):
-        raise UnsupportedFormatError(
-            f"Adapter {store.info.name!r} produced no step or action events for session "
-            f"{ref.session_id!r}."
-        )
-    return events
-
-
-def _emit_converted_session(
-    events: Sequence[dict[str, Any]],
-    *,
-    agent: str,
-    fmt: str,
-    out_file: Path | None,
-    events_out: Path | None,
-    self_contained: bool,
 ) -> None:
-    meta_ext = adapters.adapter_meta_extensions(agent)
-    if fmt == "events":
-        if out_file is None:
-            _write_stdout_bytes(_events_to_bytes(events, extensions=meta_ext))
-        else:
-            _write_events_file(events, out_file, extensions=meta_ext)
+    if source_path is not None:
+        adapters.convert(
+            source_path,
+            events_out,
+            from_format=from_format,
+            to_format=ATIF_V2_EVENTS_FORMAT,
+            options=options,
+        )
         return
-    doc = adapters.consolidate_events(
-        events,
-        bundle=True,
-        self_contained=self_contained,
-        meta_extensions=meta_ext,
+    assert source_bytes is not None
+    buf = io.BytesIO()
+    adapters.convert_stream(
+        io.BytesIO(source_bytes),
+        buf,
+        from_format=from_format,
+        to_format=ATIF_V2_EVENTS_FORMAT,
+        options=options,
     )
-    if events_out is not None:
-        _write_events_file(events, events_out, extensions=meta_ext)
-    _write_document(doc, out_file)
+    events_out.parent.mkdir(parents=True, exist_ok=True)
+    events_out.write_bytes(buf.getvalue())
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
@@ -321,8 +306,23 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         raise _CliUsageError("provide a file path (or '-'), --latest, or --session ID")
     if modes > 1:
         raise _CliUsageError("pass only one of a file path/'-', --latest, or --session ID")
-    if args.events_out is not None and args.format != "trajectories":
-        raise _CliUsageError("--events-out is only valid with --format trajectories")
+
+    to_spec = _parse_cli_format(args.to_format, flag="--to")
+    if args.events_out is not None and not to_spec.is_atif_v2_trajectories:
+        raise _CliUsageError(f"--events-out is only valid with --to {ATIF_V2_FORMAT}")
+
+    from_spec = _parse_cli_format(args.from_format, flag="--from") if args.from_format else None
+    if from_spec is not None and not from_spec.is_atif:
+        # Validate unknown harness eagerly as exit code 2.
+        try:
+            adapters.get_adapter(args.from_format)
+        except UnsupportedFormatError as exc:
+            raise _CliUsageError(str(exc)) from exc
+    if not to_spec.is_atif:
+        try:
+            adapters.get_exporter(args.to_format)
+        except UnsupportedFormatError as exc:
+            raise _CliUsageError(str(exc)) from exc
 
     out_file = _require_output_file(args.output, flag="-o")
     events_out = _require_output_file(args.events_out, flag="--events-out")
@@ -337,95 +337,265 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         model=args.model or None,
         agent_version=args.agent_version or None,
     )
-    explicit_agent = _require_known_agent(args.agent) if args.agent else None
-    src_path: Path | None = None
 
+    # Mode 1: --session ID
     if args.session is not None:
-        if explicit_agent is None:
-            raise _CliUsageError("--session requires --agent NAME")
-        store = adapters.find_session_store(explicit_agent)
+        if from_spec is None or from_spec.is_atif:
+            raise _CliUsageError("--session requires --from FORMAT (a harness with a SessionStore)")
+        store = adapters.find_session_store(from_spec.format)
         if store is None:
-            raise _CliUsageError(f"adapter {explicit_agent!r} does not provide a session store")
-        with store.open(None) as sess:
-            ref = next((r for r in sess.discover() if r.session_id == args.session), None)
-        if ref is None:
-            raise _CliUsageError(f"session {args.session!r} not found for agent {explicit_agent!r}")
-        src_path = ref.path
-        if out_file is not None:
-            _check_not_same_file(out_file, src_path)
-        if events_out is not None:
-            _check_not_same_file(events_out, src_path)
-        if ref.path is None and args.format == "trajectories" and events_out is None:
-            doc = adapters.convert_session(
-                explicit_agent, ref.session_id, options=opts, self_contained=args.self_contained
-            )
-            _write_document(doc, out_file)
-            return 0
-        resolved_agent = explicit_agent
-        events = _read_store_ref_events(store, ref, location=None, options=opts)
-    elif args.latest:
-        if explicit_agent is not None and adapters.find_session_store(explicit_agent) is None:
-            raise _CliUsageError(f"adapter {explicit_agent!r} does not provide a session store")
-        found = adapters.discover_sessions(explicit_agent, limit=1)
+            raise _CliUsageError(f"adapter {from_spec.format!r} does not provide a session store")
+        with adapters.open_store(store) as opened:
+            refs = opened.discover()
+            ref = next((r for r in refs if r.session_id == args.session), None)
+            if ref is None:
+                raise _CliUsageError(
+                    f"session {args.session!r} not found for adapter {from_spec.format!r}"
+                )
+            if out_file is not None:
+                _check_not_same_file(out_file, ref.path)
+            if events_out is not None:
+                _check_not_same_file(events_out, ref.path)
+            if out_file is not None:
+                result = opened.convert(
+                    ref,
+                    out_file,
+                    to_format=args.to_format,
+                    options=opts,
+                    self_contained=args.self_contained,
+                )
+                if events_out is not None:
+                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+            else:
+                out_buf = io.BytesIO()
+                if ref.path is not None:
+                    with ref.path.open("rb") as in_fh:
+                        result = adapters.convert_stream(
+                            in_fh,
+                            out_buf,
+                            from_format=args.from_format,
+                            to_format=args.to_format,
+                            options=opts,
+                            self_contained=args.self_contained,
+                        )
+                elif to_spec.is_atif_v2_events:
+                    events = opened.iter_events(ref, options=opts)
+                    result = adapters.write_event_stream(
+                        out_buf,
+                        events,
+                        options=opts,
+                        meta_extensions=adapters.adapter_meta_extensions(store),
+                    )
+                else:
+                    findings: list[Finding] = []
+                    doc = opened.load(
+                        ref,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=findings.append,
+                    )
+                    raw_out = adapters.dump_bytes(
+                        doc, to_format=args.to_format, options=opts, on_finding=findings.append
+                    )
+                    out_buf.write(raw_out)
+                    result = adapters.ConvertResult(
+                        findings=tuple(findings),
+                        from_format=from_spec.format,
+                        to_format=str(to_spec),
+                    )
+                if events_out is not None:
+                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                _write_stdout_bytes(out_buf.getvalue())
+        _print_findings_stderr(result.findings)
+        return 1 if result.has_errors else 0
+
+    # Mode 2: --latest
+    if args.latest:
+        if from_spec is not None:
+            if from_spec.is_atif:
+                raise _CliUsageError("--latest requires a harness adapter with a SessionStore")
+            if adapters.find_session_store(from_spec.format) is None:
+                raise _CliUsageError(
+                    f"adapter {from_spec.format!r} does not provide a session store"
+                )
+        found = adapters.discover_sessions(from_spec.format if from_spec else None, limit=1)
         if not found:
             raise _CliUsageError("no matching local session found")
         ref = found[0]
-        resolved_agent = explicit_agent or ref.agent
-        if explicit_agent is None:
-            print(f"detected adapter: {resolved_agent} ({ref.session_id})", file=sys.stderr)
-        src_path = ref.path
+        resolved_fmt = args.from_format or ref.agent
+        if args.from_format is None:
+            print(f"detected adapter: {ref.agent} ({ref.session_id})", file=sys.stderr)
         if out_file is not None:
-            _check_not_same_file(out_file, src_path)
+            _check_not_same_file(out_file, ref.path)
         if events_out is not None:
-            _check_not_same_file(events_out, src_path)
-        if ref.path is None and args.format == "trajectories" and events_out is None:
-            doc = adapters.convert_session(
-                resolved_agent, ref.session_id, options=opts, self_contained=args.self_contained
-            )
-            _write_document(doc, out_file)
-            return 0
-        store = adapters.get_session_store(resolved_agent)
-        events = _read_store_ref_events(store, ref, location=None, options=opts)
-    elif args.input == "-":
-        raw = _read_stdin_bytes()
-        resolved_agent = explicit_agent or adapters.detect_adapter_bytes(raw)
-        if not resolved_agent:
-            raise UnsupportedFormatError(
-                "Could not auto-detect agent harness format from stdin; pass --agent NAME."
-            )
-        if explicit_agent is None:
-            print(f"detected adapter: {resolved_agent} (<stdin>)", file=sys.stderr)
-        events = list(adapters.iter_events_bytes(raw, agent=resolved_agent, options=opts))
-    else:
-        src_path = _require_input_file(
-            args.input,
-            dir_hint="use 'atif sync --agent NAME --in DIR --out OUT' for directories",
-        )
-        if out_file is not None:
-            _check_not_same_file(out_file, src_path)
-        if events_out is not None:
-            _check_not_same_file(events_out, src_path)
-        try:
-            resolved_agent = explicit_agent or adapters.detect_adapter(src_path)
-            if not resolved_agent:
-                raise UnsupportedFormatError(
-                    f"Could not auto-detect agent harness format for {src_path}; pass --agent NAME."
+            _check_not_same_file(events_out, ref.path)
+        with adapters.open_store(ref.agent) as opened:
+            if out_file is not None:
+                result = opened.convert(
+                    ref,
+                    out_file,
+                    to_format=args.to_format,
+                    options=opts,
+                    self_contained=args.self_contained,
                 )
-            if explicit_agent is None:
-                print(f"detected adapter: {resolved_agent} ({src_path.name})", file=sys.stderr)
-            events = list(adapters.iter_events(src_path, agent=resolved_agent, options=opts))
+                if events_out is not None:
+                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+            else:
+                out_buf = io.BytesIO()
+                if ref.path is not None:
+                    with ref.path.open("rb") as in_fh:
+                        result = adapters.convert_stream(
+                            in_fh,
+                            out_buf,
+                            from_format=resolved_fmt,
+                            to_format=args.to_format,
+                            options=opts,
+                            self_contained=args.self_contained,
+                        )
+                elif to_spec.is_atif_v2_events:
+                    events = opened.iter_events(ref, options=opts)
+                    result = adapters.write_event_stream(
+                        out_buf,
+                        events,
+                        options=opts,
+                        meta_extensions=adapters.adapter_meta_extensions(ref.agent),
+                    )
+                else:
+                    findings = []
+                    doc = opened.load(
+                        ref,
+                        options=opts,
+                        self_contained=args.self_contained,
+                        on_finding=findings.append,
+                    )
+                    raw_out = adapters.dump_bytes(
+                        doc, to_format=args.to_format, options=opts, on_finding=findings.append
+                    )
+                    out_buf.write(raw_out)
+                    result = adapters.ConvertResult(
+                        findings=tuple(findings),
+                        from_format=ref.agent,
+                        to_format=str(to_spec),
+                    )
+                if events_out is not None:
+                    opened.convert(ref, events_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                _write_stdout_bytes(out_buf.getvalue())
+        _print_findings_stderr(result.findings)
+        return 1 if result.has_errors else 0
+
+    # Mode 3: stdin ('-')
+    if args.input == "-":
+        raw = _read_stdin_bytes()
+        resolved_from: str | None = args.from_format
+        if resolved_from is None:
+            from atif.adapters.engine import _detect_source_spec_bytes
+            from atif.adapters.registry import _DEFAULT_REGISTRY
+
+            detected = _detect_source_spec_bytes(_DEFAULT_REGISTRY, raw)
+            if detected is None:
+                raise UnsupportedFormatError(
+                    "Could not auto-detect format from stdin; pass --from FORMAT."
+                )
+            resolved_from = str(detected)
+            print(f"detected format: {resolved_from} (<stdin>)", file=sys.stderr)
+        out_buf = io.BytesIO()
+        result = adapters.convert_stream(
+            io.BytesIO(raw),
+            out_buf,
+            from_format=resolved_from,
+            to_format=args.to_format,
+            options=opts,
+            self_contained=args.self_contained,
+        )
+        if events_out is not None:
+            _write_events_sidecar(
+                raw, None, from_format=resolved_from, events_out=events_out, options=opts
+            )
+        if out_file is not None:
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(out_buf.getvalue())
+        else:
+            _write_stdout_bytes(out_buf.getvalue())
+        _print_findings_stderr(result.findings)
+        return 1 if result.has_errors else 0
+
+    # Mode 4: file path
+    src_path = _require_input_file(
+        args.input,
+        dir_hint="use 'atif sync --from FORMAT --in DIR --out OUT' for directories",
+    )
+    if out_file is not None:
+        _check_not_same_file(out_file, src_path)
+    if events_out is not None:
+        _check_not_same_file(events_out, src_path)
+
+    # Verify input is readable eagerly so input read OSError maps to exit 2, while
+    # output write OSError maps to exit 1.
+    try:
+        with src_path.open("rb") as _probe_fh:
+            _probe_fh.read(1)
+    except OSError as exc:
+        raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
+
+    resolved_from = args.from_format
+    if resolved_from is None:
+        from atif.adapters.engine import _detect_source_spec_bytes
+        from atif.adapters.registry import _DEFAULT_REGISTRY, _read_detect_sample_from_path
+
+        try:
+            sample = _read_detect_sample_from_path(src_path)
         except OSError as exc:
             raise _CliUsageError(f"cannot read {src_path}: {exc}") from exc
+        detected = _detect_source_spec_bytes(_DEFAULT_REGISTRY, sample, filename=str(src_path))
+        if detected is None:
+            raise UnsupportedFormatError(
+                f"Could not auto-detect format for {src_path}; pass --from FORMAT."
+            )
+        resolved_from = str(detected)
+        print(f"detected format: {resolved_from} ({src_path.name})", file=sys.stderr)
 
-    _emit_converted_session(
-        events,
-        agent=resolved_agent,
-        fmt=args.format,
-        out_file=out_file,
-        events_out=events_out,
-        self_contained=args.self_contained,
-    )
-    return 0
+    if out_file is not None:
+        result = adapters.convert(
+            src_path,
+            out_file,
+            from_format=resolved_from,
+            to_format=args.to_format,
+            options=opts,
+            self_contained=args.self_contained,
+        )
+        if events_out is not None:
+            _write_events_sidecar(
+                None, src_path, from_format=resolved_from, events_out=events_out, options=opts
+            )
+    else:
+        out_buf = io.BytesIO()
+        with src_path.open("rb") as in_fh:
+            result = adapters.convert_stream(
+                in_fh,
+                out_buf,
+                from_format=resolved_from,
+                to_format=args.to_format,
+                options=opts,
+                self_contained=args.self_contained,
+            )
+        if events_out is not None:
+            _write_events_sidecar(
+                None, src_path, from_format=resolved_from, events_out=events_out, options=opts
+            )
+        _write_stdout_bytes(out_buf.getvalue())
+
+    _print_findings_stderr(result.findings)
+    return 1 if result.has_errors else 0
+
+
+def _sync_suffix_for_target(target_spec: FormatSpec) -> str:
+    if target_spec.is_atif_v2_events:
+        return ".atif-e.jsonl"
+    if target_spec.is_atif_v2_trajectories:
+        return ".atif.jsonl"
+    if target_spec.is_atif_v1:
+        return ".trajectory.json"
+    return f".{target_spec.format}.jsonl"
 
 
 def _sync_dest_path(
@@ -465,9 +635,15 @@ def _format_file_error(label: str, exc: BaseException) -> str:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
-    agent = _require_known_agent(args.agent)
-    if args.events and args.format != "trajectories":
-        raise _CliUsageError("--events is only valid with --format trajectories")
+    fmt = _require_known_adapter_format(args.from_format)
+    to_spec = _parse_cli_format(args.to_format, flag="--to")
+    if args.events and not to_spec.is_atif_v2_trajectories:
+        raise _CliUsageError(f"--events is only valid with --to {ATIF_V2_FORMAT}")
+    if not to_spec.is_atif:
+        try:
+            adapters.get_exporter(args.to_format)
+        except UnsupportedFormatError as exc:
+            raise _CliUsageError(str(exc)) from exc
     if not args.out.strip():
         raise _CliUsageError("--out must not be empty")
     out_dir = Path(args.out).expanduser()
@@ -495,34 +671,75 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             return True
         return not ref.path.resolve().is_relative_to(excluded_out)
 
-    store = adapters.find_session_store(agent)
+    store = adapters.find_session_store(fmt)
     if store is not None:
-        refs = [r for r in adapters.discover_sessions(agent, location=in_path) if _allowed(r)]
+        refs = [r for r in adapters.discover_sessions(fmt, location=in_path) if _allowed(r)]
     else:
         if in_dir is None:
             raise _CliUsageError(
-                f"adapter {agent!r} has no default session store; "
-                "pass --in DIR or use 'atif convert'"
+                f"adapter {fmt!r} has no default session store; pass --in DIR or use 'atif convert'"
             )
         refs = [
             r
-            for r in adapters.walk_session_files(in_dir, agent, suffixes=(".jsonl", ".json"))
+            for r in adapters.walk_session_files(in_dir, fmt, suffixes=(".jsonl", ".json"))
             if _allowed(r)
         ]
 
     if not refs:
-        print(f"No matching {agent} sessions found.", file=sys.stderr)
+        print(f"No matching {fmt} sessions found.", file=sys.stderr)
         return 1
 
     opts = adapters.ConvertOptions(
         model=args.model or None,
         agent_version=args.agent_version or None,
     )
-    primary_suffix = ".atif-e.jsonl" if args.format == "events" else ".atif.jsonl"
+    primary_suffix = _sync_suffix_for_target(to_spec)
     used_paths: set[Path] = set()
     converted = 0
     skipped = 0
     failed = 0
+
+    def _convert_one(ref: adapters.SessionRef, dest: Path, ev_out: Path | None) -> None:
+        nonlocal converted, failed
+        if ref.path is not None and dest.resolve() == ref.path.resolve():
+            raise ValueError(f"refusing to overwrite input file {ref.path}")
+        if ev_out is not None and ref.path is not None and ev_out.resolve() == ref.path.resolve():
+            raise ValueError(f"refusing to overwrite input file {ref.path}")
+
+        if store is not None and ref.path is None:
+            with adapters.open_store(store, location=in_path) as opened:
+                if ev_out is not None:
+                    opened.convert(ref, ev_out, to_format=ATIF_V2_EVENTS_FORMAT, options=opts)
+                res = opened.convert(
+                    ref,
+                    dest,
+                    to_format=args.to_format,
+                    options=opts,
+                    self_contained=args.self_contained,
+                )
+        else:
+            assert ref.path is not None
+            if ev_out is not None:
+                adapters.convert(
+                    ref.path,
+                    ev_out,
+                    from_format=args.from_format,
+                    to_format=ATIF_V2_EVENTS_FORMAT,
+                    options=opts,
+                )
+            res = adapters.convert(
+                ref.path,
+                dest,
+                from_format=args.from_format,
+                to_format=args.to_format,
+                options=opts,
+                self_contained=args.self_contained,
+            )
+        _print_findings_stderr(res.findings)
+        if res.has_errors:
+            failed += 1
+        else:
+            converted += 1
 
     for ref in refs:
         label = str(ref.path) if ref.path is not None else ref.session_id
@@ -531,35 +748,11 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         )
         ev_out = (
             dest.with_name(f"{_strip_atif_stem(dest)}.atif-e.jsonl")
-            if args.events and args.format == "trajectories"
+            if args.events and to_spec.is_atif_v2_trajectories
             else None
         )
         try:
-            if ref.path is not None and dest.resolve() == ref.path.resolve():
-                raise ValueError(f"refusing to overwrite input file {ref.path}")
-            if (
-                ev_out is not None
-                and ref.path is not None
-                and ev_out.resolve() == ref.path.resolve()
-            ):
-                raise ValueError(f"refusing to overwrite input file {ref.path}")
-            if store is not None:
-                events = _read_store_ref_events(store, ref, location=in_path, options=opts)
-            else:
-                assert ref.path is not None
-                events = list(adapters.iter_events(ref.path, agent=agent, options=opts))
-            if not adapters.has_step_or_action_events(events):
-                skipped += 1
-                continue
-            _emit_converted_session(
-                events,
-                agent=agent,
-                fmt=args.format,
-                out_file=dest,
-                events_out=ev_out,
-                self_contained=args.self_contained,
-            )
-            converted += 1
+            _convert_one(ref, dest, ev_out)
         except MissingExtraError:
             raise
         except UnsupportedFormatError:
@@ -923,43 +1116,58 @@ def build_parser() -> argparse.ArgumentParser:
             "(convert, sync, migrate, consolidate, validate, inspect, diff, agents, sessions)."
         ),
         epilog=(
-            "Exit codes: 0 = success; 1 = validation/diff findings, data error, missing extra, "
-            "or write/sync failure; 2 = usage error or missing/unreadable input."
+            "Exit codes: 0 = success; 1 = validation/diff/conversion findings, data error, "
+            "missing extra, or write/sync failure; 2 = usage error or missing/unreadable input."
         ),
     )
     parser.add_argument("--version", action="version", version=f"atif {atif.__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_agents = sub.add_parser("agents", help="List supported harness adapters and stores.")
-    p_agents.add_argument("name", nargs="?", help="Optional adapter/store name for details.")
+    p_agents = sub.add_parser(
+        "agents",
+        aliases=["adapters"],
+        help="List supported harness adapters and their capabilities.",
+    )
+    p_agents.add_argument("name", nargs="?", help="Optional adapter format name for details.")
     p_agents.add_argument("--json", action="store_true", help="Output JSON.")
     p_agents.set_defaults(func=_cmd_agents)
 
     p_sess = sub.add_parser("sessions", help="List recent local native agent sessions.")
-    p_sess.add_argument("agent", nargs="?", help="Optional harness name filter.")
+    p_sess.add_argument("agent", nargs="?", help="Optional harness format filter.")
+    p_sess.add_argument("--from", dest="from_format", help="Optional harness format filter.")
     p_sess.add_argument("--limit", type=int, default=20, help="Maximum sessions to display.")
     p_sess.add_argument("--json", action="store_true", help="Output JSON.")
     p_sess.set_defaults(func=_cmd_sessions)
 
     p_conv = sub.add_parser(
         "convert",
-        help="Convert one native agent session to ATIF v2.0 (writes stdout by default).",
+        help="Convert one trajectory/session via ATIF v2.0 (writes stdout by default).",
     )
-    p_conv.add_argument("input", nargs="?", help="Input native log file, or '-' for stdin.")
-    p_conv.add_argument("--agent", help="Harness adapter name (auto-detected if omitted).")
-    p_conv.add_argument("--session", help="Session ID to read from --agent's SessionStore.")
+    p_conv.add_argument("input", nargs="?", help="Input file path, or '-' for stdin.")
+    p_conv.add_argument(
+        "--from",
+        dest="from_format",
+        help=(
+            "Source format specifier (e.g. claude-code, codex@0.178.0, atif@2.0; "
+            "auto-detected if omitted)."
+        ),
+    )
+    p_conv.add_argument(
+        "--to",
+        dest="to_format",
+        default=ATIF_V2_FORMAT,
+        help=(
+            f"Target format specifier (default: {ATIF_V2_FORMAT}; "
+            f"use {ATIF_V2_EVENTS_FORMAT} for raw events)."
+        ),
+    )
+    p_conv.add_argument("--session", help="Session ID to read from --from's SessionStore.")
     p_conv.add_argument(
         "--latest", action="store_true", help="Convert the newest discovered local session."
     )
     p_conv.add_argument(
-        "--format",
-        choices=("trajectories", "events"),
-        default="trajectories",
-        help="Output stream format (default: trajectories).",
-    )
-    p_conv.add_argument(
         "--events-out",
-        help="Also write the raw ATIF v2.0 event stream to FILE (with --format trajectories).",
+        help=f"Also write the raw ATIF v2.0 event stream to FILE (with --to {ATIF_V2_FORMAT}).",
     )
     p_conv.add_argument("-o", "--output", help="Write output to FILE instead of stdout.")
     p_conv.add_argument("--self-contained", action="store_true", help="Emit self-contained v2.")
@@ -971,8 +1179,19 @@ def build_parser() -> argparse.ArgumentParser:
         "sync",
         help="Sync all discovered sessions from a SessionStore into --out DIR.",
     )
-    p_sync.add_argument("--agent", required=True, help="Harness adapter/store name.")
-    p_sync.add_argument("--out", required=True, help="Output directory for converted ATIF files.")
+    p_sync.add_argument(
+        "--from",
+        dest="from_format",
+        required=True,
+        help="Source harness format/store name (e.g. claude-code).",
+    )
+    p_sync.add_argument(
+        "--to",
+        dest="to_format",
+        default=ATIF_V2_FORMAT,
+        help=f"Target format specifier (default: {ATIF_V2_FORMAT}).",
+    )
+    p_sync.add_argument("--out", required=True, help="Output directory for converted files.")
     p_sync.add_argument(
         "--in",
         dest="in_location",
@@ -981,15 +1200,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_sync.add_argument(
-        "--format",
-        choices=("trajectories", "events"),
-        default="trajectories",
-        help="Primary output format (default: trajectories).",
-    )
-    p_sync.add_argument(
         "--events",
         action="store_true",
-        help="Also write sibling .atif-e.jsonl files (with --format trajectories).",
+        help=f"Also write sibling .atif-e.jsonl files (with --to {ATIF_V2_FORMAT}).",
     )
     p_sync.add_argument("--self-contained", action="store_true", help="Emit self-contained v2.")
     p_sync.add_argument("--model", default="", help="Fallback model name hint.")

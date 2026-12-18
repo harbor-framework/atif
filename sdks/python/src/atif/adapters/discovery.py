@@ -12,27 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared filesystem discovery helpers and :class:`FilesystemSessionStore` bridge."""
+"""Filesystem discovery helpers, :class:`FilesystemSessionMixin`, and :class:`OpenedStore`."""
 
 from __future__ import annotations
 
+import io
 import os
 import stat
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar
 
+from atif.adapters.formats import ATIF_V2_FORMAT
 from atif.adapters.protocol import (
-    AdapterInfo,
     ConvertOptions,
+    ConvertResult,
+    EventIteratorAdapter,
+    Exporter,
+    Importer,
     PathLike,
     SessionRef,
     SessionStore,
+    SimpleSessionStore,
     StoreSession,
-    StreamAdapter,
+    adapter_default_locations,
+    get_adapter_info,
 )
+from atif.findings import Finding
+
+if TYPE_CHECKING:
+    from atif.normalization import ActionNormalizer
+    from atif.v2.documents import AtifTrajectoriesDocument
 
 
 def is_dir_no_symlink(path: Path) -> bool:
@@ -112,10 +124,39 @@ def walk_session_files(
     return out
 
 
-def existing_locations(locations: Sequence[str] | SessionStore) -> list[Path]:
-    """Return expanded, existing non-symlink directories for a store or location list."""
-    raw = locations.default_locations if isinstance(locations, SessionStore) else locations
+def existing_locations(locations: Sequence[str] | Any) -> list[Path]:
+    """Return expanded, existing non-symlink directories for a store/adapter or location list."""
+    raw = (
+        locations
+        if isinstance(locations, Sequence) and not isinstance(locations, (str, bytes))
+        else adapter_default_locations(locations)
+    )
     return dedup_roots(Path(item).expanduser() for item in raw)
+
+
+def _iter_events_from_adapter_file(
+    adapter: Any, path: Path, *, options: ConvertOptions
+) -> Iterator[dict[str, Any]]:
+    eff_opts = options if options.filename is not None else replace(options, filename=str(path))
+    if isinstance(adapter, EventIteratorAdapter):
+        with path.open("rb") as fh:
+            yield from adapter.iter_events(fh, options=eff_opts)
+        return
+    if isinstance(adapter, Importer):
+        import atif
+
+        buf = io.BytesIO()
+        with path.open("rb") as fh:
+            adapter.import_stream(fh, buf, options=eff_opts)
+        buf.seek(0)
+        for rec in atif.iter_raw_records(buf):
+            if rec.get("type") != "meta":
+                yield rec
+        return
+    raise TypeError(
+        f"Adapter {type(adapter).__name__} must implement Importer or EventIteratorAdapter "
+        "to stream file sessions."
+    )
 
 
 class _FilesystemStoreSession:
@@ -124,7 +165,7 @@ class _FilesystemStoreSession:
     def __init__(
         self,
         *,
-        adapter: StreamAdapter,
+        adapter: Any,
         roots: list[Path],
         subdirs: tuple[str, ...],
         skip_dirs: frozenset[str],
@@ -143,7 +184,7 @@ class _FilesystemStoreSession:
     def discover(self) -> list[SessionRef]:
         out: list[SessionRef] = []
         seen: set[str] = set()
-        agent = self._adapter.info.name
+        agent = get_adapter_info(self._adapter).format
         for root in self._roots:
             targets = [root / sub for sub in self._subdirs if is_dir_no_symlink(root / sub)]
             if not targets:
@@ -169,43 +210,91 @@ class _FilesystemStoreSession:
         if ref.path is None:
             raise ValueError(f"SessionRef {ref.session_id!r} is missing a filesystem path.")
         opts = options or ConvertOptions()
+        return _iter_events_from_adapter_file(self._adapter, ref.path, options=opts)
+
+    def import_session(
+        self,
+        ref: SessionRef,
+        destination: BinaryIO,
+        *,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        if ref.path is None:
+            raise ValueError(f"SessionRef {ref.session_id!r} is missing a filesystem path.")
+        if not isinstance(self._adapter, Importer):
+            raise TypeError(f"Adapter {type(self._adapter).__name__} does not implement Importer.")
+        opts = options or ConvertOptions()
         eff_opts = opts if opts.filename is not None else replace(opts, filename=str(ref.path))
-
-        def _gen() -> Iterator[dict[str, Any]]:
-            assert ref.path is not None
-            with ref.path.open("rb") as fh:
-                yield from self._adapter.iter_events(fh, options=eff_opts)
-
-        return _gen()
+        with ref.path.open("rb") as fh:
+            return self._adapter.import_stream(fh, destination, options=eff_opts)
 
     def close(self) -> None:
         return None
 
 
-class FilesystemSessionStore:
-    """Reusable :class:`SessionStore` bridge for file-per-session harnesses.
+class _SimpleStoreSession:
+    """Adapts a :class:`SimpleSessionStore` (defining ``discover(root=None)``) into a session."""
 
-    Subclass and set ``info``, ``default_locations``, ``adapter_cls`` (plus optional
-    ``subdirs``, ``skip_dirs``, ``suffixes``, ``exclude_suffixes``, ``max_depth``), or call
-    :meth:`for_adapter` to construct a configured subclass dynamically.
+    def __init__(self, adapter: SimpleSessionStore, root: Path | None) -> None:
+        self._adapter = adapter
+        self._root = root
+
+    def discover(self) -> list[SessionRef]:
+        agent = get_adapter_info(self._adapter).format
+        refs = [
+            ref if ref.agent else replace(ref, agent=agent)
+            for ref in self._adapter.discover(self._root)
+        ]
+        refs.sort(key=lambda r: (r.modified_at or 0.0, str(r.path or r.session_id)), reverse=True)
+        return refs
+
+    def iter_events(
+        self, ref: SessionRef, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        if ref.path is None:
+            raise ValueError(
+                f"SessionRef {ref.session_id!r} is missing a filesystem path; "
+                "implement SessionStore.open() for non-filesystem stores."
+            )
+        return _iter_events_from_adapter_file(
+            self._adapter, ref.path, options=options or ConvertOptions()
+        )
+
+    def import_session(
+        self,
+        ref: SessionRef,
+        destination: BinaryIO,
+        *,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        if ref.path is None:
+            raise ValueError(f"SessionRef {ref.session_id!r} is missing a filesystem path.")
+        if not isinstance(self._adapter, Importer):
+            raise TypeError(f"Adapter {type(self._adapter).__name__} does not implement Importer.")
+        opts = options or ConvertOptions()
+        eff_opts = opts if opts.filename is not None else replace(opts, filename=str(ref.path))
+        with ref.path.open("rb") as fh:
+            return self._adapter.import_stream(fh, destination, options=eff_opts)
+
+    def close(self) -> None:
+        return None
+
+
+class FilesystemSessionMixin:
+    """Colocated :class:`SessionStore` mixin for file-per-session harness adapters.
+
+    Mix into a single adapter class (alongside ``Importer`` / ``Exporter``) and declare
+    ``default_locations`` (plus optional ``subdirs``, ``skip_dirs``, ``suffixes``,
+    ``exclude_suffixes``, ``max_depth``) so all capabilities live in one class and one
+    ``atif.adapters`` entry point.
     """
 
-    info: ClassVar[AdapterInfo]
     default_locations: ClassVar[tuple[str, ...]] = ()
-    adapter_cls: ClassVar[type[StreamAdapter]]
     subdirs: ClassVar[tuple[str, ...]] = ()
     skip_dirs: ClassVar[frozenset[str]] = frozenset()
     suffixes: ClassVar[tuple[str, ...]] = (".jsonl",)
     exclude_suffixes: ClassVar[tuple[str, ...]] = (".atif.jsonl", ".atif-e.jsonl")
     max_depth: ClassVar[int] = 5
-
-    def __init__(self, adapter: StreamAdapter | None = None) -> None:
-        self._adapter = adapter
-
-    def _get_adapter(self) -> StreamAdapter:
-        if self._adapter is None:
-            self._adapter = type(self).adapter_cls()
-        return self._adapter
 
     def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
         """Open a :class:`StoreSession` over ``location`` or :attr:`default_locations`."""
@@ -216,7 +305,7 @@ class FilesystemSessionStore:
             else dedup_roots(Path(raw).expanduser() for raw in cls.default_locations)
         )
         session = _FilesystemStoreSession(
-            adapter=self._get_adapter(),
+            adapter=self,
             roots=roots,
             subdirs=cls.subdirs,
             skip_dirs=cls.skip_dirs,
@@ -234,41 +323,131 @@ class FilesystemSessionStore:
 
         return _ctx()
 
-    @classmethod
-    def for_adapter(
-        cls,
-        adapter_cls: type[StreamAdapter],
+
+def open_store_session(
+    store: SessionStore | SimpleSessionStore,
+    location: PathLike | None = None,
+) -> AbstractContextManager[StoreSession]:
+    """Open a :class:`StoreSession` for either a full :class:`SessionStore` or simple store."""
+    if isinstance(store, SessionStore):
+        return store.open(location)
+    if isinstance(store, SimpleSessionStore):
+        root = Path(location).expanduser() if location is not None else None
+        session = _SimpleStoreSession(store, root)
+
+        @contextmanager
+        def _ctx() -> Generator[StoreSession, None, None]:
+            try:
+                yield session
+            finally:
+                session.close()
+
+        return _ctx()
+    raise TypeError(f"Expected a SessionStore or SimpleSessionStore, got {type(store).__name__}.")
+
+
+class OpenedStore:
+    """High-level ergonomic handle returned by :func:`~atif.adapters.open_store`.
+
+    Provides :meth:`discover`, :meth:`load`, :meth:`convert`, and :meth:`iter_events`
+    against an open :class:`StoreSession` backed by a registry.
+    """
+
+    def __init__(
+        self,
         *,
-        default_locations: tuple[str, ...] = (),
-        subdirs: tuple[str, ...] = (),
-        skip_dirs: frozenset[str] = frozenset(),
-        suffixes: tuple[str, ...] = (".jsonl",),
-        exclude_suffixes: tuple[str, ...] = (".atif.jsonl", ".atif-e.jsonl"),
-        max_depth: int = 5,
-    ) -> FilesystemSessionStore:
-        """Build a :class:`FilesystemSessionStore` instance bound to ``adapter_cls``."""
-        sub: type[FilesystemSessionStore] = type(
-            f"{adapter_cls.__name__}Store",
-            (cls,),
-            {
-                "info": adapter_cls.info,
-                "default_locations": default_locations,
-                "adapter_cls": adapter_cls,
-                "subdirs": subdirs,
-                "skip_dirs": skip_dirs,
-                "suffixes": suffixes,
-                "exclude_suffixes": exclude_suffixes,
-                "max_depth": max_depth,
-            },
+        store: SessionStore | SimpleSessionStore,
+        session: StoreSession,
+        load_ref_fn: Callable[..., AtifTrajectoriesDocument],
+        convert_ref_fn: Callable[..., ConvertResult],
+        iter_ref_fn: Callable[..., Iterator[dict[str, Any]]],
+    ) -> None:
+        self._store = store
+        self._session = session
+        self._load_ref_fn = load_ref_fn
+        self._convert_ref_fn = convert_ref_fn
+        self._iter_ref_fn = iter_ref_fn
+
+    def discover(self) -> list[SessionRef]:
+        """Return discovered sessions (newest-first)."""
+        agent = get_adapter_info(self._store).format
+        return [ref if ref.agent else replace(ref, agent=agent) for ref in self._session.discover()]
+
+    def _resolve_ref(self, ref_or_id: SessionRef | str) -> SessionRef:
+        if isinstance(ref_or_id, SessionRef):
+            return ref_or_id
+        for ref in self.discover():
+            if ref.session_id == ref_or_id:
+                return ref
+        fmt = get_adapter_info(self._store).format
+        raise FileNotFoundError(f"Session {ref_or_id!r} not found in {fmt!r} store.")
+
+    def iter_events(
+        self,
+        ref: SessionRef | str,
+        *,
+        options: ConvertOptions | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream ATIF-E event dicts for ``ref`` (zero-dependency)."""
+        resolved = self._resolve_ref(ref)
+        return self._iter_ref_fn(self._store, self._session, resolved, options=options)
+
+    def load(
+        self,
+        ref: SessionRef | str,
+        *,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+        on_finding: Callable[[Finding], None] | None = None,
+    ) -> AtifTrajectoriesDocument:
+        """Load ``ref`` into a consolidated :class:`~atif.v2.documents.AtifTrajectoriesDocument`."""
+        resolved = self._resolve_ref(ref)
+        return self._load_ref_fn(
+            self._store,
+            self._session,
+            resolved,
+            options=options,
+            self_contained=self_contained,
+            normalizer=normalizer,
+            on_finding=on_finding,
         )
-        return sub()
+
+    def convert(
+        self,
+        ref: SessionRef | str,
+        destination: PathLike,
+        *,
+        to_format: str | Exporter = ATIF_V2_FORMAT,
+        options: ConvertOptions | None = None,
+        self_contained: bool = False,
+        normalizer: ActionNormalizer | None = None,
+    ) -> ConvertResult:
+        """Convert ``ref`` to ``destination`` in ``to_format`` (default ``atif@2.0``)."""
+        resolved = self._resolve_ref(ref)
+        return self._convert_ref_fn(
+            self._store,
+            self._session,
+            resolved,
+            destination,
+            to_format=to_format,
+            options=options,
+            self_contained=self_contained,
+            normalizer=normalizer,
+        )
+
+    def close(self) -> None:
+        """Close the underlying store session."""
+        self._session.close()
 
 
 __all__ = [
-    "FilesystemSessionStore",
+    "FilesystemSessionMixin",
+    "OpenedStore",
     "dedup_roots",
     "existing_locations",
     "is_dir_no_symlink",
     "make_file_session_ref",
+    "open_store_session",
     "walk_session_files",
 ]

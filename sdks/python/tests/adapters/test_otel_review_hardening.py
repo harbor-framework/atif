@@ -1400,6 +1400,7 @@ def test_readme_quickstart_uses_path() -> None:
     readme = Path(__file__).resolve().parents[2] / "README.md"
     text = readme.read_text(encoding="utf-8")
     assert 'adapters.iter_events("session.jsonl")' in text
-    assert 'adapters.convert("session.jsonl")' in text
+    assert 'adapters.load("session.jsonl")' in text
+    assert 'adapters.convert("session.jsonl", "trace.atif.jsonl"' in text
     assert "adapters.convert_to_events(" not in text
     assert 'adapters.detect_mapper("session.jsonl")' not in text

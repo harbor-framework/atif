@@ -87,7 +87,7 @@ def test_fixture_roundtrip_and_strict_validation(
     ev_errors = [f for f in ev_findings if f.severity == Severity.ERROR]
     assert ev_errors == [], ev_errors
 
-    doc = adapters.convert(fixture)
+    doc = adapters.load(fixture)
     assert isinstance(doc, AtifTrajectoriesDocument)
     assert doc.meta.extensions == {
         adapters.ADAPTER_EXTENSION_NAMESPACE: {
@@ -99,7 +99,11 @@ def test_fixture_roundtrip_and_strict_validation(
     assert len(doc.trajectories[0].steps) >= 3
 
     traj_path = tmp_path / f"{agent}.atif.jsonl"
-    atif.dump(doc, traj_path)
+    res = adapters.convert(fixture, traj_path)
+    assert res.from_format == agent
+    assert res.to_format == adapters.ATIF_V2_FORMAT
+    assert res.records_written >= 4
+    assert not res.has_errors
     traj_findings = atif.validate(traj_path)
     traj_errors = [f for f in traj_findings if f.severity == Severity.ERROR]
     assert traj_errors == [], traj_errors
@@ -152,11 +156,11 @@ def test_plugin_entry_point_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "claude-code" in names
 
     opts = adapters.ConvertOptions(model="gemini-4-neon", adapter_options={"flag": True})
-    events = list(adapters.iter_events_bytes("{}", agent="terminus_2", options=opts))
+    events = list(adapters.iter_events_bytes("{}", from_format="terminus_2", options=opts))
     assert events[0]["event"]["trajectory"]["agent"]["model"] == {"name": "gemini-4-neon"}
     assert seen_opts[-1].adapter_options == {"flag": True}
 
-    doc = adapters.convert_bytes("{}", agent="terminus_2")
+    doc = adapters.load_bytes("{}", from_format="terminus_2")
     assert doc.meta.extensions == {
         adapters.ADAPTER_EXTENSION_NAMESPACE: {
             "name": "terminus-2",
@@ -178,43 +182,41 @@ def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
     assert {"claude-code", "codex", "cursor", "otel"} <= set(ep_groups[adapters.ENTRY_POINT_GROUP])
-    assert {"claude-code", "codex", "cursor"} <= set(ep_groups[adapters.STORE_ENTRY_POINT_GROUP])
+    assert "atif.session_stores" not in ep_groups
 
     for name in ("claude-code", "codex", "cursor", "otel"):
         adapter = adapters.get_adapter(name)
-        assert isinstance(adapter, adapters.StreamAdapter)
-        assert adapter.info.name == name
+        assert isinstance(adapter, adapters.Importer)
+        assert adapter.format == name
+        assert adapter.info.format == name
         assert adapter.info.source == "builtin"
         assert adapters.get_adapter(name) is adapter
 
     for name in ("claude-code", "codex", "cursor"):
         store = adapters.get_session_store(name)
         assert isinstance(store, adapters.SessionStore)
-        assert store.info == adapters.get_adapter(name).info
-        assert store.default_locations
+        assert store is adapters.get_adapter(name)
+        assert adapters.adapter_default_locations(store)
 
     assert adapters.find_session_store("otel") is None
     assert "OtlpBuffer" not in adapters.__all__
     assert "OtelAdapter" in adapters.__all__
 
-    listed = {a.name: a for a in adapters.list_adapters()}
-    assert adapters.ClaudeCodeAdapter.info == listed["claude-code"]
-    assert adapters.CodexAdapter.info == listed["codex"]
+    listed = {a.format: a for a in adapters.list_adapters()}
+    assert listed["claude-code"].format == "claude-code"
+    assert listed["codex"].format == "codex"
+    assert set(listed["claude-code"].capabilities) == {"import", "store"}
+    assert set(listed["otel"].capabilities) == {"import"}
     assert {
         "ClaudeCodeAdapter",
-        "ClaudeCodeStore",
         "CodexAdapter",
-        "CodexStore",
         "CursorAdapter",
-        "CursorStore",
+        "OtelAdapter",
     } <= set(adapters.__all__)
     assert {
         "ClaudeCodeAdapter",
-        "ClaudeCodeStore",
         "CodexAdapter",
-        "CodexStore",
         "CursorAdapter",
-        "CursorStore",
     } <= set(dir(adapters))
     assert "ClaudeCodeTranslator" not in adapters.__all__
     assert "list_mappers" not in adapters.__all__
@@ -289,14 +291,14 @@ def test_skill_script_outcome_omits_exit_code_and_preserves_error(tmp_path: Path
         '{"type":"tool_result","tool_use_id":"c_fail","content":"boom"}'
         "]}}\n"
     )
-    events = list(adapters.iter_events_bytes(cc_log, agent="claude-code"))
+    events = list(adapters.iter_events_bytes(cc_log, from_format="claude-code"))
     ev_path = tmp_path / "sk.atif-e.jsonl"
     with atif.EventWriter(ev_path, auto_seq=False) as writer:
         for rec in events:
             writer.write(rec)
     assert [f for f in atif.validate(ev_path) if f.severity == Severity.ERROR] == []
 
-    doc = adapters.convert_bytes(cc_log, agent="claude-code")
+    doc = adapters.load_bytes(cc_log, from_format="claude-code")
     actions = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
     assert actions["c_ok"].errored is False
     assert actions["c_fail"].errored is True
@@ -313,7 +315,7 @@ def test_codex_legacy_chat_function_call_pairs_generated_id(tmp_path: Path) -> N
         '{"timestamp":"2026-10-30T10:00:02Z","role":"function","name":"shell_command",'
         '"content":"Exit code: 0\\nOutput:\\nREADME.md"}\n'
     )
-    doc = adapters.convert_bytes(legacy_log, agent="codex")
+    doc = adapters.load_bytes(legacy_log, from_format="codex")
     actions = [a for s in doc.trajectories[0].steps for a in s.actions]
     assert len(actions) == 1
     assert actions[0].action_id == "call-1"
@@ -330,7 +332,7 @@ def test_codex_legacy_chat_function_call_pairs_generated_id(tmp_path: Path) -> N
 
 def test_codex_late_token_count_and_completion_attach_via_r9() -> None:
     """Post-tool ``token_count`` and ``task_complete`` patch the prior agent step under R9."""
-    doc = adapters.convert(FIXTURES / "codex/minimal.jsonl")
+    doc = adapters.load(FIXTURES / "codex/minimal.jsonl")
     steps = doc.trajectories[0].steps
     assert len(steps) == 3
     assert steps[1].actions and steps[1].actions[0].action_id == "call_cx_1"
@@ -349,7 +351,7 @@ def test_codex_late_token_count_and_completion_attach_via_r9() -> None:
             '"payload":{"type":"task_complete"}}',
         ]
     )
-    completed_doc = adapters.convert_bytes(completed_log, agent="codex")
+    completed_doc = adapters.load_bytes(completed_log, from_format="codex")
     c_steps = completed_doc.trajectories[0].steps
     assert len(c_steps) == 2
     assert c_steps[1].stop_reason == "completed"
@@ -366,7 +368,7 @@ def test_codex_exec_failed_file_change_preserves_error() -> None:
         '"id":"fc_fail","type":"file_change","status":"failed",'
         '"changes":[{"path":"b.py","kind":"update"}]}}\n'
     )
-    doc = adapters.convert_bytes(exec_log, agent="codex")
+    doc = adapters.load_bytes(exec_log, from_format="codex")
     actions = {a.action_id: a for s in doc.trajectories[0].steps for a in s.actions}
     assert actions["fc_ok"].errored is False
     assert actions["fc_ok"].output and actions["fc_ok"].output[0].text == "ok"
@@ -398,7 +400,7 @@ def test_prefixed_skill_script_tool_populates_script_name(tmp_path: Path) -> Non
         '"arguments":"{\\"script_name\\":\\"demo.py\\"}"}}]}\n'
         '{"timestamp":"2026-10-30T10:00:02Z","role":"tool","tool_call_id":"c1","content":"ok"}\n'
     )
-    events = list(adapters.iter_events_bytes(log, agent="codex"))
+    events = list(adapters.iter_events_bytes(log, from_format="codex"))
     ev_path = tmp_path / "prefixed_skill.atif-e.jsonl"
     with atif.EventWriter(ev_path, auto_seq=False) as writer:
         for rec in events:
@@ -413,7 +415,7 @@ def test_codex_orphan_tool_outputs_supply_fallback_name(tmp_path: Path) -> None:
         '{"timestamp":"2026-10-30T11:00:01Z","type":"response_item",'
         '"payload":{"type":"function_call_output","call_id":"missing-1","output":"ok"}}\n'
     )
-    doc = adapters.convert_bytes(rollout, agent="codex")
+    doc = adapters.load_bytes(rollout, from_format="codex")
     out_path = tmp_path / "orphan.atif.jsonl"
     atif.dump(doc, out_path)
     assert [f for f in atif.validate(out_path) if f.severity == Severity.ERROR] == []
@@ -423,7 +425,7 @@ def test_codex_orphan_tool_outputs_supply_fallback_name(tmp_path: Path) -> None:
     assert actions[0].name == "tool_output"
 
     chat = '{"timestamp":"2026-10-30T11:00:01Z","role":"tool","tool_call_id":"m2","content":"hi"}\n'
-    chat_doc = adapters.convert_bytes(chat, agent="codex")
+    chat_doc = adapters.load_bytes(chat, from_format="codex")
     chat_path = tmp_path / "chat_orphan.atif.jsonl"
     atif.dump(chat_doc, chat_path)
     assert [f for f in atif.validate(chat_path) if f.severity == Severity.ERROR] == []
@@ -498,7 +500,7 @@ def test_codex_turn_aborted_after_tool_attaches_via_r9() -> None:
             '"payload":{"type":"turn_aborted","reason":"user_interrupted"}}',
         ]
     )
-    doc = adapters.convert_bytes(aborted_log, agent="codex")
+    doc = adapters.load_bytes(aborted_log, from_format="codex")
     steps = doc.trajectories[0].steps
     assert len(steps) == 2
     assert steps[1].source == "agent"
@@ -523,11 +525,11 @@ def test_deterministic_timestamps_reuse_last_seen_or_epoch() -> None:
             {"type": "permission-mode", "permissionMode": "plan", "sessionId": "s1"},
         ]
     )
-    a = list(adapters.iter_events_bytes(cc_log, agent="claude-code"))
-    b = list(adapters.iter_events_bytes(cc_log, agent="claude-code"))
+    a = list(adapters.iter_events_bytes(cc_log, from_format="claude-code"))
+    b = list(adapters.iter_events_bytes(cc_log, from_format="claude-code"))
     assert a == b
     assert all(ev["event"]["timestamp"] == "2026-10-30T10:00:00Z" for ev in a)
-    doc = adapters.convert_bytes(cc_log, agent="claude-code")
+    doc = adapters.load_bytes(cc_log, from_format="claude-code")
     assert doc.trajectories[0].trajectory.end_time == "2026-10-30T10:00:00Z"
 
     # Untimestamped leading record falls back to epoch (not wall-clock), keeping prefix stability.
@@ -544,7 +546,7 @@ def test_deterministic_timestamps_reuse_last_seen_or_epoch() -> None:
             },
         ]
     )
-    lead_evs = list(adapters.iter_events_bytes(leading_untimed, agent="claude-code"))
+    lead_evs = list(adapters.iter_events_bytes(leading_untimed, from_format="claude-code"))
     assert lead_evs[0]["event"]["timestamp"] == EPOCH_ISO
     assert lead_evs[1]["event"]["timestamp"] == EPOCH_ISO
     assert lead_evs[-1]["event"]["timestamp"] == "2026-10-30T12:00:00Z"
@@ -564,7 +566,7 @@ def test_deterministic_timestamps_reuse_last_seen_or_epoch() -> None:
             },
         ]
     )
-    cx_evs = list(adapters.iter_events_bytes(cx_log, agent="codex"))
+    cx_evs = list(adapters.iter_events_bytes(cx_log, from_format="codex"))
     assert all(ev["event"]["timestamp"] == "2026-10-30T10:00:00Z" for ev in cx_evs)
 
     # Low-level event helper uses EPOCH_ISO instead of wall-clock when timestamp is empty.
@@ -577,15 +579,15 @@ def test_deterministic_timestamps_reuse_last_seen_or_epoch() -> None:
     assert raw_ev["event"]["timestamp"] == EPOCH_ISO
 
 
-def test_path_stream_and_bytes_api_contracts() -> None:
-    """``str`` is a file path in ``convert``/``iter_events``; raw payloads use ``*_bytes``."""
+def test_path_stream_and_bytes_api_contracts(tmp_path: Path) -> None:
+    """``str`` is a file path in ``load``/``iter_events``; raw payloads use ``*_bytes``."""
     fixture_str = str(FIXTURES / "claude_code/minimal.jsonl")
     codex_raw = (FIXTURES / "codex/minimal.jsonl").read_text(encoding="utf-8")
 
-    # str path works directly across detect_adapter, iter_events, and convert.
+    # str path works directly across detect_adapter, iter_events, load, and convert.
     assert adapters.detect_adapter(fixture_str) == "claude-code"
     assert list(adapters.iter_events(fixture_str))
-    assert isinstance(adapters.convert(fixture_str), AtifTrajectoriesDocument)
+    assert isinstance(adapters.load(fixture_str), AtifTrajectoriesDocument)
 
     # Open binary and text streams work without closing caller's stream.
     raw_bytes = (FIXTURES / "claude_code/minimal.jsonl").read_bytes()
@@ -613,27 +615,27 @@ def test_path_stream_and_bytes_api_contracts() -> None:
 
     assert list(adapters.iter_events(_NonSeekable(raw_bytes)))  # ty: ignore[invalid-argument-type]
 
-    # Raw bytes / Mapping / Sequence are rejected by convert()/iter_events().
-    with pytest.raises(TypeError, match="convert_bytes"):
-        adapters.convert(raw_bytes)  # ty: ignore[invalid-argument-type]
+    # Raw bytes / Mapping / Sequence are rejected by load()/iter_events().
+    with pytest.raises(TypeError, match="load_bytes"):
+        adapters.load(raw_bytes)  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
         adapters.iter_events_bytes({"type": "user"})  # ty: ignore[invalid-argument-type]
 
     # Missing file raises FileNotFoundError eagerly before consuming the iterator.
     with pytest.raises(FileNotFoundError):
-        adapters.iter_events("/nonexistent/path/to/session.jsonl")
+        adapters.iter_events(tmp_path / "nonexistent" / "session.jsonl")
 
     # Cross-adapter mismatch or non-log text raises UnsupportedFormatError.
     with pytest.raises(UnsupportedFormatError):
-        list(adapters.iter_events_bytes("plain prose that is not a log", agent="claude-code"))
+        list(adapters.iter_events_bytes("plain prose that is not a log", from_format="claude-code"))
     with pytest.raises(UnsupportedFormatError):
-        list(adapters.iter_events_bytes(codex_raw, agent="claude-code"))
+        list(adapters.iter_events_bytes(codex_raw, from_format="claude-code"))
     with pytest.raises(UnsupportedFormatError):
-        adapters.convert_bytes(codex_raw, agent="claude-code")
+        adapters.load_bytes(codex_raw, from_format="claude-code")
 
-    # Empty input returns [] cleanly when agent is explicitly provided.
-    assert list(adapters.iter_events_bytes("", agent="claude-code")) == []
-    assert list(adapters.iter_events_bytes(b"   \n", agent="codex")) == []
+    # Empty input returns [] cleanly when format is explicitly provided.
+    assert list(adapters.iter_events_bytes("", from_format="claude-code")) == []
+    assert list(adapters.iter_events_bytes(b"   \n", from_format="codex")) == []
 
 
 def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
@@ -667,22 +669,24 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
     assert refs[0].etag is not None
     assert [r.path for r in adapters.discover_sessions(location=cc_root)] == [parent_log]
 
-    # convert_session & convert_all work directly against SessionStore.
-    doc = adapters.convert_session("claude-code", "sess-1", location=cc_root)
+    # load_session & load_all work directly against SessionStore.
+    doc = adapters.load_session("claude-code", "sess-1", location=cc_root)
     assert doc.trajectories[0].trajectory.agent is not None
     assert doc.trajectories[0].trajectory.agent.name == "claude-code"
-    all_docs = adapters.convert_all("claude-code", location=cc_root)
+    all_docs = adapters.load_all("claude-code", location=cc_root)
     assert len(all_docs) == 1 and all_docs[0][0].session_id == "sess-1"
 
-    # Plugin 1: StreamAdapter + FilesystemSessionStore bridge (no manual walking).
+    # Plugin 1: Colocated Importer + FilesystemSessionMixin (single class, single entry point).
     plugin_root_1 = tmp_path / "plug1"
     plugin_root_1.mkdir()
     p1_log = plugin_root_1 / "run1.jsonl"
     p1_log.write_text('{"plug1": true}\n', encoding="utf-8")
 
-    class _RootsOnlyAdapter:
+    class _RootsOnlyAdapter(adapters.FilesystemSessionMixin):
+        format: ClassVar[str] = "roots-only"
+        default_locations: ClassVar[tuple[str, ...]] = (str(plugin_root_1),)
         info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
-            name="roots-only", label="Roots Only", version="0.4.0"
+            format="roots-only", label="Roots Only", version="0.4.0"
         )
 
         def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
@@ -695,11 +699,18 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
             del stream, options
             return iter(())
 
-    roots_only_store = adapters.FilesystemSessionStore.for_adapter(
-        _RootsOnlyAdapter, default_locations=(str(plugin_root_1),)
-    )
+        def import_stream(
+            self,
+            source: BinaryIO,
+            destination: BinaryIO,
+            *,
+            options: adapters.ConvertOptions | None = None,
+        ) -> adapters.ConvertResult:
+            return adapters.write_event_stream(
+                destination, self.iter_events(source, options=options), options=options
+            )
 
-    # Plugin 2: DB-only / custom SessionStore (registered in atif.session_stores).
+    # Plugin 2: Custom SessionStore + Importer colocated under atif.adapters.
     plugin_root_2 = tmp_path / "plug2"
     plugin_root_2.mkdir()
     p2_log = plugin_root_2 / "trace.customlog"
@@ -724,11 +735,34 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
         def close(self) -> None:
             return None
 
-    class _CustomStore:
-        info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
-            name="custom-disc", label="Custom Discover", version="1.1.0"
-        )
+    class _CustomAdapter:
+        format: ClassVar[str] = "custom-disc"
         default_locations: ClassVar[tuple[str, ...]] = (str(plugin_root_2),)
+        info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
+            format="custom-disc", label="Custom Discover", version="1.1.0"
+        )
+
+        def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
+            return bool(filename and filename.endswith(".customlog")) or sample.startswith(
+                b"CUSTOM_TRACE"
+            )
+
+        def iter_events(
+            self, stream: BinaryIO, *, options: adapters.ConvertOptions | None = None
+        ) -> Iterator[dict[str, Any]]:
+            del stream, options
+            return iter(())
+
+        def import_stream(
+            self,
+            source: BinaryIO,
+            destination: BinaryIO,
+            *,
+            options: adapters.ConvertOptions | None = None,
+        ) -> adapters.ConvertResult:
+            return adapters.write_event_stream(
+                destination, self.iter_events(source, options=options), options=options
+            )
 
         def open(
             self, location: adapters.PathLike | None = None
@@ -745,20 +779,6 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
 
             return _ctx()
 
-    class _CustomAdapter:
-        info: ClassVar[adapters.AdapterInfo] = _CustomStore.info
-
-        def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
-            return bool(filename and filename.endswith(".customlog")) or sample.startswith(
-                b"CUSTOM_TRACE"
-            )
-
-        def iter_events(
-            self, stream: BinaryIO, *, options: adapters.ConvertOptions | None = None
-        ) -> Iterator[dict[str, Any]]:
-            del stream, options
-            return iter(())
-
     class _FakeEP:
         def __init__(self, name: str, value: str, obj: Any, version: str) -> None:
             self.name = name
@@ -773,25 +793,17 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
         _FakeEP("roots-only", "p1:RootsOnly", _RootsOnlyAdapter, "0.4.0"),
         _FakeEP("custom-disc", "p2:CustomAdapter", _CustomAdapter, "1.1.0"),
     )
-    store_eps = (
-        _FakeEP("roots-only", "p1:RootsOnlyStore", roots_only_store, "0.4.0"),
-        _FakeEP("custom-disc", "p2:CustomStore", _CustomStore, "1.1.0"),
-    )
     monkeypatch.setattr(
         metadata,
         "entry_points",
-        lambda *, group="": (
-            adapter_eps
-            if group == adapters.ENTRY_POINT_GROUP
-            else (store_eps if group == adapters.STORE_ENTRY_POINT_GROUP else ())
-        ),
+        lambda *, group="": adapter_eps if group == adapters.ENTRY_POINT_GROUP else (),
     )
-    monkeypatch.setattr(adapters.ClaudeCodeStore, "default_locations", ())
-    monkeypatch.setattr(adapters.CodexStore, "default_locations", ())
-    monkeypatch.setattr(adapters.CursorStore, "default_locations", ())
+    monkeypatch.setattr(adapters.ClaudeCodeAdapter, "default_locations", ())
+    monkeypatch.setattr(adapters.CodexAdapter, "default_locations", ())
+    monkeypatch.setattr(adapters.CursorAdapter, "default_locations", ())
     adapters.reset_registry_cache()
 
-    listed = {a.name: a for a in adapters.list_adapters()}
+    listed = {a.format: a for a in adapters.list_adapters()}
     assert listed["roots-only"].source == "plugin"
     assert isinstance(adapters.get_adapter("roots-only"), _RootsOnlyAdapter)
     assert adapters.get_adapter("roots-only").info.source == "plugin"
@@ -818,19 +830,24 @@ def test_ambiguous_detection_normalization_and_dict_consolidation(
 
     # 1. Ambiguous detection raises AmbiguousAdapterError (subclass of UnsupportedFormatError).
     class _DupClaude:
+        format: ClassVar[str] = "dup-claude"
         info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
-            name="dup-claude", label="Dup", version="0.1.0"
+            format="dup-claude", label="Dup", version="0.1.0"
         )
 
         def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
             del sample, filename
             return True
 
-        def iter_events(
-            self, stream: BinaryIO, *, options: adapters.ConvertOptions | None = None
-        ) -> Iterator[dict[str, Any]]:
-            del stream, options
-            return iter(())
+        def import_stream(
+            self,
+            source: BinaryIO,
+            destination: BinaryIO,
+            *,
+            options: adapters.ConvertOptions | None = None,
+        ) -> adapters.ConvertResult:
+            del source, destination, options
+            return adapters.ConvertResult()
 
     class _FakeEP:
         name = "dup-claude"
@@ -855,18 +872,18 @@ def test_ambiguous_detection_normalization_and_dict_consolidation(
     adapters.reset_registry_cache()
 
     # 2. ConvertOptions(normalize=False), NoopActionNormalizer, and BuiltinActionNormalizer.
-    raw_doc = adapters.convert(fixture, options=adapters.ConvertOptions(normalize=False))
+    raw_doc = adapters.load(fixture, options=adapters.ConvertOptions(normalize=False))
     raw_actions = [a for s in raw_doc.trajectories[0].steps for a in s.actions]
     assert raw_actions and all(a.canonical is None for a in raw_actions)
 
-    noop_doc = adapters.convert(fixture, normalizer=NoopActionNormalizer())
+    noop_doc = adapters.load(fixture, normalizer=NoopActionNormalizer())
     assert all(a.canonical is None for s in noop_doc.trajectories[0].steps for a in s.actions)
 
     re_norm = atif.normalize_document_actions(raw_doc, BuiltinActionNormalizer())
     re_actions = [a for s in re_norm.trajectories[0].steps for a in s.actions]
     assert any(a.canonical is not None for a in re_actions)
 
-    chain_doc = adapters.convert(
+    chain_doc = adapters.load(
         fixture,
         normalizer=ActionNormalizerChain([NoopActionNormalizer(), BuiltinActionNormalizer()]),
     )
@@ -883,36 +900,54 @@ def test_ambiguous_detection_normalization_and_dict_consolidation(
     assert isinstance(doc, AtifTrajectoriesDocument)
     assert doc.meta.extensions == adapters.adapter_meta_extensions("claude-code")
 
-    # 4. convert() return annotation resolves cleanly to AtifTrajectoriesDocument.
-    hints = typing.get_type_hints(
-        adapters.convert,
+    # 4. load() and convert() return annotations resolve cleanly.
+    load_hints = typing.get_type_hints(
+        adapters.load,
         localns={
             "AtifTrajectoriesDocument": AtifTrajectoriesDocument,
             "ActionNormalizer": ActionNormalizer,
         },
     )
-    assert hints["return"] is AtifTrajectoriesDocument
-
-    # 5. get_adapter() gives a targeted hint for store-only plugins without loading them.
-    class _StoreOnlyEp:
-        name = "store-only-db"
-        value = "ext_pkg.store:DbStore"
-        group = adapters.STORE_ENTRY_POINT_GROUP
-        dist = None
-
-        def load(self) -> Any:
-            raise AssertionError("get_adapter() must not load store-only entry point")
-
-    monkeypatch.setattr(
-        metadata,
-        "entry_points",
-        lambda *, group="": (_StoreOnlyEp(),) if group == adapters.STORE_ENTRY_POINT_GROUP else (),
+    assert load_hints["return"] is AtifTrajectoriesDocument
+    convert_hints = typing.get_type_hints(
+        adapters.convert,
+        localns={"ActionNormalizer": ActionNormalizer},
     )
-    adapters.reset_registry_cache()
-    with pytest.raises(UnsupportedFormatError) as store_exc:
-        adapters.get_adapter("store-only-db")
-    assert "SessionStore, not a StreamAdapter" in str(store_exc.value)
-    assert "get_session_store('store-only-db')" in str(store_exc.value)
+    assert convert_hints["return"] is adapters.ConvertResult
+
+    # 5. get_importer() gives a clear capability error for store-only adapters.
+    class _StoreOnlySession:
+        def discover(self) -> list[adapters.SessionRef]:
+            return []
+
+        def iter_events(
+            self, ref: adapters.SessionRef, *, options: adapters.ConvertOptions | None = None
+        ) -> Iterator[dict[str, Any]]:
+            del ref, options
+            return iter(())
+
+        def close(self) -> None:
+            return None
+
+    class _StoreOnlyAdapter:
+        format: ClassVar[str] = "store-only-db"
+
+        def open(
+            self, location: adapters.PathLike | None = None
+        ) -> AbstractContextManager[adapters.StoreSession]:
+            del location
+
+            @contextmanager
+            def _ctx() -> Generator[adapters.StoreSession, None, None]:
+                yield _StoreOnlySession()
+
+            return _ctx()
+
+    reg = adapters.AdapterRegistry()
+    reg.register(_StoreOnlyAdapter())
+    assert isinstance(reg.get_session_store("store-only-db"), adapters.SessionStore)
+    with pytest.raises(UnsupportedFormatError, match="does not implement Importer"):
+        reg.get_importer("store-only-db")
 
     # 6. BuiltinActionNormalizer carries forward existing shell_command cwd/exit_code.
     from atif.v2 import Action, CanonicalAction

@@ -343,7 +343,7 @@ def test_discovery_dedup_normalization_and_no_duplicates(
 
     # Underscore agent name normalizes cleanly for both existing_log_roots and discover_sessions.
     monkeypatch.setattr(
-        adapters.ClaudeCodeStore, "default_locations", (str(tmp_path), str(tmp_path))
+        adapters.ClaudeCodeAdapter, "default_locations", (str(tmp_path), str(tmp_path))
     )
     adapters.reset_registry_cache()
     try:
@@ -394,8 +394,9 @@ def test_plugin_version_isolation_and_hint_immutability(
     original_snapshot = copy.deepcopy(shared_events)
 
     class _InstanceAdapter:
+        format: ClassVar[str] = "inst-agent"
         info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
-            name="inst-agent", label="Inst", version="1.2.3", source="plugin"
+            format="inst-agent", label="Inst", version="1.2.3", source="plugin"
         )
 
         def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
@@ -407,6 +408,17 @@ def test_plugin_version_isolation_and_hint_immutability(
         ) -> Iterator[dict[str, Any]]:
             del stream, options
             return iter(shared_events)
+
+        def import_stream(
+            self,
+            source: BinaryIO,
+            destination: BinaryIO,
+            *,
+            options: adapters.ConvertOptions | None = None,
+        ) -> adapters.ConvertResult:
+            return adapters.write_event_stream(
+                destination, self.iter_events(source, options=options), options=options
+            )
 
     broken_loaded = False
 
@@ -460,7 +472,7 @@ def test_plugin_version_isolation_and_hint_immutability(
         out = list(
             adapters.iter_events_bytes(
                 "payload",
-                agent="inst-agent",
+                from_format="inst-agent",
                 options=adapters.ConvertOptions(model="gemini-4-neon", agent_version="0.9"),
             )
         )
@@ -554,7 +566,7 @@ def test_apply_patch_end_markers_diff_counts_nan_and_chat_empty_output() -> None
     )
     assert isinstance(translate_claude_code(cc_line, bundle=True), AtifTrajectoriesDocument)
     assert isinstance(translate_claude_code(cc_line, bundle=False), TrajectoryWithSteps)
-    assert isinstance(atif.adapters.convert_bytes(cc_line), AtifTrajectoriesDocument)
+    assert isinstance(atif.adapters.load_bytes(cc_line), AtifTrajectoriesDocument)
 
 
 def test_codex_displaced_action_update_does_not_taint_later_turn_and_branch_ts() -> None:

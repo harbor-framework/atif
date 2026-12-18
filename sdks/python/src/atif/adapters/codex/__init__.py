@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenAI Codex CLI harness adapter and session store for ATIF v2.0."""
+"""OpenAI Codex CLI harness adapter (Importer + SessionStore) for ATIF v2.0."""
 
 from __future__ import annotations
 
@@ -20,22 +20,39 @@ from collections.abc import Iterator
 from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
-from atif.adapters.discovery import FilesystemSessionStore
-from atif.adapters.protocol import AdapterInfo, ConvertOptions, StreamAdapter
+from atif.adapters.discovery import FilesystemSessionMixin
+from atif.adapters.formats import ATIF_V2_EVENTS_FORMAT
+from atif.adapters.protocol import (
+    ADAPTER_EXTENSION_NAMESPACE,
+    AdapterInfo,
+    ConvertOptions,
+    ConvertResult,
+    EmitsFormat,
+)
+from atif.adapters.streams import write_event_stream
 
 from .norm import looks_like_codex
 from .translator import translate_codex_to_atif_events
 
 
-class CodexAdapter:
-    """Built-in ATIF v2.0 stream adapter for OpenAI Codex CLI rollout and transcript logs."""
+class CodexAdapter(FilesystemSessionMixin):
+    """Built-in ATIF v2.0 adapter and filesystem session store for OpenAI Codex CLI logs."""
+
+    format: ClassVar[str] = "codex"
+    supported_versions: ClassVar[str | None] = None
+    emits_format: ClassVar[EmitsFormat] = ATIF_V2_EVENTS_FORMAT
+    default_locations: ClassVar[tuple[str, ...]] = ("~/.codex",)
+    subdirs: ClassVar[tuple[str, ...]] = ("sessions",)
+    _fast_iter_events: ClassVar[bool] = True
 
     info: ClassVar[AdapterInfo] = AdapterInfo(
-        name="codex",
+        format="codex",
         label="Codex CLI",
         version=__version__,
         description="OpenAI Codex CLI rollout and transcript logs.",
         source="builtin",
+        emits_format=ATIF_V2_EVENTS_FORMAT,
+        capabilities=("import", "store"),
     )
 
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
@@ -54,14 +71,24 @@ class CodexAdapter:
             filename=opts.filename or "",
         )
 
+    def import_stream(
+        self,
+        source: BinaryIO,
+        destination: BinaryIO,
+        *,
+        options: ConvertOptions | None = None,
+    ) -> ConvertResult:
+        return write_event_stream(
+            destination,
+            self.iter_events(source, options=options),
+            options=options,
+            meta_extensions={
+                ADAPTER_EXTENSION_NAMESPACE: {
+                    "name": self.info.format,
+                    "version": self.info.version,
+                }
+            },
+        )
 
-class CodexStore(FilesystemSessionStore):
-    """Built-in filesystem session store for OpenAI Codex CLI."""
 
-    info: ClassVar[AdapterInfo] = CodexAdapter.info
-    default_locations: ClassVar[tuple[str, ...]] = ("~/.codex",)
-    adapter_cls: ClassVar[type[StreamAdapter]] = CodexAdapter
-    subdirs: ClassVar[tuple[str, ...]] = ("sessions",)
-
-
-__all__ = ["CodexAdapter", "CodexStore"]
+__all__ = ["CodexAdapter"]

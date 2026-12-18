@@ -12,27 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-Python harness adapters and session stores for ATIF v2.0.
+"""Hub-and-spoke harness adapters for ATIF v2.0.
 
-Adapters split cleanly along two zero-dependency protocols:
+Every adapter converts to and/or from **ATIF v2.0** and lives in one colocated class
+implementing whichever capability protocols it supports:
 
-- :class:`StreamAdapter`: detects and streams ATIF v2.0 ``EventRecord`` dictionaries
-  (``.atif-e.jsonl``) from a single binary stream.
-- :class:`SessionStore` / :class:`StoreSession`: discovers :class:`SessionRef` entries
-  and streams sessions from multi-session stores (filesystem directories or databases).
+- :class:`Importer`: converts a native harness binary stream into ATIF v2.0 NDJSON
+  (``atif-e@2.0`` events or ``atif@2.0`` trajectories).
+- :class:`Exporter`: exports an ATIF v2.0 stream into a native harness format.
+- :class:`PathImporter` / :class:`PathExporter`: optional ``Path -> Path`` fast paths for
+  Rust/PyO3 native file I/O or companion-file harnesses.
+- :class:`SessionStore` / :class:`SimpleSessionStore`: discovers local sessions (directories
+  or databases) for :func:`open_store`, :func:`discover_sessions`, and ``atif sync``.
 
-Calling :func:`convert`, :func:`convert_bytes`, :func:`convert_session`, or
-:func:`consolidate_events` delegates consolidation and hydration lazily to
-``atif[pydantic]`` and raises :class:`~atif.errors.MissingExtraError` if absent.
-
-Third-party adapters and stores are discovered via the ``atif.adapters`` and
-``atif.session_stores`` package entry-point groups::
+External packages register a single entry point under ``atif.adapters``::
 
     [project.entry-points."atif.adapters"]
-    my-agent = "my_pkg.atif_adapter:MyAdapter"
+    my-agent = "my_pkg.adapter:MyAgentAdapter"
 
-    [project.entry-points."atif.session_stores"]
-    my-agent = "my_pkg.atif_adapter:MyStore"
+Unregistered local/private adapter instances can also be passed directly to ``from_format=``,
+``to_format=``, or :func:`open_store`, or registered on an isolated :class:`AdapterRegistry`.
 """
 
 from __future__ import annotations
@@ -40,106 +39,173 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from atif.adapters._common.events import consolidate_events
 from atif.adapters.discovery import (
-    FilesystemSessionStore,
+    FilesystemSessionMixin,
+    OpenedStore,
     dedup_roots,
     existing_locations,
     is_dir_no_symlink,
     make_file_session_ref,
+    open_store_session,
     walk_session_files,
+)
+from atif.adapters.formats import (
+    ATIF_V1_FORMAT,
+    ATIF_V2_EVENTS_FORMAT,
+    ATIF_V2_FORMAT,
+    FormatSpec,
+    ParsedVersion,
+    canonicalize_atif_spec,
+    normalize_format_name,
+    parse_format_spec,
+    parse_version,
+    validate_version_specifier,
+    version_matches,
 )
 from atif.adapters.protocol import (
     ADAPTER_EXTENSION_NAMESPACE,
     ENTRY_POINT_GROUP,
-    STORE_ENTRY_POINT_GROUP,
+    AcceptsFormat,
+    Adapter,
+    AdapterCapability,
     AdapterInfo,
     AdapterSource,
     BytesSource,
     ConvertOptions,
+    ConvertResult,
+    Detectable,
+    EmitsFormat,
+    EventIteratorAdapter,
+    Exporter,
+    Finding,
+    Importer,
+    PathExporter,
+    PathImporter,
     PathLike,
     SessionRef,
     SessionStore,
+    Severity,
+    SimpleSessionStore,
     StoreSession,
-    StreamAdapter,
     StreamSource,
+    adapter_accepts_format,
+    adapter_capabilities,
+    adapter_default_locations,
+    adapter_emits_format,
+    adapter_export_versions,
+    adapter_supported_versions,
+    get_adapter_info,
     has_step_or_action_events,
     normalize_agent_name,
 )
 from atif.adapters.registry import (
+    AdapterRegistry,
     adapter_meta_extensions,
-    consolidate_events,
     convert,
-    convert_all,
-    convert_bytes,
-    convert_session,
+    convert_stream,
     detect_adapter,
     detect_adapter_bytes,
     discover_sessions,
+    dump,
+    dump_bytes,
     existing_log_roots,
     find_session_store,
     get_adapter,
+    get_exporter,
+    get_importer,
     get_session_store,
     iter_events,
     iter_events_bytes,
     list_adapters,
     list_stores,
+    load,
+    load_all,
+    load_bytes,
+    load_session,
+    open_store,
     reset_registry_cache,
 )
+from atif.adapters.streams import build_events_meta, write_event_stream
 from atif.errors import AmbiguousAdapterError
 
 if TYPE_CHECKING:
-    from .claude_code import ClaudeCodeAdapter, ClaudeCodeStore
-    from .codex import CodexAdapter, CodexStore
-    from .cursor import CursorAdapter, CursorStore
+    from .claude_code import ClaudeCodeAdapter
+    from .codex import CodexAdapter
+    from .cursor import CursorAdapter
     from .otel import OtelAdapter
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
-    "ClaudeCodeStore": ("claude_code", "ClaudeCodeStore"),
     "CodexAdapter": ("codex", "CodexAdapter"),
-    "CodexStore": ("codex", "CodexStore"),
     "CursorAdapter": ("cursor", "CursorAdapter"),
-    "CursorStore": ("cursor", "CursorStore"),
     "OtelAdapter": ("otel", "OtelAdapter"),
 }
 
 __all__ = [
     "ADAPTER_EXTENSION_NAMESPACE",
+    "ATIF_V1_FORMAT",
+    "ATIF_V2_EVENTS_FORMAT",
+    "ATIF_V2_FORMAT",
     "ENTRY_POINT_GROUP",
-    "STORE_ENTRY_POINT_GROUP",
+    "AcceptsFormat",
+    "Adapter",
+    "AdapterCapability",
     "AdapterInfo",
+    "AdapterRegistry",
     "AdapterSource",
     "AmbiguousAdapterError",
     "BytesSource",
     "ClaudeCodeAdapter",
-    "ClaudeCodeStore",
     "CodexAdapter",
-    "CodexStore",
     "ConvertOptions",
+    "ConvertResult",
     "CursorAdapter",
-    "CursorStore",
-    "FilesystemSessionStore",
+    "Detectable",
+    "EmitsFormat",
+    "EventIteratorAdapter",
+    "Exporter",
+    "FilesystemSessionMixin",
+    "Finding",
+    "FormatSpec",
+    "Importer",
+    "OpenedStore",
     "OtelAdapter",
+    "ParsedVersion",
+    "PathExporter",
+    "PathImporter",
     "PathLike",
     "SessionRef",
     "SessionStore",
+    "Severity",
+    "SimpleSessionStore",
     "StoreSession",
-    "StreamAdapter",
     "StreamSource",
+    "adapter_accepts_format",
+    "adapter_capabilities",
+    "adapter_default_locations",
+    "adapter_emits_format",
+    "adapter_export_versions",
     "adapter_meta_extensions",
+    "adapter_supported_versions",
+    "build_events_meta",
+    "canonicalize_atif_spec",
     "consolidate_events",
     "convert",
-    "convert_all",
-    "convert_bytes",
-    "convert_session",
+    "convert_stream",
     "dedup_roots",
     "detect_adapter",
     "detect_adapter_bytes",
     "discover_sessions",
+    "dump",
+    "dump_bytes",
     "existing_locations",
     "existing_log_roots",
     "find_session_store",
     "get_adapter",
+    "get_adapter_info",
+    "get_exporter",
+    "get_importer",
     "get_session_store",
     "has_step_or_action_events",
     "is_dir_no_symlink",
@@ -147,10 +213,22 @@ __all__ = [
     "iter_events_bytes",
     "list_adapters",
     "list_stores",
+    "load",
+    "load_all",
+    "load_bytes",
+    "load_session",
     "make_file_session_ref",
     "normalize_agent_name",
+    "normalize_format_name",
+    "open_store",
+    "open_store_session",
+    "parse_format_spec",
+    "parse_version",
     "reset_registry_cache",
+    "validate_version_specifier",
+    "version_matches",
     "walk_session_files",
+    "write_event_stream",
 ]
 
 
