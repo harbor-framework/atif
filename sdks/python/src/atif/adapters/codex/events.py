@@ -126,7 +126,7 @@ def build_codex_trajectory_patch(
     system_instructions = str(ex.get("system_instructions") or "")
     tools = ex.get("tools")
     sandbox = ex.get("sandbox")
-    agent: dict[str, Any] = {"name": "codex-cli"}
+    agent: dict[str, Any] = {"name": "codex"}
     if cli_version:
         agent["version"] = cli_version
     if model or reasoning_effort:
