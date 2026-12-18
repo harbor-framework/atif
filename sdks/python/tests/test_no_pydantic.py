@@ -783,7 +783,7 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
     assert {a.name for a in atif.adapters.list_adapters()} >= {
         "claude-code",
         "codex",
-        "cursor",
+        "cursor-cli",
         "otel",
     }
 

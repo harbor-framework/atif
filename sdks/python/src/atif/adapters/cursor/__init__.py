@@ -38,7 +38,7 @@ from .translator import translate_cursor_to_atif_events
 class CursorAdapter(FilesystemSessionMixin):
     """Built-in ATIF v2.0 adapter and filesystem session store for Cursor JSONL logs."""
 
-    format: ClassVar[str] = "cursor"
+    format: ClassVar[str] = "cursor-cli"
     supported_versions: ClassVar[str | None] = None
     emits_format: ClassVar[EmitsFormat] = ATIF_V2_EVENTS_FORMAT
     default_locations: ClassVar[tuple[str, ...]] = ("~/.cursor",)
@@ -46,7 +46,7 @@ class CursorAdapter(FilesystemSessionMixin):
     _fast_iter_events: ClassVar[bool] = True
 
     info: ClassVar[AdapterInfo] = AdapterInfo(
-        format="cursor",
+        format="cursor-cli",
         label="Cursor",
         version=__version__,
         description="Cursor agent transcript JSONL logs.",

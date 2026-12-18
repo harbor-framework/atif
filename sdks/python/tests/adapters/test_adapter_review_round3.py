@@ -111,7 +111,7 @@ def test_cursor_large_prefix_detection_and_session_id_stem_precedence() -> None:
     )
     sample_arr = big_arr[:32768]
     assert looks_like_cursor(sample_arr) is True
-    assert detect_adapter_bytes(sample_arr.encode("utf-8"), filename="t.json") == "cursor"
+    assert detect_adapter_bytes(sample_arr.encode("utf-8"), filename="t.json") == "cursor-cli"
 
     big_obj = json.dumps(
         {

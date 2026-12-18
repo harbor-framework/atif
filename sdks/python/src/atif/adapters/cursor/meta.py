@@ -162,7 +162,7 @@ def ensure_cursor_header(translator: Any, ts: str) -> None:
             if translator._cwd is not None and not hdr_traj.get("environments"):
                 hdr_traj["environments"] = [{"cwd": translator._cwd}]
         return
-    agent_obj: dict[str, Any] = {"name": "cursor"}
+    agent_obj: dict[str, Any] = {"name": "cursor-cli"}
     if translator._model:
         agent_obj["model"] = {"name": translator._model}
     if translator._tools:
@@ -254,7 +254,7 @@ def handle_cursor_meta_or_control(translator: Any, obj: Mapping[str, Any], ts: s
             translator._tools = parsed
             if translator._header_idx is not None:
                 translator._push(
-                    "cur-tools", ts, trajectory={"agent": {"name": "cursor", "tools": parsed}}
+                    "cur-tools", ts, trajectory={"agent": {"name": "cursor-cli", "tools": parsed}}
                 )
         return True
     if tp == "session" and str(obj.get("agent") or "").lower() == "cursor":

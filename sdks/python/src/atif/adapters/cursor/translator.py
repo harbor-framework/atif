@@ -279,7 +279,7 @@ class CursorTranslator:
                 step_patch["start_time"] = eff_ts
                 step_patch["end_time"] = eff_ts
             else:
-                step_patch["agent_name"] = "cursor"
+                step_patch["agent_name"] = "cursor-cli"
             self._push("cur-a", ts, step=step_patch)
             return
         self._ensure_header(ts)

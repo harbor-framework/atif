@@ -150,7 +150,7 @@ def test_cursor_translation_tools_reasoning_errors_backfill_and_validation() -> 
     tws = doc.trajectories[0]
     assert tws.trajectory_id == "cur-sess-1"
     assert tws.trajectory.agent is not None
-    assert tws.trajectory.agent.name == "cursor"
+    assert tws.trajectory.agent.name == "cursor-cli"
     assert tws.trajectory.agent.model is not None
     assert tws.trajectory.agent.model.name == "claude-sonnet-4-6"
 
@@ -200,21 +200,23 @@ def test_cursor_discovery_and_adapter_detection(tmp_path: Path) -> None:
     (direct_dir / "empty.jsonl").write_bytes(b"")
     (direct_dir / "link.jsonl").symlink_to(direct_path)
 
-    discovered = adapters.discover_sessions("cursor", roots=(tmp_path,))
+    discovered = adapters.discover_sessions("cursor-cli", roots=(tmp_path,))
     paths = {s.path for s in discovered}
     assert paths == {transcript_path, direct_path}
-    assert all(s.agent == "cursor" for s in discovered)
+    assert all(s.agent == "cursor-cli" for s in discovered)
 
     # Flat root fallback when neither projects/ nor agent-transcripts/ exists.
     flat_root = tmp_path / "flat"
     flat_root.mkdir()
     flat_path = flat_root / "solo.jsonl"
     flat_path.write_bytes(raw_bytes)
-    assert [s.path for s in adapters.discover_sessions("cursor", roots=(flat_root,))] == [flat_path]
+    assert [s.path for s in adapters.discover_sessions("cursor-cli", roots=(flat_root,))] == [
+        flat_path
+    ]
 
     # Auto-detection and conversion via public registry API.
-    assert adapters.detect_adapter(transcript_path) == "cursor"
-    assert adapters.detect_adapter_bytes(raw_bytes, filename=str(transcript_path)) == "cursor"
+    assert adapters.detect_adapter(transcript_path) == "cursor-cli"
+    assert adapters.detect_adapter_bytes(raw_bytes, filename=str(transcript_path)) == "cursor-cli"
     events = list(adapters.iter_events(transcript_path))
     assert len(events) >= 3
     for ev in events:
