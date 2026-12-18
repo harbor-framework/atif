@@ -12,7 +12,7 @@ When converting between two non-ATIF formats (`A -> B`), the SDK routes automati
 
 Each harness lives in **one colocated class** implementing whichever `@runtime_checkable` protocols it supports (pure structural typing — no base class required):
 
-- **`Importer`**: reads a native binary stream and writes ATIF v2.0 NDJSON (`import_stream(source: BinaryIO, destination: BinaryIO, *, options=None) -> ConvertResult`). Declares optional PEP 440 `supported_versions` (e.g. `">=0.177.1,<0.180.0"`) and `emits_format` (`"atif-e@2.0"` by default, auto-consolidated by core when callers ask for `"atif@2.0"`).
+- **`Importer`**: reads a **finite** native binary stream and writes ATIF v2.0 NDJSON (`import_stream(source: BinaryIO, destination: BinaryIO, *, options=None) -> ConvertResult`), avoiding temporary files for stdin, pipes, and bounded HTTP payloads. Declares optional PEP 440 `supported_versions` (e.g. `">=0.177.1,<0.180.0"`) and `emits_format` (`"atif-e@2.0"` by default, auto-consolidated by core when callers ask for `"atif@2.0"`). For unbounded live telemetry such as split, out-of-order OTLP `/v1/traces` + `/v1/logs` HTTP batches, use `atif.adapters.otel` (`OtlpBuffer` or staged helpers) rather than `convert_stream()`.
 - **`Exporter`**: exports an ATIF v2.0 stream into concrete native wire version(s) declared in `export_versions` (`export_stream(source: BinaryIO, destination: BinaryIO, *, target_version=None, options=None) -> ConvertResult`).
 - **`PathImporter` / `PathExporter`** *(optional)*: `Path -> Path` fast paths for Rust/PyO3 native file I/O or companion-file harnesses.
 - **`SessionStore` / `SimpleSessionStore`** *(optional)*: discovers local sessions for `open_store()`, `discover_sessions()`, `atif sessions`, `--latest` / `--session ID`, and `atif sync`. File-per-session harnesses can mix in `FilesystemSessionMixin` or implement a lightweight `discover(root=None) -> Iterator[SessionRef]` method; database-backed harnesses implement `open(location) -> ContextManager[StoreSession]`.
@@ -28,6 +28,24 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `codex` | Codex CLI | `import`, `store` | `~/.codex` |
 | `cursor` | Cursor | `import`, `store` | `~/.cursor` |
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
+
+<Note>
+  **Live OTLP HTTP receivers & durable staging:** `OtelAdapter` targets finite exported OTLP files and payloads. For live HTTP ingestion of split, out-of-order `/v1/traces` and `/v1/logs` batches, import from `atif.adapters.otel`: `OtlpBuffer`, `OtlpLimits`, and `OtlpLimitError` (for example, to map oversized requests to HTTP `413`), or the staged `extract_otel_span_records`, `extract_otel_log_records`, and `reconstruct_otlp_requests_from_staged` helpers for durable cross-request correlation.
+</Note>
+
+### Which Function Should I Call?
+
+Default consolidated conversions (`to_format="atif@2.0"`), typed loading (`load()` / `load_bytes()`), and exporting (`dump()` / `dump_bytes()`) require **`atif[pydantic]`**; raw event conversion (`to_format="atif-e@2.0"`) and `iter_events()` / `iter_events_bytes()` are **zero-dependency**.
+
+| Function | Use when you want to... | Requires `atif[pydantic]`? |
+| :--- | :--- | :--- |
+| `adapters.convert(src, dst, ...)` | Convert a file or directory atomically between any two formats via ATIF v2.0 | Yes for `atif@2.0` (default) & cross-harness; **No** for `to_format="atif-e@2.0"` |
+| `adapters.convert_stream(src, dst, ...)` | Convert a finite `BinaryIO` stream (stdin/stdout, pipes, bounded HTTP bodies) | Yes for `atif@2.0` (default); **No** for `to_format="atif-e@2.0"` |
+| `adapters.load(src)` / `load_bytes(raw)` | Parse any format into a typed `AtifTrajectoriesDocument` in memory | Yes |
+| `adapters.dump(doc, dst)` / `dump_bytes(doc)` | Export a typed `AtifTrajectoriesDocument` to ATIF v2.0, v1.x, or a native `Exporter` | Yes |
+| `adapters.iter_events(src)` / `iter_events_bytes(raw)` | Stream raw ATIF v2.0 `EventRecord` dicts with minimal memory | **No** (zero-dependency) |
+| `adapters.open_store(fmt)` | Discover and convert/load sessions from a harness `SessionStore` | Only for `store.load()` / `to_format="atif@2.0"` |
+| `atif.adapters.otel.OtlpBuffer` & staged helpers | Ingest live, split, out-of-order OTLP `/v1/traces` + `/v1/logs` HTTP batches | **No** (zero-dependency) |
 
 Top-level helpers in `atif.adapters` match `atif.load` / `atif.dump` and support file-to-file, stream-to-stream, typed SDK objects, and session stores:
 
@@ -67,7 +85,7 @@ events = list(adapters.iter_events_bytes(raw_bytes, from_format="claude-code"))
 
 You do not need to add your harness to `harbor-framework/atif`. Put all capabilities on one class and register a single entry point under `atif.adapters`. Both `atif.adapters` and the `atif` CLI discover it automatically once your package is installed.
 
-Listing adapters (`list_adapters()`) reads entry-point metadata without calling `ep.load()`, so broken or heavy third-party plugins are never imported just to list what is installed. Entry-point keys must be clean PyPA identifiers (no `@` or `*`); format and version matching reads `format`, `supported_versions`, and `export_versions` on the adapter itself.
+Listing adapters (`list_adapters()`) and stores (`list_stores()`) reads entry-point metadata without calling `ep.load()` by default (pass `load=True` to load installed plugins), so heavy or broken third-party plugins are not imported just to list what is installed. Note that version matching (`get_adapter()`, `get_importer()`, `get_exporter()`) and content detection (`detect()`, `detect_source()`) do call `ep.load()` on matching or candidate plugins because `supported_versions` and `detect()` live on the adapter class rather than entry-point metadata; broken plugins emit a `RuntimeWarning` and are skipped during broad scans while still raising when named explicitly. PyPA recommends conservative entry-point names (avoiding `@` or `*`) for packaging tooling compatibility; format and version matching reads `format`, `supported_versions`, and `export_versions` on the adapter itself.
 
 ### Full Colocated Adapter (Import + Export + Session Discovery)
 
@@ -140,7 +158,7 @@ class AcmeAdapter:
                         "step": {
                             "source": row["role"],
                             "content": [{"text": row["text"]}],
-                            # Stash harness-only fields for lossless A -> ATIF v2.0 -> A round-trips
+                            # Stash harness-only fields in a namespaced extension for richer round-trips
                             "extensions": {"com.acme.agent": {"internal_tag": row.get("tag")}},
                         },
                     },
@@ -217,7 +235,9 @@ with open_store(local, location="./acme-sessions") as store:
     for ref in store.discover():
         doc = store.load(ref)
 
-# Or register dynamically in an isolated registry (great for apps and tests)
+# Or register dynamically in an isolated registry (great for apps and tests).
+# Note: AdapterRegistry.default() returns a *fresh* copy and does not mutate
+# the module-level singleton used by top-level adapters.convert().
 reg = AdapterRegistry.default()
 reg.register(local)
 res = reg.convert("claude.jsonl", "out.acme.jsonl", from_format="claude-code", to_format="acme@1.4")
@@ -229,7 +249,7 @@ Compiled Rust/PyO3 wheels implement the exact same `Importer` / `Exporter` proto
 
 ### Version-Split Plugins
 
-If a harness undergoes breaking wire-format changes across versions, publish separate adapter classes that declare the same `format` with non-overlapping PEP 440 `supported_versions` ranges under distinct entry-point keys (`codex-v0`, `codex-v1`). Callers pin `--from codex@0.178.0` or `from_format="codex@0.178.0"` and the registry selects the most specific matching adapter.
+If a harness undergoes breaking wire-format changes across versions, publish separate adapter classes that declare the same `format` with non-overlapping PEP 440 `supported_versions` ranges under distinct entry-point keys (`codex-v0`, `codex-v1`). Callers pin `--from codex@0.178.0` or `from_format="codex@0.178.0"` and the registry selects the most specific matching adapter. When `@version` is omitted, the registry selects an unbounded default if one exists, or otherwise automatically picks the highest version range (raising `AmbiguousAdapterError` only on an exact tie).
 
 ## Action Normalization
 
@@ -237,7 +257,7 @@ Adapters share the zero-dependency cross-harness canonical action rule table exp
 
 - **Default (`ConvertOptions(normalize=True)`):** adapters emit populated `action.canonical` payloads even in zero-dependency `iter_events()` / `convert(..., to_format="atif-e@2.0")` calls.
 - **Opt out (`ConvertOptions(normalize=False)`):** leaves `action.canonical` unset so you can inspect raw tool calls or normalize later with `atif.normalize_document_actions(doc, atif.BuiltinActionNormalizer())`.
-- **Custom override (`normalizer=`):** pass any `atif.ActionNormalizer` (such as `atif.NoopActionNormalizer()` or an `ActionNormalizerChain`) to `load()`, `load_bytes()`, `convert()`, or `convert_stream()`.
+- **Custom override (`normalizer=`):** pass any `atif.ActionNormalizer` (such as `atif.NoopActionNormalizer()` or an `ActionNormalizerChain`) to `load()`, `load_bytes()`, `convert()`, or `convert_stream()`. `normalizer=` runs on consolidated `atif@2.0` paths (including `atif@2.0 -> native` exports, where it bypasses raw stream/path fast paths so the exporter receives normalized actions) and raises `ValueError` if combined with `to_format="atif-e@2.0"` (use `ConvertOptions(normalize=False)` on raw event streams instead).
 
 ## Required ATIF v2.0 Invariants
 
@@ -252,7 +272,7 @@ Adapters share the zero-dependency cross-harness canonical action rule table exp
 - **Keep late `metrics` and `stop_reason` patches minimal (R9):** Emit a step patch containing **only** `"source": "agent"` plus `"metrics"` and/or `"stop_reason"` so consolidation attaches it to the preceding agent step.
 - **Pair tool outputs to the original `action_id`:** Reuse the same `action_id` on the invocation and completion patch, preserving failures with `"errored": true` and `"error": {"message": "..."}`.
 - **Match canonical action schemas strictly:** Every `Action.canonical` variant is checked against `spec/v2.0/schema/canonical-actions.schema.json`.
-- **Namespace custom extensions:** Use reverse-DNS keys (such as `"com.acme.agent"`) inside `trajectory.extensions`, `step.extensions`, or `action.extensions` for lossless round-tripping.
+- **Namespace custom extensions and document export fidelity:** Use reverse-DNS keys (such as `"com.acme.agent"`) inside `trajectory.extensions`, `step.extensions`, or `action.extensions` to preserve harness-specific metadata across ATIF v2.0. Because consolidation can merge streaming deltas, fold intermediate updates, and normalize event boundaries, exporters should document their fidelity tier — **`byte-exact`** (rare; preserves wire framing), **`semantic`** (resumable/equivalent turns and tool calls via extensions), or **`best-effort`** (drops unsupported fields with structured `Finding` warnings) — rather than assuming universal lossless round-tripping.
 
 ## Test and Validate
 
