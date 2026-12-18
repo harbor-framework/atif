@@ -254,7 +254,7 @@ class _EventStreamBuilder:
             self.last_ts = norm
             self.max_ts = _clamp_end_time(self.max_ts, norm) if self.max_ts else norm
             return norm
-        return self.last_ts or self.first_ts or ""
+        return self.max_ts or self.last_ts or self.first_ts or ""
 
     def _backfill_empty_ts(self, fill_ts: str) -> None:
         for rec in self.empty_ts_events:
@@ -274,7 +274,7 @@ class _EventStreamBuilder:
         self.empty_ts_events.clear()
 
     def emit(self, prefix: str, ts: str, **payload: Any) -> dict[str, Any]:
-        eff_ts = ts or self.last_ts or self.first_ts
+        eff_ts = ts or self.max_ts or self.last_ts or self.first_ts
         rec = make_atif_event(
             session_id=self.session_id,
             trajectory_id=self.trajectory_id,
@@ -697,7 +697,10 @@ def _translate_legacy_session(
                     or tc.get("result") is not None
                 ):
                     tc_ts = builder.observe_ts(tc.get("timestamp")) or ts
-                    end_ts = _clamp_end_time(ts, tc_ts)
+                    if not act_decl.get("start_time") and (ts or builder.first_ts):
+                        act_decl["start_time"] = ts or builder.first_ts
+                    start_ts = str(act_decl.get("start_time") or ts or builder.first_ts or "")
+                    end_ts = _clamp_end_time(start_ts, tc_ts)
                     patch: dict[str, Any] = {"action_id": action_id, "errored": errored}
                     if out_parts:
                         patch["output"] = out_parts
@@ -736,11 +739,12 @@ def _translate_legacy_session(
             agent_step["actions"] = actions
         if metrics:
             agent_step["metrics"] = metrics
-        builder.emit("agy-agent", ts, step=agent_step)
+        step_ts = ts or builder.first_ts
+        builder.emit("agy-agent", step_ts, step=agent_step)
 
         for comp_ts, patch in completion_patches:
             builder.emit("agy-tool", comp_ts, action=patch)
-        last_step_errored = False
+        last_step_errored = any(bool(patch.get("errored")) for _, patch in completion_patches)
 
     return builder.finalize(status="failed" if last_step_errored else "completed")
 

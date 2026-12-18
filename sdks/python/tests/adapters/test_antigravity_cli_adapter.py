@@ -705,6 +705,14 @@ def test_backfilled_action_start_time_clamps_earlier_header_timestamps(tmp_path:
                 "Created At: 2026-10-30T10:00:01Z\nCompleted At: 2026-10-30T10:00:02Z\nhi\n"
             ),
         },
+        # Untimestamped follow-up step must not move backward to the clamped earlier header.
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Done.",
+        },
     )
     doc = adapters.load_bytes(raw, from_format="antigravity-cli")
     _assert_valid_doc(tmp_path, doc, "backfilled_clamp")
@@ -712,6 +720,57 @@ def test_backfilled_action_start_time_clamps_earlier_header_timestamps(tmp_path:
     assert act.start_time == "2026-10-30T10:00:10Z"
     assert act.end_time == "2026-10-30T10:00:10Z"
     assert act.output_text == "hi"
+    assert doc.trajectories[0].steps[2].start_time == "2026-10-30T10:00:10Z"
+
+
+def test_legacy_terminal_tool_failure_marks_trajectory_failed(tmp_path: Path) -> None:
+    """A legacy session ending in a failed tool call produces trajectory status 'failed'."""
+    failed_legacy = json.dumps(
+        {
+            "sessionId": "legacy-fail-1",
+            "messages": [
+                {"id": "u1", "type": "user", "timestamp": "2026-10-30T09:00:00Z", "content": "run"},
+                {
+                    "id": "g1",
+                    "type": "gemini",
+                    "timestamp": "2026-10-30T09:00:01Z",
+                    "model": "gemini-4-neon",
+                    "toolCalls": [
+                        {
+                            "id": "tc1",
+                            "name": "run_shell_command",
+                            "args": {"command": "false"},
+                            "status": "error",
+                            "timestamp": "2026-10-30T09:00:02Z",
+                            "result": [
+                                {"functionResponse": {"response": {"error": "exit status 1"}}}
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    doc = adapters.load_bytes(failed_legacy, from_format="antigravity-cli")
+    _assert_valid_doc(tmp_path, doc, "legacy_fail")
+    traj = doc.trajectories[0]
+    assert traj.trajectory.status == "failed"
+    assert traj.steps[1].actions[0].errored is True
+
+    # A subsequent recovery message resets trajectory status to completed.
+    recovered = json.loads(failed_legacy)
+    recovered["messages"].append(
+        {
+            "id": "g2",
+            "type": "gemini",
+            "timestamp": "2026-10-30T09:00:03Z",
+            "model": "gemini-4-neon",
+            "content": "Recovered after command failure.",
+        }
+    )
+    rec_doc = adapters.load_bytes(json.dumps(recovered), from_format="antigravity-cli")
+    _assert_valid_doc(tmp_path, rec_doc, "legacy_recovered")
+    assert rec_doc.trajectories[0].trajectory.status == "completed"
 
 
 def test_parser_helpers() -> None:
