@@ -43,21 +43,22 @@ See [`sdks/python/README.md`](https://github.com/harbor-framework/atif/blob/main
 
 ### The `atif` CLI
 
-Single-output commands (`convert`, `migrate`, `consolidate`) follow a Unix filter contract: accept `-` for stdin, write to stdout by default (or `-o FILE`), and send diagnostics to stderr. Exit codes are `0` (success), `1` (findings, data/write error, or missing extra), and `2` (usage error or missing/unreadable input).
+Single-output commands (`convert`, `migrate`, `consolidate`) follow a Unix filter contract: accept `-` for stdin, write to stdout by default (or `-o FILE`), and send diagnostics and `ConvertResult` findings to stderr. Exit codes are `0` (success), `1` (validation/diff/conversion error findings, data/write error, or missing extra), and `2` (usage error or missing/unreadable input).
 
 ```bash
-atif agents                                          # supported adapters and their log roots
-atif sessions claude-code                            # recent native sessions (prints session IDs)
-atif convert session.jsonl -o session.atif.jsonl     # harness auto-detected; omit -o for stdout
-atif convert --agent codex --latest                  # newest local Codex session -> stdout
-atif convert --agent claude-code --session <id>      # pull one session by ID from a SessionStore
+atif agents                                                           # supported adapters and capabilities
+atif sessions --from claude-code                                      # recent native sessions (prints session IDs)
+atif convert session.jsonl --from claude-code -o session.atif.jsonl   # omit -o for stdout; --to defaults to atif@2.0
+atif convert --from codex --latest                                    # newest local Codex session -> stdout
+atif convert --from claude-code --session <id>                        # pull one session by ID from a SessionStore
 atif convert otlp-export.jsonl -o run.atif.jsonl --events-out run.atif-e.jsonl
-atif convert session.jsonl --format events | atif consolidate - | atif validate -
-atif sync --agent claude-code --out ./atif-out       # sync all sessions from a SessionStore
-atif migrate trajectory.json --to v2 -o run.atif.jsonl  # ATIF v1 in, v2 out
-atif migrate run.atif.jsonl --to v1                  # ATIF v2 in, v1 out -> stdout
-atif validate --strict ./atif-out                    # files, dirs, or '-'; --json for CI envelope
-atif inspect run.atif.jsonl                          # file or '-'; agent, model, steps, tokens
+atif convert session.jsonl --from claude-code --to atif-e@2.0 | atif consolidate - | atif validate -
+atif convert run.atif.jsonl --from atif@2.0 --to claude-code@2.1.34 -o session.jsonl  # reverse export
+atif sync --from claude-code --out ./atif-out                         # sync all sessions from a SessionStore
+atif migrate trajectory.json --to v2 -o run.atif.jsonl                # ATIF v1 in, v2 out
+atif migrate run.atif.jsonl --to v1                                   # ATIF v2 in, v1 out -> stdout
+atif validate --strict ./atif-out                                     # files, dirs, or '-'; --json for CI envelope
+atif inspect run.atif.jsonl                                           # file or '-'; agent, model, steps, tokens
 ```
 
 ### Local Development Commands
