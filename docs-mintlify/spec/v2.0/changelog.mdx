@@ -52,8 +52,8 @@ ATIF v2.0 is a major architectural upgrade addressing streaming runtime capture,
 - Expanded `Agent` into **`AgentMetadata`** with `role`, `identifier` (`ArdUrn`), structured `ModelMetadata` (`provider`, `reasoning_effort` vs numeric `reasoning_budget`, `context_window_tokens`, `parameters`), `system_instructions`, `skills`, `mcp_servers`, `subagents`, and MCP-aligned **`tools: ToolDefinition[]`** (replacing OpenAI-wrapped `tool_definitions`).
 - Added **`Trajectory.environments: EnvironmentDefinition[]`** capturing `name`, `os`, `os_version`, `arch`, `cwd`, `shell`, `sandbox`, and `vcs` state for single- and multi-environment agent runs.
 
-### 6. Uniform Inline Truncation (`truncated_fields`) & Content-Addressed Blobs
-- Added local **`truncated_fields`** (`original_bytes`, `strategy`, optional `blob: BlobReference`) across `AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, and `Trajectory` so inline previews stay bounded (16 KiB default) while full payloads offload cleanly to content-addressed `urn:sha256:<64-hex>` blobs or `.atif.tar.zst` archives.
+### 6. Uniform Field Modifications (`modified_fields`) & Content-Addressed Blobs
+- Added local **`modified_fields`** (`FieldModification` combining optional `truncation: TruncationInfo`, `redactions: RedactionInfo[]`, and `extensions`) across `AgentMetadata`, `SubagentDefinition`, `ContentPart`, `Action`, `Step`, and `Trajectory` so inline previews stay bounded (16 KiB default), redactions are recorded explicitly, and full post-redaction payloads offload cleanly to content-addressed `urn:sha256:<64-hex>` blobs or `.atif.tar.zst` archives.
 - Unified `ImageSource` and `AudioSource` into **`MediaSource`** (`BlobReference` + optional `duration_sec`), renaming `path` to RFC 3986 `uri` and accepting any IANA `media_type`.
 
 ### 7. Expanded Inclusive Metrics & Namespaced Extensions

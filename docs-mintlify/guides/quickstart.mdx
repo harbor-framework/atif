@@ -15,7 +15,7 @@ Line 1 of every ATIF v2.0 file is a `type: "meta"` header that declares `schema_
 | **`trajectories`** | `.atif.jsonl`<br />`.atif.tar.zst` | `"session"`, `"trajectory"`, `"step"`, `"extension"` | Evaluation, visualization, warehouse ingestion, SFT/RL datasets, and portable sharing. Every trajectory has contiguous `step_id`s (`1..N`), colocated `Action` inputs/outputs, and an optional line-1 `meta.manifest` directory preview. |
 
 <Tip>
-  **Portable Blob Archives:** When offloading large tool outputs, diffs, or media assets into a single portable file, package `atif.jsonl` as the **first entry** of a Zstandard-compressed tar archive (`.atif.tar.zst`) alongside `blobs/sha256/<first-2-hex>/<64-hex>`. See [Truncation, Blobs, and Archive Packaging](/spec/v2.0#truncation-blobs-and-archive-packaging).
+  **Portable Blob Archives:** When offloading large tool outputs, diffs, or media assets into a single portable file, package `atif.jsonl` as the **first entry** of a Zstandard-compressed tar archive (`.atif.tar.zst`) alongside `blobs/sha256/<first-2-hex>/<64-hex>`. See [Field Modifications, Blobs, and Archive Packaging](/spec/v2.0#field-modifications-blobs-and-archive-packaging).
 </Tip>
 
 ---
@@ -214,7 +214,7 @@ ATIF v2.0 ships official **JSON Schema Draft 2020-12** definitions that validate
 
 - [`/schema/v2.0/atif-record.schema.json`](/schema/v2.0/atif-record.schema.json) — Universal `AtifRecord` line envelope (`meta`, `event`, `session`, `trajectory`, `step`, `extension`)
 - [`/schema/v2.0/canonical-actions.schema.json`](/schema/v2.0/canonical-actions.schema.json) — `Action.canonical` semantic union and orthogonal `mcp` provenance
-- [`/schema/v2.0/common-defs.schema.json`](/schema/v2.0/common-defs.schema.json) — Shared definitions (`ContentPart`, `StepMetrics`, `FinalMetrics`, `BlobReference`, `TruncationInfo`, `EnvironmentDefinition`, `EventBranch`, `Citation`, `ApprovalInfo`)
+- [`/schema/v2.0/common-defs.schema.json`](/schema/v2.0/common-defs.schema.json) — Shared definitions (`ContentPart`, `StepMetrics`, `FinalMetrics`, `BlobReference`, `FieldModification`, `TruncationInfo`, `RedactionInfo`, `EnvironmentDefinition`, `EventBranch`, `Citation`, `ApprovalInfo`)
 
 ### Validate in Node.js (Ajv Draft 2020-12)
 

@@ -96,7 +96,7 @@ ATIF v1.8 stays readable and stable on PyPI (`pip install atif`). The `2.0.0rc1`
 - **Dual-Mode Unified NDJSON**: Append-only streaming event logs (`.atif-e.jsonl`) and consolidated multi-trajectory documents (`.atif.jsonl`) share one universal `AtifRecord` envelope and deterministic consolidation semantics.
 - **Lineage, Sessions, & Branching**: First-class session graphs, subagent spawning, retries, rollbacks, and context compaction via `EventBranch` and parent trajectory references.
 - **Unified `Action` Model & Canonical Catalog**: Separates raw harness tool calls from normalized [`canonical` action semantics](./spec/v2.0/references/canonical-actions.md) (`shell`, `file_read`, `file_write`, `file_delete`, `search`, `web_fetch`, `web_search`, `subagent`, `task`, `elicitation`, `message_send`, `message_read`) and explicit `Action.executor` execution planes.
-- **Multi-Environment & Multimodal**: Native support for multiple execution environments (`EnvironmentDefinition[]`), multimodal content parts, content-addressed blob offloading, truncation metadata, citations, and reverse-DNS `extensions`.
+- **Multi-Environment & Multimodal**: Native support for multiple execution environments (`EnvironmentDefinition[]`), multimodal content parts, content-addressed blob offloading, field modification metadata (`modified_fields` for truncation and redaction), citations, and reverse-DNS `extensions`.
 - **Machine-Readable & Cross-Language**: Co-maintained [JSON Schema 2020-12](./spec/v2.0/schema/atif-record.schema.json), [Protobuf v3](./spec/v2.0/schema/atif.proto), [Warehouse SQL DDL](./spec/v2.0/schema/warehouse.sql), and a language-agnostic [conformance test suite](./conformance/README.md).
 
 ## Quick Links

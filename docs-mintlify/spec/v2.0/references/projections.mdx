@@ -26,7 +26,7 @@ Three [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema) 
 
 - **[`../schema/atif-record.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif-record.schema.json)**: Top-level `AtifRecord` envelope discriminating on `type` (`"meta"`, `"event"`, `"session"`, `"trajectory"`, `"step"`, `"extension"`).
 - **[`../schema/canonical-actions.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/canonical-actions.schema.json)**: `CanonicalAction` union covering all 28 `CanonicalActionType` values, orthogonal `mcp` provenance, and `extensions`.
-- **[`../schema/common-defs.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/common-defs.schema.json)**: Shared definitions (`Sha256Urn`, `ArdUrn`, `Timestamp`, `Principal`, `ErrorInfo`, `ContentPart`, `OutputContentPart`, `BlobReference`, `TruncationInfo`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `EnvironmentDefinition`, `ToolDefinition`, `EventBranch`, `Citation`, `ApprovalInfo`, `CompactionInfo`).
+- **[`../schema/common-defs.schema.json`](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/common-defs.schema.json)**: Shared definitions (`Sha256Urn`, `ArdUrn`, `Timestamp`, `Principal`, `ErrorInfo`, `ContentPart`, `OutputContentPart`, `BlobReference`, `FieldModification`, `TruncationInfo`, `RedactionInfo`, `StepMetrics`, `FinalMetrics`, `AgentMetadata`, `EnvironmentDefinition`, `ToolDefinition`, `EventBranch`, `Citation`, `ApprovalInfo`, `CompactionInfo`).
 
 These schemas validate **strict `ATIF-v2.0` emission** (including `DocumentMeta.schema_version == "ATIF-v2.0"`, closed `DocumentMeta` keys, and integer fields encoded as JSON numbers). By contrast, readers SHOULD be **lenient by default** unless strict validation is requested — accepting `ATIF-v2.x` minor versions, ignoring unknown fields on `DocumentMeta`, skipping unknown record `type` values, and leniently accepting `protojson` decimal-string integers per [Universal Reader Requirements](/spec/v2.0#universal-reader-requirements).
 
@@ -118,7 +118,7 @@ ORDER BY total_shell_commands DESC;
 Embedded directly from `spec/v2.0/schema/` by `scripts/sync-mintlify.mjs` so prose and schemas never drift.
 
 <AccordionGroup>
-<Accordion title="atif.proto (734 lines)" defaultOpen={true}>
+<Accordion title="atif.proto (749 lines)" defaultOpen={true}>
 Normative proto3 wire definitions for AtifRecord, TrajectoryEvent, Session, Trajectory, Step, Action, and CanonicalAction. [View raw on GitHub](https://raw.githubusercontent.com/harbor-framework/atif/main/spec/v2.0/schema/atif.proto).
 
 ````protobuf atif.proto
@@ -237,7 +237,7 @@ message TrajectoryPatch {
   FinalMetrics final_metrics = 12;
   repeated string tags = 13;
   string notes = 14;
-  map<string, TruncationInfo> truncated_fields = 15;
+  map<string, FieldModification> modified_fields = 15;
   google.protobuf.Struct extensions = 16;
   Principal principal = 17;
 }
@@ -277,7 +277,7 @@ message Trajectory {
 
   repeated string tags = 21;
   string notes = 22;
-  map<string, TruncationInfo> truncated_fields = 23;
+  map<string, FieldModification> modified_fields = 23;
   google.protobuf.Struct extensions = 24;
   Principal principal = 25;
 }
@@ -305,7 +305,7 @@ message AtifTrajectoriesDocument {
 }
 
 // ============================================================================
-// 2. Truncation, Blobs, Agent, Model, Environment, and Resource Metadata
+// 2. Field Modifications, Blobs, Agent, Model, Environment, and Resource Metadata
 // ============================================================================
 
 message BlobReference {
@@ -316,10 +316,25 @@ message BlobReference {
   string filename = 5;
 }
 
+message FieldModification {
+  TruncationInfo truncation = 1;
+  repeated RedactionInfo redactions = 2;
+  google.protobuf.Struct extensions = 3;
+}
+
 message TruncationInfo {
   optional int64 original_bytes = 1;
   string strategy = 2; // "head", "tail", "head_tail"
   BlobReference blob = 3;
+  google.protobuf.Struct extensions = 4;
+}
+
+message RedactionInfo {
+  string strategy = 1;      // "omitted", "masked", "hashed"
+  string reason = 2;        // "pii", "secret", "policy", "other"
+  string code = 3;          // Optional machine-readable rule, detector, or entity code
+  optional int32 count = 4; // Number of redacted spans or removed array elements (>= 1)
+  google.protobuf.Struct extensions = 5;
 }
 
 message SkillDefinition {
@@ -352,7 +367,7 @@ message SubagentDefinition {
   string system_instructions = 4;
   repeated string allowed_tools = 5;
   string identifier = 6;
-  map<string, TruncationInfo> truncated_fields = 7;
+  map<string, FieldModification> modified_fields = 7;
   google.protobuf.Struct extensions = 8;
 }
 
@@ -393,7 +408,7 @@ message AgentMetadata {
   repeated McpServerDefinition mcp_servers = 8;
   repeated SubagentDefinition subagents = 9;
   repeated ToolDefinition tools = 10;
-  map<string, TruncationInfo> truncated_fields = 11;
+  map<string, FieldModification> modified_fields = 11;
   google.protobuf.Struct extensions = 12;
 }
 
@@ -502,7 +517,7 @@ message Step {
   ErrorInfo error = 12;
   string stop_reason = 13;
   StepMetrics metrics = 14;
-  map<string, TruncationInfo> truncated_fields = 15;
+  map<string, FieldModification> modified_fields = 15;
   google.protobuf.Struct extensions = 16;
   // Step-level override when different from Trajectory.agent.name (matches agent.subagents[].name).
   string agent_name = 17;
@@ -529,8 +544,8 @@ message ContentPart {
     string action_id = 6;
   }
 
-  // Local truncation metadata (e.g. key "text", "reasoning.text", or "data.stdout").
-  map<string, TruncationInfo> truncated_fields = 7;
+  // Local field modification metadata (e.g. key "text", "reasoning.text", or "data.stdout").
+  map<string, FieldModification> modified_fields = 7;
   // Namespaced per-part extensions (e.g. "com.anthropic.claude-code", "com.harborframework.v1").
   google.protobuf.Struct extensions = 8;
 }
@@ -589,7 +604,7 @@ message Action {
   StepMetrics metrics = 17;
   google.protobuf.Timestamp start_time = 18;
   google.protobuf.Timestamp end_time = 19;
-  map<string, TruncationInfo> truncated_fields = 20;
+  map<string, FieldModification> modified_fields = 20;
   google.protobuf.Struct extensions = 21;
   ErrorInfo error = 22;
 }
@@ -971,7 +986,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
       system_instructions STRING,
       allowed_tools ARRAY<STRING>,
       identifier STRING,
-      truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+      modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
       extensions JSON
     >>,
     mcp_servers ARRAY<STRUCT<
@@ -997,7 +1012,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
       identifier STRING,
       extensions JSON
     >>,
-    truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+    modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
     extensions JSON
   > NOT NULL,
   environments ARRAY<STRUCT<
@@ -1064,7 +1079,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
   first_step_id INT64,
   tags ARRAY<STRING>,
   notes STRING,
-  truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+  modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
   extensions JSON
 );
 
@@ -1126,7 +1141,7 @@ CREATE TABLE IF NOT EXISTS steps (
       filename STRING
     >,
     action_id STRING,
-    truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+    modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
     extensions JSON
   >>,
   citations ARRAY<STRUCT<
@@ -1168,7 +1183,7 @@ CREATE TABLE IF NOT EXISTS steps (
     >>,
     extensions JSON
   >,
-  truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+  modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
   extensions JSON
 );
 
@@ -1223,7 +1238,7 @@ CREATE TABLE IF NOT EXISTS actions (
       duration_sec FLOAT64,
       filename STRING
     >,
-    truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+    modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
     extensions JSON
   >>,
   -- Strongly typed semantic overlay. Implementations wanting to avoid wide sparse structs
@@ -1479,7 +1494,7 @@ CREATE TABLE IF NOT EXISTS actions (
   >,
   start_time TIMESTAMP,
   end_time TIMESTAMP,
-  truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+  modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
   extensions JSON
 );
 ````

@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
       system_instructions STRING,
       allowed_tools ARRAY<STRING>,
       identifier STRING,
-      truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+      modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
       extensions JSON
     >>,
     mcp_servers ARRAY<STRUCT<
@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
       identifier STRING,
       extensions JSON
     >>,
-    truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+    modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
     extensions JSON
   > NOT NULL,
   environments ARRAY<STRUCT<
@@ -200,7 +200,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
   first_step_id INT64,
   tags ARRAY<STRING>,
   notes STRING,
-  truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+  modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
   extensions JSON
 );
 
@@ -262,7 +262,7 @@ CREATE TABLE IF NOT EXISTS steps (
       filename STRING
     >,
     action_id STRING,
-    truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+    modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
     extensions JSON
   >>,
   citations ARRAY<STRUCT<
@@ -304,7 +304,7 @@ CREATE TABLE IF NOT EXISTS steps (
     >>,
     extensions JSON
   >,
-  truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+  modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
   extensions JSON
 );
 
@@ -359,7 +359,7 @@ CREATE TABLE IF NOT EXISTS actions (
       duration_sec FLOAT64,
       filename STRING
     >,
-    truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+    modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
     extensions JSON
   >>,
   -- Strongly typed semantic overlay. Implementations wanting to avoid wide sparse structs
@@ -615,6 +615,6 @@ CREATE TABLE IF NOT EXISTS actions (
   >,
   start_time TIMESTAMP,
   end_time TIMESTAMP,
-  truncated_fields JSON, -- Map of field_name -> {original_bytes, strategy, blob}
+  modified_fields JSON, -- Map of field_name -> {truncation, redactions, extensions}
   extensions JSON
 );

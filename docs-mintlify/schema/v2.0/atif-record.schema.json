@@ -150,7 +150,7 @@
           "items": { "type": "string" }
         },
         "notes": { "type": "string" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },
@@ -202,7 +202,7 @@
           "items": { "type": "string" }
         },
         "notes": { "type": "string" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },
@@ -253,7 +253,7 @@
           "items": { "type": "string" }
         },
         "notes": { "type": "string" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },
@@ -289,7 +289,7 @@
         "metrics": { "$ref": "common-defs.schema.json#/$defs/StepMetrics" },
         "start_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "end_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },
@@ -325,7 +325,7 @@
         "metrics": { "$ref": "common-defs.schema.json#/$defs/StepMetrics" },
         "start_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
         "end_time": { "$ref": "common-defs.schema.json#/$defs/Timestamp" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },
@@ -363,7 +363,7 @@
         "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "stop_reason": { "$ref": "common-defs.schema.json#/$defs/StopReason" },
         "metrics": { "$ref": "common-defs.schema.json#/$defs/StepMetrics" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },
@@ -401,7 +401,7 @@
         "error": { "$ref": "common-defs.schema.json#/$defs/ErrorInfo" },
         "stop_reason": { "$ref": "common-defs.schema.json#/$defs/StopReason" },
         "metrics": { "$ref": "common-defs.schema.json#/$defs/StepMetrics" },
-        "truncated_fields": { "$ref": "common-defs.schema.json#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "common-defs.schema.json#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "common-defs.schema.json#/$defs/Extensions" }
       }
     },

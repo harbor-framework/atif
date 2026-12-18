@@ -231,7 +231,7 @@ def _merge_unkeyed_lists(target: BaseModel, incoming: BaseModel, fields: Sequenc
 
 
 def _merge_keyed_maps(target: BaseModel, incoming: BaseModel, fields: Sequence[str]) -> None:
-    """Top-level key replace for ``extensions`` and ``truncated_fields`` maps."""
+    """Top-level key replace for ``extensions`` and ``modified_fields`` maps."""
     for name in fields:
         inc_map = getattr(incoming, name)
         if inc_map is None:
@@ -350,7 +350,7 @@ def _merge_subagent_definition(target: SubagentDefinition, incoming: SubagentDef
         ("name", "description", "model_name", "system_instructions", "identifier"),
     )
     _merge_unkeyed_lists(target, incoming, ("allowed_tools",))
-    _merge_keyed_maps(target, incoming, ("truncated_fields", "extensions"))
+    _merge_keyed_maps(target, incoming, ("modified_fields", "extensions"))
     _set_extra(target, incoming.model_extra)
 
 
@@ -501,7 +501,7 @@ def _merge_agent_patch(target: AgentMetadataPatch, incoming: AgentMetadataPatch)
     _merge_keyed_definitions(target, incoming, "mcp_servers", _merge_mcp_server_definition)
     _merge_keyed_definitions(target, incoming, "subagents", _merge_subagent_definition)
     _merge_keyed_definitions(target, incoming, "tools", _merge_tool_definition)
-    _merge_keyed_maps(target, incoming, ("truncated_fields", "extensions"))
+    _merge_keyed_maps(target, incoming, ("modified_fields", "extensions"))
     _set_extra(target, incoming.model_extra)
 
 
@@ -548,7 +548,7 @@ def _merge_trajectory_patch(target: TrajectoryPatch, incoming: TrajectoryPatch) 
     _merge_keyed_definitions(target, incoming, "environments", _merge_environment_definition)
     _merge_substruct(target, incoming, "final_metrics", _merge_final_metrics)
     _merge_unkeyed_lists(target, incoming, ("tags",))
-    _merge_keyed_maps(target, incoming, ("truncated_fields", "extensions"))
+    _merge_keyed_maps(target, incoming, ("modified_fields", "extensions"))
     _set_extra(target, incoming.model_extra)
 
 
@@ -703,8 +703,8 @@ def _event_part_to_consolidated(part: ContentPartEvent) -> ContentPart:
 
 
 def _is_fold_eligible(part: ContentPart) -> bool:
-    """Return ``True`` when ``part`` has no ``truncated_fields``, ``extensions``, or extras."""
-    return not part.truncated_fields and not part.extensions and not part.model_extra
+    """Return ``True`` when ``part`` has no ``modified_fields``, ``extensions``, or extras."""
+    return not part.modified_fields and not part.extensions and not part.model_extra
 
 
 def _single_payload_key(part: ContentPart) -> str | None:
@@ -809,7 +809,7 @@ class _StepDraft:
     error: ErrorInfo | None = None
     stop_reason: str | None = None
     metrics: StepMetrics | None = None
-    truncated_fields: dict[str, Any] | None = None
+    modified_fields: dict[str, Any] | None = None
     extensions: dict[str, dict[str, Any]] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -871,9 +871,9 @@ def _clone_step_draft(src: _StepDraft) -> _StepDraft:
         error=_deep_copy_model(src.error) if src.error is not None else None,
         stop_reason=src.stop_reason,
         metrics=_deep_copy_model(src.metrics) if src.metrics is not None else None,
-        truncated_fields=(
-            {k: _deep_copy_value(v) for k, v in src.truncated_fields.items()}
-            if src.truncated_fields is not None
+        modified_fields=(
+            {k: _deep_copy_value(v) for k, v in src.modified_fields.items()}
+            if src.modified_fields is not None
             else None
         ),
         extensions=(
@@ -975,7 +975,7 @@ def _merge_action_draft(
     _merge_substruct(draft.data, incoming, "canonical", _merge_canonical_action)
     _merge_substruct(draft.data, incoming, "model", _merge_model_metadata)
     _merge_substruct(draft.data, incoming, "metrics", _merge_step_metrics)
-    _merge_keyed_maps(draft.data, incoming, ("truncated_fields", "extensions"))
+    _merge_keyed_maps(draft.data, incoming, ("modified_fields", "extensions"))
     _set_extra(draft.data, incoming.model_extra)
 
     has_output_update = len(incoming.output) > 0
@@ -1013,7 +1013,7 @@ def _is_r9_late_metrics_or_stop(step_ev: StepEvent) -> bool:
         and step_ev.model is None
         and step_ev.compaction is None
         and step_ev.error is None
-        and step_ev.truncated_fields is None
+        and step_ev.modified_fields is None
         and step_ev.extensions is None
         and step_ev.original_trajectory_id is None
         and step_ev.original_trajectory_reason is None
@@ -1035,7 +1035,7 @@ def _is_empty_agent_step_event(step_ev: StepEvent) -> bool:
         and step_ev.model is None
         and step_ev.compaction is None
         and step_ev.error is None
-        and step_ev.truncated_fields is None
+        and step_ev.modified_fields is None
         and step_ev.extensions is None
         and step_ev.original_trajectory_id is None
         and step_ev.original_trajectory_reason is None
@@ -1160,14 +1160,14 @@ def _merge_step_event_into_draft(
         else:
             _merge_step_metrics(draft.metrics, step_ev.metrics)
 
-    if step_ev.truncated_fields is not None:
-        if draft.truncated_fields is None:
-            draft.truncated_fields = {
-                k: _deep_copy_value(v) for k, v in step_ev.truncated_fields.items()
+    if step_ev.modified_fields is not None:
+        if draft.modified_fields is None:
+            draft.modified_fields = {
+                k: _deep_copy_value(v) for k, v in step_ev.modified_fields.items()
             }
         else:
-            for k, v in step_ev.truncated_fields.items():
-                draft.truncated_fields[k] = _deep_copy_value(v)
+            for k, v in step_ev.modified_fields.items():
+                draft.modified_fields[k] = _deep_copy_value(v)
 
     if step_ev.extensions is not None:
         if draft.extensions is None:
@@ -1494,7 +1494,7 @@ def _build_action(draft: _ActionDraft) -> tuple[Action, bool]:
         "metrics",
         "start_time",
         "end_time",
-        "truncated_fields",
+        "modified_fields",
         "extensions",
     ):
         val = getattr(src, name)
@@ -1571,7 +1571,7 @@ def _build_step(
         "compaction",
         "error",
         "stop_reason",
-        "truncated_fields",
+        "modified_fields",
         "extensions",
     ):
         val = getattr(draft, name)
@@ -1636,7 +1636,7 @@ def _build_agent(patch: AgentMetadataPatch | None) -> tuple[AgentMetadata | None
         "identifier",
         "model",
         "system_instructions",
-        "truncated_fields",
+        "modified_fields",
         "extensions",
     ):
         val = getattr(patch, name)
@@ -1719,7 +1719,7 @@ def _build_trajectory(
         "error",
         "final_metrics",
         "notes",
-        "truncated_fields",
+        "modified_fields",
         "extensions",
     ):
         val = getattr(patch, name)

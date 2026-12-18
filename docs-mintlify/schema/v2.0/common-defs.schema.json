@@ -144,6 +144,16 @@
       "type": "string",
       "enum": ["head", "tail", "head_tail"]
     },
+    "RedactionStrategy": {
+      "type": "string",
+      "minLength": 1,
+      "examples": ["omitted", "masked", "hashed"]
+    },
+    "RedactionReason": {
+      "type": "string",
+      "minLength": 1,
+      "examples": ["pii", "secret", "policy", "other"]
+    },
     "FileScope": {
       "type": "string",
       "enum": [
@@ -177,12 +187,38 @@
       "properties": {
         "original_bytes": { "type": "integer", "minimum": 0 },
         "strategy": { "$ref": "#/$defs/TruncationStrategy" },
-        "blob": { "$ref": "#/$defs/BlobReference" }
+        "blob": { "$ref": "#/$defs/BlobReference" },
+        "extensions": { "$ref": "#/$defs/Extensions" }
       }
     },
-    "TruncatedFieldsMap": {
+    "RedactionInfo": {
       "type": "object",
-      "additionalProperties": { "$ref": "#/$defs/TruncationInfo" }
+      "additionalProperties": false,
+      "properties": {
+        "strategy": { "$ref": "#/$defs/RedactionStrategy" },
+        "reason": { "$ref": "#/$defs/RedactionReason" },
+        "code": { "type": "string" },
+        "count": { "type": "integer", "minimum": 1 },
+        "extensions": { "$ref": "#/$defs/Extensions" }
+      }
+    },
+    "FieldModification": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "truncation": { "$ref": "#/$defs/TruncationInfo" },
+        "redactions": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/RedactionInfo" }
+        },
+        "extensions": { "$ref": "#/$defs/Extensions" }
+      }
+    },
+    "ModifiedFieldsMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/FieldModification" }
     },
     "MediaSource": {
       "type": "object",
@@ -220,7 +256,7 @@
         "data": { "$ref": "#/$defs/JsonObject" },
         "source": { "$ref": "#/$defs/MediaSource" },
         "action_id": { "type": "string", "minLength": 1 },
-        "truncated_fields": { "$ref": "#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "#/$defs/Extensions" }
       },
       "oneOf": [
@@ -309,7 +345,7 @@
         "reasoning": { "$ref": "#/$defs/ReasoningContent" },
         "data": { "$ref": "#/$defs/JsonObject" },
         "source": { "$ref": "#/$defs/MediaSource" },
-        "truncated_fields": { "$ref": "#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "#/$defs/Extensions" }
       },
       "oneOf": [
@@ -587,7 +623,7 @@
           "items": { "type": "string" }
         },
         "identifier": { "$ref": "#/$defs/ArdUrn" },
-        "truncated_fields": { "$ref": "#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "#/$defs/Extensions" }
       }
     },
@@ -634,7 +670,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/ToolDefinition" }
         },
-        "truncated_fields": { "$ref": "#/$defs/TruncatedFieldsMap" },
+        "modified_fields": { "$ref": "#/$defs/ModifiedFieldsMap" },
         "extensions": { "$ref": "#/$defs/Extensions" }
       }
     },

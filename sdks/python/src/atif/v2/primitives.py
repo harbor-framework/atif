@@ -358,6 +358,8 @@ OutputContentPartType = (
     Literal["text", "reasoning", "data", "image", "audio", "video", "document"] | str
 )
 TruncationStrategy = Literal["head", "tail", "head_tail"] | str
+RedactionStrategy = Literal["omitted", "masked", "hashed"] | str
+RedactionReason = Literal["pii", "secret", "policy", "other"] | str
 FileScope = Literal["workspace", "computer", "memory", "session", "scratch", "artifact"] | str
 ApprovalDecision = Literal["approved", "rejected", "timeout"] | str
 ApprovalAuthority = Literal["user", "agent", "policy"] | str
@@ -393,6 +395,8 @@ __all__ = [
     "Modality",
     "OutputContentPartType",
     "ReasoningEffort",
+    "RedactionReason",
+    "RedactionStrategy",
     "Role",
     "SHA256_URN_RE",
     "SURROGATE_RE",
