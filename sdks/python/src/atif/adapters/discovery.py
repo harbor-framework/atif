@@ -203,6 +203,9 @@ class _FilesystemStoreSession:
                         seen_files=seen,
                     )
                 )
+        for index, ref in enumerate(out):
+            if ref.path is not None and (parent := self._adapter.session_parent(ref.path)):
+                out[index] = replace(ref, parent_session_id=parent)
         out.sort(key=lambda r: (r.modified_at or 0.0, str(r.path or r.session_id)), reverse=True)
         return out
 
@@ -297,6 +300,10 @@ class FilesystemSessionMixin:
     suffixes: ClassVar[tuple[str, ...]] = (".jsonl",)
     exclude_suffixes: ClassVar[tuple[str, ...]] = (".atif.jsonl", ".atif-e.jsonl")
     max_depth: ClassVar[int] = 5
+
+    def session_parent(self, path: Path) -> str | None:
+        """Return the parent session ID for a child log, if the adapter records it."""
+        return None
 
     def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
         """Open a :class:`StoreSession` over ``location`` or :attr:`default_locations`."""

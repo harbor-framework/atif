@@ -648,6 +648,40 @@ def test_path_stream_and_bytes_api_contracts(tmp_path: Path) -> None:
     assert list(adapters.iter_events_bytes(b"   \n", from_format="codex")) == []
 
 
+def test_discovery_marks_codex_subagent_sessions(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    main = sessions / "rollout-main.jsonl"
+    child = sessions / "rollout-child.jsonl"
+    main.write_text(
+        '{"type":"session_meta","payload":{"id":"main","source":"cli"}}\n', encoding="utf-8"
+    )
+    source = {"subagent": {"thread_spawn": {"parent_thread_id": "main"}}}
+    header = {"type": "session_meta", "payload": {"id": "child", "source": source}}
+    child.write_text(json.dumps(header) + '\n{"type":"event_msg"}\n', encoding="utf-8")
+
+    refs = adapters.discover_sessions("codex", roots=(tmp_path,))
+    assert {ref.path: ref.parent_session_id for ref in refs} == {main: None, child: "main"}
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b'{"type":"session_meta","payload":',
+        b'{"type":"session_meta","payload":{"source":null}}',
+        b'{"type":"thread.started","thread_id":"other"}',
+    ],
+)
+def test_codex_discovery_tolerates_incomplete_or_unrelated_headers(
+    tmp_path: Path, header: bytes
+) -> None:
+    log = tmp_path / "rollout.jsonl"
+    log.write_bytes(header)
+    [ref] = adapters.discover_sessions("codex", location=tmp_path)
+    assert ref.path == log
+    assert ref.parent_session_id is None
+
+
 def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
