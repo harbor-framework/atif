@@ -196,6 +196,95 @@ def test_archived_rows_stay_in_the_main_conversation() -> None:
     assert texts == [["look at a.txt", "I read it."]]
 
 
+_SUMMARY_END = (
+    "\n\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
+
+
+def test_each_summary_replaces_what_the_model_could_see() -> None:
+    archived = {"active": 0, "compacted": 1}
+    summary = {"_compressed_summary": 1}
+    trajectory = _convert(
+        _message(1, "user", "look at a.txt", **archived),
+        _message(2, "assistant", "I read it.", **archived),
+        _message(4, "assistant", "Read a.txt." + _SUMMARY_END, **archived, **summary),
+        _message(5, "user", "fix it", **archived),
+        _message(6, "assistant", "Fixed.", **archived),
+        _message(7, "user", "Read and fixed a.txt." + _SUMMARY_END, active=1, **summary),
+        _message(8, "user", "thanks", active=1),
+    )
+
+    ranges = [
+        (step.step_id, step.source, c.boundary, c.summary, c.step_id_start, c.step_id_end)
+        for step in trajectory.steps
+        if (c := step.compaction)
+    ]
+    assert ranges == [
+        (3, "system", "replace", "Read a.txt.", 1, 2),
+        (6, "system", "replace", "Read and fixed a.txt.", 3, 5),
+    ]
+    assert len(trajectory.steps) == 7
+
+
+def test_message_archived_twice_appears_once_before_its_summary() -> None:
+    archived = {"active": 0, "compacted": 1}
+    first = _message(1, "user", "look at a.txt", **archived)
+    trajectory = _convert(
+        first,
+        _message(2, "assistant", "I read it.", **archived),
+        {**first, "id": 3},
+        {**first, "id": 4, "content": "Read a.txt." + _SUMMARY_END, "_compressed_summary": 1},
+    )
+
+    assert _source_and_text(trajectory) == [
+        ("user", ["look at a.txt"]),
+        ("agent", ["I read it."]),
+        ("system", ["Read a.txt."]),
+    ]
+    compaction = trajectory.steps[2].compaction
+    assert compaction is not None
+    assert (compaction.step_id_start, compaction.step_id_end) == (1, 2)
+
+
+def test_tool_call_stored_with_a_summary_stays_with_the_agent() -> None:
+    call = {
+        "id": "call_7",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
+    }
+    trajectory = _convert(
+        _message(1, "user", "list the files"),
+        _message(
+            2,
+            "assistant",
+            "Asked to list." + _SUMMARY_END,
+            tool_calls=[call],
+            _compressed_summary=1,
+        ),
+        _message(3, "tool", "a.txt", tool_call_id="call_7"),
+    )
+
+    _, compaction, agent = trajectory.steps
+    assert (compaction.source, compaction.actions) == ("system", [])
+    assert (agent.source, [part.type for part in agent.content]) == ("agent", ["action"])
+    assert [(a.action_id, a.output_text) for a in agent.actions] == [("call_7", "a.txt")]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "[PRIOR CONTEXT — for reference only; not a new message]\nfix it\n\n"
+        "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\nRead a.txt." + _SUMMARY_END,
+        "Read a.txt." + _SUMMARY_END + "\n\nfix it",
+    ],
+    ids=["message before the summary", "message after the summary"],
+)
+def test_message_text_stored_with_a_summary_keeps_its_own_step(stored: str) -> None:
+    trajectory = _convert(_message(5, "user", stored, _compressed_summary=1))
+
+    assert _source_and_text(trajectory) == [("system", ["Read a.txt."]), ("user", ["fix it"])]
+
+
 def test_reasoning_goes_on_the_step_and_not_on_the_action() -> None:
     call = {
         "id": "call_7",

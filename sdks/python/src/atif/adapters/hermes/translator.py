@@ -27,6 +27,12 @@ from atif.adapters._common.normalize import parse_tool_args
 _STEP_SOURCES = {"user": "user", "assistant": "agent"}
 # Hermes stores 0 for an "unknown" cost, which would read as free, so it is left out.
 _KNOWN_COST_STATUSES = {"estimated", "included"}
+# Lines Hermes writes around a compaction summary when it stores it inside another message.
+_PRIOR_TEXT_START = "[PRIOR CONTEXT — for reference only; not a new message]"
+_PRIOR_TEXT_END = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_SUMMARY_END = (
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+)
 
 
 def _token_totals(session: Mapping[str, Any]) -> dict[str, int]:
@@ -69,7 +75,7 @@ def _copy_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     """Return what every stored copy of one message has in common."""
     if row["role"] == "tool":
         return ("tool", row["tool_call_id"])
-    return (row["role"], row.get("timestamp"))
+    return (row["role"], row.get("timestamp") or row["id"])
 
 
 def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
@@ -87,12 +93,40 @@ def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str
     seen: set[tuple[Any, ...]] = set()
     for row in rows:
         key = _copy_key(row)
-        if key in kept and (_is_undone(row) or key in seen):
+        # A summary can reuse the timestamp of a message it does not repeat.
+        is_summary = bool(row.get("_compressed_summary"))
+        if key in kept and (_is_undone(row) or (key in seen and not is_summary)):
             continue
-        if row["role"] == "tool":
+        if not (_is_undone(row) or is_summary):
             seen.add(key)
+        if row["role"] == "tool":
             row = {**row, "content": outputs[key]}
         yield row
+
+
+def _split_summary(text: str) -> tuple[str, str]:
+    """Return a compaction summary and the message text stored in the same row, if any.
+
+    Hermes puts the message either before the summary or after it.
+    """
+    before, found, rest = text.partition(_PRIOR_TEXT_END)
+    if not found:
+        before, rest = "", text
+    summary, _, after = rest.partition(_SUMMARY_END)
+    own_text = before.removeprefix(_PRIOR_TEXT_START).strip() or after.strip()
+    return summary.strip(), own_text
+
+
+def _compaction_step(summary: str, start: str | None, end: str | None) -> dict[str, Any]:
+    """Return the step where ``summary`` replaced the events from ``start`` to ``end``."""
+    compaction = {"boundary": "replace", "summary": summary}
+    if start and end:
+        compaction |= {"event_id_start": start, "event_id_end": end}
+    return {
+        "source": "system",
+        "content": [{"type": "text", "text": summary}],
+        "compaction": compaction,
+    }
 
 
 def _rewind_to(event_id: str | None) -> dict[str, Any]:
@@ -113,6 +147,8 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
         trajectory=trajectory,
     )
     last_counted: str | None = None
+    # The first event the model could still see: the latest summary, or the first message.
+    view_start: str | None = None
     after_undone = False
     for row in _merge_copies(session["messages"]):
         message_id = f"hermes-message-{row['id']}"
@@ -130,7 +166,22 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
             )
             if not _is_undone(row):
                 last_counted = message_id
+                view_start = view_start or message_id
             continue
+
+        undone = _is_undone(row)
+        if row.get("_compressed_summary"):
+            summary, text = _split_summary(text)
+            summary_id = f"{message_id}-summary"
+            yield make_event(
+                event_id=summary_id,
+                timestamp=timestamp,
+                branch=_rewind_to(last_counted) if after_undone and not undone else None,
+                step=_compaction_step(summary, view_start, last_counted),
+            )
+            after_undone = undone
+            if not undone:
+                last_counted = view_start = summary_id
 
         source = _STEP_SOURCES.get(row["role"])
         calls = row.get("tool_calls") or []
@@ -142,7 +193,6 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
             content.append({"type": "reasoning", "reasoning": {"text": reasoning}})
         if text:
             content.append({"type": "text", "text": text})
-        undone = _is_undone(row)
         branch = _rewind_to(last_counted) if after_undone and not undone else None
         after_undone = undone
         # Without a response_id, ATIF merges back-to-back agent messages into one step.
@@ -170,6 +220,7 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
             )
         if not undone:
             last_counted = last_event
+            view_start = view_start or message_id
     if after_undone:
         yield make_event(
             event_id="hermes-final-rewind",
