@@ -69,12 +69,20 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
         timestamp=normalize_timestamp(session.get("started_at")),
         trajectory=trajectory,
     )
+    archived_outputs = {
+        row["tool_call_id"]
+        for row in session["messages"]
+        if row["role"] == "tool" and row.get("compacted")
+    }
     for row in session["messages"]:
         message_id = f"hermes-message-{row['id']}"
         timestamp = normalize_timestamp(row.get("timestamp"))
         text = row.get("content") or ""
 
         if row["role"] == "tool":
+            # Compaction archives the original output and leaves a trimmed active copy.
+            if row.get("active") and row["tool_call_id"] in archived_outputs:
+                continue
             yield make_event(
                 event_id=message_id,
                 timestamp=timestamp,

@@ -93,6 +93,24 @@ def test_tool_call_and_its_output_become_one_action() -> None:
     assert trajectory.steps[1].actions == []
 
 
+def test_archived_output_wins_over_its_trimmed_copy() -> None:
+    call = {
+        "id": "call_7",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
+    }
+    trajectory = _convert(
+        _message(6, "assistant", "", tool_calls=[call], active=1, compacted=0),
+        _message(7, "tool", "[output trimmed]", tool_call_id="call_7", active=1, compacted=0),
+        _message(8, "assistant", "I see three files.", active=1, compacted=0),
+        _message(12, "tool", "a.txt, b.txt, c.txt", tool_call_id="call_7", active=0, compacted=1),
+    )
+
+    assert len(trajectory.steps) == 2
+    [action] = trajectory.steps[0].actions
+    assert action.output_text == "a.txt, b.txt, c.txt"
+
+
 def test_reasoning_goes_on_the_step_and_not_on_the_action() -> None:
     call = {
         "id": "call_7",
