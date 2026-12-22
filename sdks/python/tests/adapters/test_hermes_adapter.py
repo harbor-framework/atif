@@ -111,6 +111,91 @@ def test_archived_output_wins_over_its_trimmed_copy() -> None:
     assert action.output_text == "a.txt, b.txt, c.txt"
 
 
+def _undone(row_id: int, role: str, content: str) -> dict[str, Any]:
+    return _message(row_id, role, content, active=0, compacted=0)
+
+
+def _texts_by_trajectory(*messages: dict[str, Any]) -> list[list[str | None]]:
+    """Return each trajectory's step texts, the main conversation first."""
+    document = consolidate_events(translate_hermes_to_atif_events(_session(*messages)))
+    return [
+        [part.text for step in trajectory.steps for part in step.content]
+        for trajectory in document.trajectories
+    ]
+
+
+def test_undone_rows_leave_the_main_conversation() -> None:
+    main, *discarded = _texts_by_trajectory(
+        _message(1, "user", "look at a.txt", active=1),
+        _message(2, "assistant", "I read it.", active=1),
+        _undone(3, "user", "fix it with A"),
+        _undone(4, "assistant", "Done with A."),
+        _message(5, "user", "fix it with B instead", active=1),
+        _message(6, "assistant", "Fixed with B.", active=1),
+    )
+
+    assert main == ["look at a.txt", "I read it.", "fix it with B instead", "Fixed with B."]
+    assert len(discarded) == 1
+    assert discarded[0][-2:] == ["fix it with A", "Done with A."]
+
+
+def test_older_copy_of_a_kept_message_is_not_a_rewind() -> None:
+    call = {
+        "id": "call_7",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
+    }
+    time = {"timestamp": 1798000100.0}
+    older = {"active": 0, "compacted": 0}
+    document = consolidate_events(
+        translate_hermes_to_atif_events(
+            _session(
+                {**_message(3, "assistant", "Listing.", tool_calls=[call], **older), **time},
+                _message(4, "tool", "a.txt, b.txt, c.txt", tool_call_id="call_7", **older),
+                {**_message(20, "assistant", "Listing.", tool_calls=[call], active=1), **time},
+                _message(21, "tool", "[output trimmed]", tool_call_id="call_7", active=1),
+            )
+        )
+    )
+
+    [trajectory] = document.trajectories
+    [step] = trajectory.steps
+    [action] = step.actions
+    assert action.output_text == "a.txt, b.txt, c.txt"
+
+
+def test_only_the_first_row_after_a_rewind_has_a_branch() -> None:
+    events = translate_hermes_to_atif_events(
+        _session(
+            _message(2, "assistant", "I read it.", active=1),
+            _undone(3, "user", "fix it with A"),
+            _message(5, "user", "fix it with B instead", active=1),
+            _message(6, "assistant", "Fixed with B.", active=1),
+        )
+    )
+
+    branches = {e["event"]["event_id"]: e["event"].get("branch") for e in events}
+    assert {event_id: branch for event_id, branch in branches.items() if branch} == {
+        "hermes-message-5": {"reason": "rewind", "after_event_id": "hermes-message-2"}
+    }
+
+
+def test_rewind_at_the_start_or_end_of_a_session() -> None:
+    kept = _message(2, "user", "start over", active=1)
+
+    assert _texts_by_trajectory(_undone(1, "user", "never mind"), kept)[0] == ["start over"]
+    assert _texts_by_trajectory(kept, _undone(3, "assistant", "Sure."))[0] == ["start over"]
+
+
+def test_archived_rows_stay_in_the_main_conversation() -> None:
+    texts = _texts_by_trajectory(
+        _message(1, "user", "look at a.txt", active=0, compacted=1),
+        _message(2, "assistant", "I read it.", active=1, compacted=0),
+    )
+
+    assert texts == [["look at a.txt", "I read it."]]
+
+
 def test_reasoning_goes_on_the_step_and_not_on_the_action() -> None:
     call = {
         "id": "call_7",

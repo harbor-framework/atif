@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any
 
@@ -57,6 +57,49 @@ def _cost(session: Mapping[str, Any]) -> dict[str, Any]:
     return {"total_cost_usd": safe_float(amount), "cost_source": status}
 
 
+def _is_undone(row: Mapping[str, Any]) -> bool:
+    """Tell rows the user rewound from rows that compaction archived.
+
+    Older copies of a kept message have the same flags; ``_merge_copies`` removes those first.
+    """
+    return not row.get("active", True) and not row.get("compacted")
+
+
+def _copy_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Return what every stored copy of one message has in common."""
+    if row["role"] == "tool":
+        return ("tool", row["tool_call_id"])
+    return (row["role"], row.get("timestamp"))
+
+
+def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
+    """Yield each message once, with the output its tool first returned.
+
+    Compaction can store a message again and trim the tool output in the newer copy. The
+    original is in the replaced copy if there is one, then in the archived copy.
+    """
+    rows = list(messages)
+    kept = {_copy_key(row) for row in rows if not _is_undone(row)}
+    outputs: dict[tuple[Any, ...], Any] = {}
+    for row in sorted(rows, key=lambda r: (bool(r.get("active", True)), bool(r.get("compacted")))):
+        if row["role"] == "tool":
+            outputs.setdefault(_copy_key(row), row.get("content"))
+    seen: set[tuple[Any, ...]] = set()
+    for row in rows:
+        key = _copy_key(row)
+        if key in kept and (_is_undone(row) or key in seen):
+            continue
+        if row["role"] == "tool":
+            seen.add(key)
+            row = {**row, "content": outputs[key]}
+        yield row
+
+
+def _rewind_to(event_id: str | None) -> dict[str, Any]:
+    """Return a branch back to ``event_id``, or to the start when nothing came before."""
+    return {"reason": "rewind", **({"after_event_id": event_id} if event_id else {})}
+
+
 def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
     """Yield a trajectory header, then the steps and actions of each message in order."""
     session_id = str(session["id"])
@@ -69,20 +112,14 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
         timestamp=normalize_timestamp(session.get("started_at")),
         trajectory=trajectory,
     )
-    archived_outputs = {
-        row["tool_call_id"]
-        for row in session["messages"]
-        if row["role"] == "tool" and row.get("compacted")
-    }
-    for row in session["messages"]:
+    last_counted: str | None = None
+    after_undone = False
+    for row in _merge_copies(session["messages"]):
         message_id = f"hermes-message-{row['id']}"
         timestamp = normalize_timestamp(row.get("timestamp"))
         text = row.get("content") or ""
 
         if row["role"] == "tool":
-            # Compaction archives the original output and leaves a trimmed active copy.
-            if row.get("active") and row["tool_call_id"] in archived_outputs:
-                continue
             yield make_event(
                 event_id=message_id,
                 timestamp=timestamp,
@@ -91,6 +128,8 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
                     "output": [{"type": "text", "text": text}],
                 },
             )
+            if not _is_undone(row):
+                last_counted = message_id
             continue
 
         source = _STEP_SOURCES.get(row["role"])
@@ -103,17 +142,23 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
             content.append({"type": "reasoning", "reasoning": {"text": reasoning}})
         if text:
             content.append({"type": "text", "text": text})
+        undone = _is_undone(row)
+        branch = _rewind_to(last_counted) if after_undone and not undone else None
+        after_undone = undone
         # Without a response_id, ATIF merges back-to-back agent messages into one step.
         response_id = message_id if source == "agent" else None
         yield make_event(
             event_id=message_id,
             timestamp=timestamp,
+            branch=branch,
             response_id=response_id,
             step={"source": source, "content": content},
         )
+        last_event = message_id
         for call in calls:
+            last_event = f"{message_id}-{call['id']}"
             yield make_event(
-                event_id=f"{message_id}-{call['id']}",
+                event_id=last_event,
                 timestamp=timestamp,
                 response_id=response_id,
                 action={
@@ -123,3 +168,11 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
                     "arguments": parse_tool_args(call["function"]["arguments"]),
                 },
             )
+        if not undone:
+            last_counted = last_event
+    if after_undone:
+        yield make_event(
+            event_id="hermes-final-rewind",
+            timestamp=normalize_timestamp(session["messages"][-1].get("timestamp")),
+            branch=_rewind_to(last_counted),
+        )
