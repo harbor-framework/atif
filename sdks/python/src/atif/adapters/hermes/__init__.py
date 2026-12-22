@@ -34,7 +34,7 @@ from atif.adapters.protocol import (
 )
 from atif.adapters.streams import write_event_stream
 
-from .translator import translate_hermes_to_atif_events
+from .translator import subagent_starts, translate_hermes_to_atif_events
 
 # Session columns that no other supported log has together at the top level.
 _SESSION_KEYS = {"id", "source", "started_at", "cost_status", "messages"}
@@ -72,9 +72,11 @@ class HermesAdapter:
     ) -> Iterator[dict[str, Any]]:
         """Yield the events of every session in the export, one session at a time."""
         del options
-        for line in stream:
-            if line.strip():
-                yield from translate_hermes_to_atif_events(json.loads(line))
+        # A subagent can come before its parent in the file, so every session is read first.
+        sessions = [json.loads(line) for line in stream if line.strip()]
+        starts = {session["id"]: subagent_starts(session) for session in sessions}
+        for session in sessions:
+            yield from translate_hermes_to_atif_events(session, starts=starts)
 
     def import_stream(
         self,

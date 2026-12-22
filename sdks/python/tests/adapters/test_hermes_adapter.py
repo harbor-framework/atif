@@ -419,3 +419,58 @@ def test_session_model_goes_on_the_agent(
     header, *_ = translate_hermes_to_atif_events({**_session(_message(1, "user", "hi")), **columns})
 
     assert header["event"]["trajectory"]["agent"].get("model") == expected
+
+
+def _delegation(row_id: int, call_id: str) -> list[dict[str, Any]]:
+    """Return a made-up ``delegate_task`` call and its output, which names subagent ``sa-1``."""
+    call = {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "delegate_task", "arguments": "{}"},
+    }
+    output = json.dumps({"status": "dispatched", "subagent_ids": ["sa-1"]})
+    return [
+        _message(row_id, "assistant", "", tool_calls=[call]),
+        _message(row_id + 1, "tool", output, tool_call_id=call_id, tool_name="delegate_task"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("saved_id", "expected_call"),
+    [({"_subagent_id": "sa-1"}, "call_5"), ({}, None)],
+    ids=["subagent ID saved", "no subagent ID saved"],
+)
+def test_subagent_links_to_its_parent_and_the_call_that_started_it(
+    saved_id: dict[str, str], expected_call: str | None
+) -> None:
+    child = {
+        **_session(_message(1, "user", "count the files")),
+        "id": "child",
+        "parent_session_id": "parent",
+        "model_config": json.dumps({"_delegate_from": "parent", **saved_id}),
+    }
+    parent = {
+        **_session(
+            _message(4, "user", "ask a helper"),
+            *_delegation(5, "call_5"),
+            *_delegation(8, "call_8"),
+        ),
+        "id": "parent",
+    }
+
+    document = adapters.load_bytes(
+        "\n".join(json.dumps(session) for session in (child, parent)), from_format="hermes"
+    )
+
+    links = {
+        t.trajectory_id: (
+            t.trajectory.parent_trajectory_id,
+            t.trajectory.parent_reason,
+            t.trajectory.parent_action_id,
+        )
+        for t in document.trajectories
+    }
+    assert links == {
+        "child": ("parent", "subagent", expected_call),
+        "parent": (None, None, None),
+    }

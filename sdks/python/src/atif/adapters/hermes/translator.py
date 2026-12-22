@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any
@@ -104,6 +105,45 @@ def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str
         yield row
 
 
+def _json_object(text: Any) -> dict[str, Any]:
+    """Return the JSON object stored in ``text``, or an empty dict when there is none."""
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def subagent_starts(session: Mapping[str, Any]) -> dict[str, str]:
+    """Map each subagent ID named in ``session`` to the ID of the call that started it.
+
+    Later calls can message the same subagent again, so the first one is kept.
+    """
+    starts: dict[str, str] = {}
+    for row in sorted(session["messages"], key=lambda r: r["id"]):
+        if row["role"] == "tool" and row.get("tool_name") == "delegate_task":
+            for subagent_id in _json_object(row.get("content")).get("subagent_ids") or []:
+                starts.setdefault(subagent_id, row["tool_call_id"])
+    return starts
+
+
+def _parent_link(
+    session: Mapping[str, Any], starts: Mapping[str, Mapping[str, str]]
+) -> dict[str, str]:
+    """Return the link to the session, and when known the call, that started this one."""
+    parent = session.get("parent_session_id")
+    if not parent:
+        return {}
+    link = {"parent_trajectory_id": parent}
+    config = _json_object(session.get("model_config"))
+    if config.get("_delegate_from") == parent:
+        link["parent_reason"] = "subagent"
+        # Older Hermes versions saved no subagent ID; the call is then left out, not guessed.
+        if call_id := starts.get(parent, {}).get(config.get("_subagent_id", "")):
+            link["parent_action_id"] = call_id
+    return link
+
+
 def _split_summary(text: str) -> tuple[str, str]:
     """Return a compaction summary and the message text stored in the same row, if any.
 
@@ -134,8 +174,13 @@ def _rewind_to(event_id: str | None) -> dict[str, Any]:
     return {"reason": "rewind", **({"after_event_id": event_id} if event_id else {})}
 
 
-def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
-    """Yield a trajectory header, then the steps and actions of each message in order."""
+def translate_hermes_to_atif_events(
+    session: Mapping[str, Any], *, starts: Mapping[str, Mapping[str, str]] | None = None
+) -> Iterator[dict[str, Any]]:
+    """Yield a trajectory header, then the steps and actions of each message in order.
+
+    ``starts`` holds the ``subagent_starts`` of each session in the export, by session ID.
+    """
     session_id = str(session["id"])
     make_event = partial(make_atif_event, session_id=session_id, trajectory_id=session_id)
     agent: dict[str, Any] = {"name": "hermes"}
@@ -144,7 +189,7 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
         agent["model"] = {"name": model}
         if provider := session.get("billing_provider"):
             agent["model"]["provider"] = provider
-    trajectory: dict[str, Any] = {"agent": agent}
+    trajectory: dict[str, Any] = {"agent": agent, **_parent_link(session, starts or {})}
     if metrics := {**_token_totals(session), **_cost(session)}:
         trajectory["final_metrics"] = metrics
     yield make_event(
