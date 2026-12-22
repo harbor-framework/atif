@@ -20,22 +20,72 @@ from typing import Any
 
 from atif.adapters._common.events import consolidate_events
 from atif.adapters.hermes.translator import translate_hermes_to_atif_events
+from atif.v2.documents import TrajectoryWithSteps
 
 
-def _session() -> dict[str, Any]:
-    """Return a made-up exported session: one user message and one reply."""
+def _session(*messages: dict[str, Any]) -> dict[str, Any]:
+    """Return a made-up exported session holding ``messages``."""
+    return {"id": "demo-session", "started_at": 1798000000.0, "messages": list(messages)}
+
+
+def _message(row_id: int, role: str, content: str, **fields: Any) -> dict[str, Any]:
     return {
-        "id": "demo-session",
-        "started_at": 1798000000.0,
-        "messages": [
-            {"id": 1, "role": "user", "content": "look at a.txt", "timestamp": 1798000001.0},
-            {"id": 2, "role": "assistant", "content": "I read it.", "timestamp": 1798000002.0},
-        ],
+        "id": row_id,
+        "role": role,
+        "content": content,
+        "timestamp": 1798000000.0 + row_id,
+        **fields,
     }
 
 
-def test_user_and_assistant_text_become_one_step_each() -> None:
-    trajectory = consolidate_events(translate_hermes_to_atif_events(_session()), bundle=False)
+def _convert(*messages: dict[str, Any]) -> TrajectoryWithSteps:
+    return consolidate_events(translate_hermes_to_atif_events(_session(*messages)), bundle=False)
 
-    steps = [(step.source, [part.text for part in step.content or []]) for step in trajectory.steps]
-    assert steps == [("user", ["look at a.txt"]), ("agent", ["I read it."])]
+
+def _source_and_text(trajectory: TrajectoryWithSteps) -> list[tuple[str, list[str | None]]]:
+    return [(step.source, [part.text for part in step.content]) for step in trajectory.steps]
+
+
+def test_user_and_assistant_text_become_one_step_each() -> None:
+    trajectory = _convert(
+        _message(1, "user", "look at a.txt"),
+        _message(2, "assistant", "I read it."),
+    )
+
+    assert _source_and_text(trajectory) == [
+        ("user", ["look at a.txt"]),
+        ("agent", ["I read it."]),
+    ]
+
+
+def test_back_to_back_assistant_messages_stay_separate_steps() -> None:
+    trajectory = _convert(
+        _message(1, "assistant", "First reply."),
+        _message(2, "assistant", "Second reply."),
+    )
+
+    assert _source_and_text(trajectory) == [
+        ("agent", ["First reply."]),
+        ("agent", ["Second reply."]),
+    ]
+
+
+def test_tool_call_and_its_output_become_one_action() -> None:
+    call = {
+        "id": "call_7",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
+    }
+    trajectory = _convert(
+        _message(6, "assistant", "", tool_calls=[call]),
+        _message(7, "tool", "a.txt", tool_call_id="call_7"),
+        _message(8, "assistant", "Fixed with B."),
+    )
+
+    assert len(trajectory.steps) == 2
+    [action] = trajectory.steps[0].actions
+    assert action.action_id == "call_7"
+    assert action.name == "terminal"
+    assert action.arguments == {"command": "ls"}
+    assert action.output_text == "a.txt"
+    assert trajectory.steps[1].actions == []
