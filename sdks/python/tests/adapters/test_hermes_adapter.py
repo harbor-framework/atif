@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from atif.adapters._common.events import consolidate_events
 from atif.adapters.hermes.translator import translate_hermes_to_atif_events
 from atif.v2.documents import TrajectoryWithSteps
@@ -120,3 +122,30 @@ def test_session_without_recorded_usage_has_no_token_totals() -> None:
     [header, _] = translate_hermes_to_atif_events(session)
 
     assert "final_metrics" not in header["event"]["trajectory"]
+
+
+@pytest.mark.parametrize(
+    ("status", "stored", "cost", "cost_source"),
+    [
+        ("estimated", 0.40, 0.40, "estimated"),
+        ("estimated", 0.0, 0.0, "estimated"),  # a free model
+        ("included", 0.0, 0.0, "included"),  # covered by a subscription
+        ("unknown", 0.0, None, None),
+    ],
+)
+def test_cost_is_left_out_only_when_unknown(
+    status: str, stored: float, cost: float | None, cost_source: str | None
+) -> None:
+    session = {
+        **_session(_message(1, "user", "look at a.txt")),
+        "input_tokens": 50,
+        "estimated_cost_usd": stored,
+        "cost_status": status,
+    }
+    trajectory = consolidate_events(translate_hermes_to_atif_events(session), bundle=False)
+
+    metrics = trajectory.trajectory.final_metrics
+    assert metrics is not None
+    assert metrics.total_input_tokens == 50
+    assert metrics.total_cost_usd == cost
+    assert metrics.cost_source == cost_source

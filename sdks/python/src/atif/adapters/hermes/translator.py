@@ -20,11 +20,13 @@ from collections.abc import Iterator, Mapping
 from functools import partial
 from typing import Any
 
-from atif.adapters._common._helpers import normalize_timestamp, safe_int
+from atif.adapters._common._helpers import normalize_timestamp, safe_float, safe_int
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import parse_tool_args
 
 _STEP_SOURCES = {"user": "user", "assistant": "agent"}
+# Hermes stores 0 for an "unknown" cost, which would read as free, so it is left out.
+_KNOWN_COST_STATUSES = {"estimated", "included"}
 
 
 def _token_totals(session: Mapping[str, Any]) -> dict[str, int]:
@@ -46,13 +48,22 @@ def _token_totals(session: Mapping[str, Any]) -> dict[str, int]:
     }
 
 
+def _cost(session: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the session cost and its source, or an empty dict when it is not known."""
+    status = session.get("cost_status")
+    amount = session.get("estimated_cost_usd")
+    if status not in _KNOWN_COST_STATUSES or amount is None:
+        return {}
+    return {"total_cost_usd": safe_float(amount), "cost_source": status}
+
+
 def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
     """Yield a trajectory header, then the steps and actions of each message in order."""
     session_id = str(session["id"])
     make_event = partial(make_atif_event, session_id=session_id, trajectory_id=session_id)
     trajectory: dict[str, Any] = {"agent": {"name": "hermes"}}
-    if totals := _token_totals(session):
-        trajectory["final_metrics"] = totals
+    if metrics := {**_token_totals(session), **_cost(session)}:
+        trajectory["final_metrics"] = metrics
     yield make_event(
         event_id="hermes-header",
         timestamp=normalize_timestamp(session.get("started_at")),
