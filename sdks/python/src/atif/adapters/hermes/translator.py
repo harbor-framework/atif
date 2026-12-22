@@ -20,21 +20,43 @@ from collections.abc import Iterator, Mapping
 from functools import partial
 from typing import Any
 
-from atif.adapters._common._helpers import normalize_timestamp
+from atif.adapters._common._helpers import normalize_timestamp, safe_int
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import parse_tool_args
 
 _STEP_SOURCES = {"user": "user", "assistant": "agent"}
 
 
+def _token_totals(session: Mapping[str, Any]) -> dict[str, int]:
+    """Return ATIF token totals, or an empty dict when Hermes recorded no usage."""
+    uncached_input = safe_int(session.get("input_tokens"))
+    cache_read = safe_int(session.get("cache_read_tokens"))
+    cache_write = safe_int(session.get("cache_write_tokens"))
+    output = safe_int(session.get("output_tokens"))
+    if not (uncached_input or cache_read or cache_write or output):
+        return {}
+    return {
+        # Hermes keeps cached tokens out of input_tokens; ATIF's total includes them.
+        "total_input_tokens": uncached_input + cache_read + cache_write,
+        "total_cache_read_tokens": cache_read,
+        "total_cache_write_tokens": cache_write,
+        # Both formats already count reasoning as part of output.
+        "total_output_tokens": output,
+        "total_reasoning_tokens": safe_int(session.get("reasoning_tokens")),
+    }
+
+
 def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
     """Yield a trajectory header, then the steps and actions of each message in order."""
     session_id = str(session["id"])
     make_event = partial(make_atif_event, session_id=session_id, trajectory_id=session_id)
+    trajectory: dict[str, Any] = {"agent": {"name": "hermes"}}
+    if totals := _token_totals(session):
+        trajectory["final_metrics"] = totals
     yield make_event(
         event_id="hermes-header",
         timestamp=normalize_timestamp(session.get("started_at")),
-        trajectory={"agent": {"name": "hermes"}},
+        trajectory=trajectory,
     )
     for row in session["messages"]:
         message_id = f"hermes-message-{row['id']}"

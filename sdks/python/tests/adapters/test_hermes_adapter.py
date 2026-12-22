@@ -89,3 +89,34 @@ def test_tool_call_and_its_output_become_one_action() -> None:
     assert action.arguments == {"command": "ls"}
     assert action.output_text == "a.txt"
     assert trajectory.steps[1].actions == []
+
+
+def test_token_totals_count_cache_once_and_reasoning_once() -> None:
+    session = {
+        **_session(_message(1, "user", "look at a.txt")),
+        "input_tokens": 50,
+        "cache_read_tokens": 400,
+        "cache_write_tokens": 30,
+        "output_tokens": 100,
+        "reasoning_tokens": 40,
+    }
+    trajectory = consolidate_events(translate_hermes_to_atif_events(session), bundle=False)
+
+    metrics = trajectory.trajectory.final_metrics
+    assert metrics is not None
+    assert metrics.total_input_tokens == 480
+    assert metrics.total_cache_read_tokens == 400
+    assert metrics.total_cache_write_tokens == 30
+    assert metrics.total_output_tokens == 100
+    assert metrics.total_reasoning_tokens == 40
+
+
+def test_session_without_recorded_usage_has_no_token_totals() -> None:
+    session = {
+        **_session(_message(1, "user", "look at a.txt")),
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+    [header, _] = translate_hermes_to_atif_events(session)
+
+    assert "final_metrics" not in header["event"]["trajectory"]
