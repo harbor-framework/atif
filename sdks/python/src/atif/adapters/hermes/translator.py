@@ -138,7 +138,13 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
     """Yield a trajectory header, then the steps and actions of each message in order."""
     session_id = str(session["id"])
     make_event = partial(make_atif_event, session_id=session_id, trajectory_id=session_id)
-    trajectory: dict[str, Any] = {"agent": {"name": "hermes"}}
+    agent: dict[str, Any] = {"name": "hermes"}
+    # Hermes keeps one model per session, the latest, so it is not repeated on each step.
+    if model := session.get("model"):
+        agent["model"] = {"name": model}
+        if provider := session.get("billing_provider"):
+            agent["model"]["provider"] = provider
+    trajectory: dict[str, Any] = {"agent": agent}
     if metrics := {**_token_totals(session), **_cost(session)}:
         trajectory["final_metrics"] = metrics
     yield make_event(

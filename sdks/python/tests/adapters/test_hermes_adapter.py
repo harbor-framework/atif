@@ -400,3 +400,22 @@ def test_each_line_of_an_export_becomes_its_own_trajectory() -> None:
         ("first", "hello"),
         ("second", "goodbye"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("columns", "expected"),
+    [
+        (
+            {"model": "openai/gpt-5.5", "billing_provider": "nous"},
+            {"name": "openai/gpt-5.5", "provider": "nous"},
+        ),
+        ({"model": "openai/gpt-5.5", "billing_provider": None}, {"name": "openai/gpt-5.5"}),
+        ({"model": None}, None),
+    ],
+)
+def test_session_model_goes_on_the_agent(
+    columns: dict[str, Any], expected: dict[str, str] | None
+) -> None:
+    header, *_ = translate_hermes_to_atif_events({**_session(_message(1, "user", "hi")), **columns})
+
+    assert header["event"]["trajectory"]["agent"].get("model") == expected
