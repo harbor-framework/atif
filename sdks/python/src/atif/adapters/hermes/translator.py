@@ -87,15 +87,21 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
 
         source = _STEP_SOURCES.get(row["role"])
         calls = row.get("tool_calls") or []
-        if source is None or not (text or calls):
+        reasoning = row.get("reasoning") or ""
+        if source is None or not (text or calls or reasoning):
             continue
+        content: list[dict[str, Any]] = []
+        if reasoning:
+            content.append({"type": "reasoning", "reasoning": {"text": reasoning}})
+        if text:
+            content.append({"type": "text", "text": text})
         # Without a response_id, ATIF merges back-to-back agent messages into one step.
         response_id = message_id if source == "agent" else None
         yield make_event(
             event_id=message_id,
             timestamp=timestamp,
             response_id=response_id,
-            step={"source": source, "content": [{"type": "text", "text": text}] if text else []},
+            step={"source": source, "content": content},
         )
         for call in calls:
             yield make_event(

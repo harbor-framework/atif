@@ -93,6 +93,39 @@ def test_tool_call_and_its_output_become_one_action() -> None:
     assert trajectory.steps[1].actions == []
 
 
+def test_reasoning_goes_on_the_step_and_not_on_the_action() -> None:
+    call = {
+        "id": "call_7",
+        "type": "function",
+        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
+    }
+    trajectory = _convert(
+        _message(6, "assistant", "", reasoning="I'll list the files first.", tool_calls=[call]),
+        _message(7, "tool", "a.txt", tool_call_id="call_7"),
+    )
+
+    [step] = trajectory.steps
+    [reasoning] = [part.reasoning for part in step.content if part.reasoning]
+    assert reasoning.text == "I'll list the files first."
+    assert [action.action_id for action in step.actions] == ["call_7"]
+
+
+def test_reasoning_comes_before_the_text_of_its_message() -> None:
+    trajectory = _convert(_message(8, "assistant", "Fixed with B.", reasoning="Check B."))
+
+    [step] = trajectory.steps
+    assert [part.type for part in step.content] == ["reasoning", "text"]
+
+
+def test_message_with_only_reasoning_is_kept() -> None:
+    trajectory = _convert(_message(9, "assistant", "", reasoning="B is safer than A."))
+
+    [step] = trajectory.steps
+    [part] = step.content
+    assert part.reasoning is not None
+    assert part.reasoning.text == "B is safer than A."
+
+
 def test_token_totals_count_cache_once_and_reasoning_once() -> None:
     session = {
         **_session(_message(1, "user", "look at a.txt")),
