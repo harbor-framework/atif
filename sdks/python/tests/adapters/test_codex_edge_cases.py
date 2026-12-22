@@ -322,3 +322,66 @@ def test_codex_rollout_branch_context_tools_errors_and_rollback_edges() -> None:
 
     direct = cx_translator.CodexTranslator(session_id="s", trajectory_id="t")
     assert direct.feed_record("", "unknown_kind", {}) == []
+
+
+def test_codex_agent_message_is_a_user_turn_between_model_calls() -> None:
+    def item(sec: int, **payload: Any) -> dict[str, Any]:
+        return {
+            "timestamp": f"2026-12-18T12:00:0{sec}Z",
+            "type": "response_item",
+            "payload": payload,
+        }
+
+    def usage(sec: int, *, last: int, total: int) -> dict[str, Any]:
+        info = {
+            "last_token_usage": {"input_tokens": last, "output_tokens": 5},
+            "total_token_usage": {"input_tokens": total, "output_tokens": 5},
+        }
+        return {
+            "timestamp": f"2026-12-18T12:00:0{sec}Z",
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": info},
+        }
+
+    lines: list[dict[str, Any]] = [
+        item(1, type="message", role="user", content="Is the build green?"),
+        # The first model call returns only reasoning, then a subagent reports back.
+        item(2, type="reasoning", encrypted_content="sig-1"),
+        usage(3, last=100, total=100),
+        item(
+            4,
+            type="agent_message",
+            author="/root/tests",
+            recipient="/root",
+            content=[{"type": "input_text", "text": "All tests pass."}],
+        ),
+        item(5, type="message", role="assistant", content="Yes, it is green."),
+        usage(6, last=150, total=250),
+    ]
+    doc = AtifTrajectoriesDocument.model_validate(translate_codex(lines))
+    steps = doc.trajectories[0].steps
+    assert [(s.source, s.agent_name) for s in steps] == [
+        ("user", None),
+        ("agent", None),
+        ("user", "/root/tests"),
+        ("agent", None),
+    ]
+    assert steps[2].content[0].text == "All tests pass."
+    assert [s.metrics.input_tokens for s in steps if s.metrics is not None] == [100, 150]
+    final_metrics = doc.trajectories[0].trajectory.final_metrics
+    assert final_metrics is not None and final_metrics.total_input_tokens == 250
+
+    # Rolling back one turn drops the agent message and its reply, not the user's question.
+    lines.append(
+        {
+            "timestamp": "2026-12-18T12:00:07Z",
+            "type": "event_msg",
+            "payload": {"type": "thread_rolled_back", "num_turns": 1},
+        }
+    )
+    doc = AtifTrajectoriesDocument.model_validate(translate_codex(lines))
+    assert [s.source for s in doc.trajectories[0].steps] == ["user", "agent"]
+
+    # An encrypted or anonymous message still separates the two calls.
+    bare = cx_steps.build_agent_message_step("2026-12-18T12:00:04Z", {"content": []})
+    assert "agent_name" not in bare and "content" not in bare
