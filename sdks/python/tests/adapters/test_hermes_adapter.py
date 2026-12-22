@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
+from atif import adapters
 from atif.adapters._common.events import consolidate_events
 from atif.adapters.hermes.translator import translate_hermes_to_atif_events
 from atif.v2.documents import TrajectoryWithSteps
@@ -91,6 +93,16 @@ def test_tool_call_and_its_output_become_one_action() -> None:
     assert action.arguments == {"command": "ls"}
     assert action.output_text == "a.txt"
     assert trajectory.steps[1].actions == []
+
+
+def test_output_without_its_call_keeps_the_tool_name() -> None:
+    trajectory = _convert(
+        _message(1, "user", "list the files"),
+        _message(7, "tool", "a.txt", tool_call_id="call_7", tool_name="terminal"),
+    )
+
+    [action] = trajectory.steps[-1].actions
+    assert (action.name, action.output_text) == ("terminal", "a.txt")
 
 
 def test_archived_output_wins_over_its_trimmed_copy() -> None:
@@ -374,3 +386,17 @@ def test_cost_is_left_out_only_when_unknown(
     assert metrics.total_input_tokens == 50
     assert metrics.total_cost_usd == cost
     assert metrics.cost_source == cost_source
+
+
+def test_each_line_of_an_export_becomes_its_own_trajectory() -> None:
+    export = "\n".join(
+        json.dumps({**_session(_message(1, "user", text)), "id": session_id})
+        for session_id, text in [("first", "hello"), ("second", "goodbye")]
+    )
+
+    document = adapters.load_bytes(export, from_format="hermes")
+
+    assert [(t.trajectory_id, t.steps[0].content[0].text) for t in document.trajectories] == [
+        ("first", "hello"),
+        ("second", "goodbye"),
+    ]

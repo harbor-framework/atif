@@ -150,20 +150,21 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
     # The first event the model could still see: the latest summary, or the first message.
     view_start: str | None = None
     after_undone = False
+    called: set[str] = set()
     for row in _merge_copies(session["messages"]):
         message_id = f"hermes-message-{row['id']}"
         timestamp = normalize_timestamp(row.get("timestamp"))
         text = row.get("content") or ""
 
         if row["role"] == "tool":
-            yield make_event(
-                event_id=message_id,
-                timestamp=timestamp,
-                action={
-                    "action_id": row["tool_call_id"],
-                    "output": [{"type": "text", "text": text}],
-                },
-            )
+            action = {
+                "action_id": row["tool_call_id"],
+                "output": [{"type": "text", "text": text}],
+            }
+            # Hermes can lose the call but keep its output; the name is then only on this row.
+            if row["tool_call_id"] not in called and row.get("tool_name"):
+                action |= {"type": "tool", "name": row["tool_name"]}
+            yield make_event(event_id=message_id, timestamp=timestamp, action=action)
             if not _is_undone(row):
                 last_counted = message_id
                 view_start = view_start or message_id
@@ -206,6 +207,7 @@ def translate_hermes_to_atif_events(session: Mapping[str, Any]) -> Iterator[dict
         )
         last_event = message_id
         for call in calls:
+            called.add(call["id"])
             last_event = f"{message_id}-{call['id']}"
             yield make_event(
                 event_id=last_event,
