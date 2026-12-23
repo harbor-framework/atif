@@ -214,6 +214,15 @@ def translate_hermes_to_atif_events(
         message_id = f"hermes-message-{row['id']}"
         timestamp = normalize_timestamp(row.get("timestamp"))
         text = row.get("content") or ""
+        undone = _is_undone(row)
+        # The rewind is its own event because ATIF ignores a branch on an action.
+        if after_undone and not undone:
+            yield make_event(
+                event_id=f"hermes-rewind-{row['id']}",
+                timestamp=timestamp,
+                branch=_rewind_to(last_counted),
+            )
+            after_undone = False
 
         if row["role"] == "tool":
             action = {
@@ -224,23 +233,24 @@ def translate_hermes_to_atif_events(
             if row["tool_call_id"] not in called and row.get("tool_name"):
                 action |= {"type": "tool", "name": row["tool_name"]}
             yield make_event(event_id=message_id, timestamp=timestamp, action=action)
-            if not _is_undone(row):
+            if undone:
+                after_undone = True
+            else:
                 last_counted = message_id
                 view_start = view_start or message_id
             continue
 
-        undone = _is_undone(row)
         if row.get("_compressed_summary"):
             summary, text = _split_summary(text)
             summary_id = f"{message_id}-summary"
             yield make_event(
                 event_id=summary_id,
                 timestamp=timestamp,
-                branch=_rewind_to(last_counted) if after_undone and not undone else None,
                 step=_compaction_step(summary, view_start, last_counted),
             )
-            after_undone = undone
-            if not undone:
+            if undone:
+                after_undone = True
+            else:
                 last_counted = view_start = summary_id
 
         source = _STEP_SOURCES.get(row["role"])
@@ -253,14 +263,11 @@ def translate_hermes_to_atif_events(
             content.append({"type": "reasoning", "reasoning": {"text": reasoning}})
         if text:
             content.append({"type": "text", "text": text})
-        branch = _rewind_to(last_counted) if after_undone and not undone else None
-        after_undone = undone
         # Without a response_id, ATIF merges back-to-back agent messages into one step.
         response_id = message_id if source == "agent" else None
         yield make_event(
             event_id=message_id,
             timestamp=timestamp,
-            branch=branch,
             response_id=response_id,
             step={"source": source, "content": content},
         )
@@ -279,7 +286,9 @@ def translate_hermes_to_atif_events(
                     "arguments": parse_tool_args(call["function"]["arguments"]),
                 },
             )
-        if not undone:
+        if undone:
+            after_undone = True
+        else:
             last_counted = last_event
             view_start = view_start or message_id
     if after_undone:

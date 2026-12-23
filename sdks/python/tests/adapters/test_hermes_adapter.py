@@ -217,8 +217,41 @@ def test_only_the_first_row_after_a_rewind_has_a_branch() -> None:
 
     branches = {e["event"]["event_id"]: e["event"].get("branch") for e in events}
     assert {event_id: branch for event_id, branch in branches.items() if branch} == {
-        "hermes-message-5": {"reason": "rewind", "after_event_id": "hermes-message-2"}
+        "hermes-rewind-5": {"reason": "rewind", "after_event_id": "hermes-message-2"}
     }
+
+
+def _outputs_by_trajectory(*messages: dict[str, Any]) -> list[list[str | None]]:
+    """Return each trajectory's tool outputs, the main conversation first."""
+    document = consolidate_events(translate_hermes_to_atif_events(_session(*messages)))
+    return [
+        [action.output_text for step in trajectory.steps for action in step.actions]
+        for trajectory in document.trajectories
+    ]
+
+
+def test_undone_output_without_its_call_leaves_the_main_conversation() -> None:
+    output = {"tool_call_id": "call_7", "tool_name": "terminal"}
+
+    main, discarded = _outputs_by_trajectory(
+        _message(1, "user", "list the files", active=1),
+        {**_undone(2, "tool", "a.txt"), **output},
+        _message(3, "user", "list b instead", active=1),
+    )
+
+    assert (main, discarded) == ([], ["a.txt"])
+
+
+def test_kept_output_after_a_rewind_stays_in_the_main_conversation() -> None:
+    output = {"tool_call_id": "call_7", "tool_name": "terminal"}
+    rows = [
+        _message(1, "user", "list the files", active=1),
+        _undone(2, "assistant", "Which folder?"),
+        _message(3, "tool", "a.txt", active=1, **output),
+    ]
+
+    assert _outputs_by_trajectory(*rows) == [["a.txt"], []]
+    assert _texts_by_trajectory(*rows)[1] == ["Which folder?"]
 
 
 def test_rewind_at_the_start_or_end_of_a_session() -> None:
