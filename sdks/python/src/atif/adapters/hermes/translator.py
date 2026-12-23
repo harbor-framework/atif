@@ -65,6 +65,20 @@ def _cost(session: Mapping[str, Any]) -> dict[str, Any]:
     return {"total_cost_usd": safe_float(amount), "cost_source": status}
 
 
+def _environment(session: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the session's working folder and git details, or an empty dict when none are saved.
+
+    Hermes keeps one of each per session, the latest.
+    """
+    environment: dict[str, Any] = {}
+    if cwd := session.get("cwd"):
+        environment["cwd"] = cwd
+    git = {"root_dir": session.get("git_repo_root"), "branch": session.get("git_branch")}
+    if saved := {key: value for key, value in git.items() if value}:
+        environment["vcs"] = {"system": "git", **saved}
+    return environment
+
+
 def _is_undone(row: Mapping[str, Any]) -> bool:
     """Tell rows the user rewound from rows that compaction archived.
 
@@ -271,6 +285,8 @@ def translate_hermes_to_atif_events(
         if provider := session.get("billing_provider"):
             agent["model"]["provider"] = provider
     trajectory: dict[str, Any] = {"agent": agent, **_parent_link(session, starts or {})}
+    if environment := _environment(session):
+        trajectory["environments"] = [environment]
     if metrics := {**_token_totals(session), **_cost(session)}:
         trajectory["final_metrics"] = metrics
     yield make_event(

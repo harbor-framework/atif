@@ -598,6 +598,33 @@ def test_session_model_goes_on_the_agent(
     assert header["event"]["trajectory"]["agent"].get("model") == expected
 
 
+@pytest.mark.parametrize(
+    ("columns", "expected"),
+    [
+        (
+            {"cwd": "/work/app/src", "git_repo_root": "/work/app", "git_branch": "fix-a"},
+            [
+                {
+                    "cwd": "/work/app/src",
+                    "vcs": {"system": "git", "root_dir": "/work/app", "branch": "fix-a"},
+                }
+            ],
+        ),
+        ({"cwd": "/work/notes", "git_repo_root": None, "git_branch": ""}, [{"cwd": "/work/notes"}]),
+        ({"cwd": None}, None),
+    ],
+    ids=["folder in a git repository", "folder only", "no folder saved"],
+)
+def test_working_folder_and_git_details_go_on_the_environment(
+    columns: dict[str, Any], expected: list[dict[str, Any]] | None
+) -> None:
+    session = {**_session(_message(1, "user", "hi")), **columns}
+    header, *_ = translate_hermes_to_atif_events(session)
+
+    assert header["event"]["trajectory"].get("environments") == expected
+    consolidate_events(translate_hermes_to_atif_events(session), bundle=False)
+
+
 def _delegation(row_id: int, call_id: str) -> list[dict[str, Any]]:
     """Return a made-up ``delegate_task`` call and its output, which names subagent ``sa-1``."""
     call = {
