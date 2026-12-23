@@ -494,6 +494,26 @@ def test_each_line_of_an_export_becomes_its_own_trajectory() -> None:
     ]
 
 
+def test_fallback_model_and_version_reach_every_session_without_its_own() -> None:
+    export = "\n".join(
+        json.dumps({**_session(_message(1, "user", "hello")), "id": session_id, "model": model})
+        for session_id, model in [("first", None), ("second", None), ("third", "recorded-model")]
+    )
+
+    document = adapters.load_bytes(
+        export,
+        from_format="hermes",
+        options=ConvertOptions(model="fallback-model", agent_version="9.9"),
+    )
+
+    agents = [bundle.trajectory.agent for bundle in document.trajectories]
+    assert [(agent.model and agent.model.name, agent.version) for agent in agents] == [
+        ("fallback-model", "9.9"),
+        ("fallback-model", "9.9"),
+        ("recorded-model", "9.9"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("columns", "expected"),
     [

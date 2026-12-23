@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
+from atif.adapters._common.events import iter_apply_hints
 from atif.adapters.formats import ATIF_V2_EVENTS_FORMAT
 from atif.adapters.protocol import (
     ADAPTER_EXTENSION_NAMESPACE,
@@ -71,12 +72,17 @@ class HermesAdapter:
         self, stream: BinaryIO, *, options: ConvertOptions | None = None
     ) -> Iterator[dict[str, Any]]:
         """Yield the events of every session in the export, one session at a time."""
-        del options
+        opts = options or ConvertOptions()
         # A subagent can come before its parent in the file, so every session is read first.
         sessions = [json.loads(line) for line in stream if line.strip()]
         starts = {session["id"]: subagent_starts(session) for session in sessions}
         for session in sessions:
-            yield from translate_hermes_to_atif_events(session, starts=starts)
+            # The shared stream applies these only once, which would skip later sessions.
+            yield from iter_apply_hints(
+                translate_hermes_to_atif_events(session, starts=starts),
+                model=opts.model,
+                agent_version=opts.agent_version,
+            )
 
     def import_stream(
         self,
