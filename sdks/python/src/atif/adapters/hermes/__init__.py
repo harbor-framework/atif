@@ -19,6 +19,7 @@ Reads the JSONL file that ``hermes sessions export`` writes, one session per lin
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Iterator
 from typing import Any, BinaryIO, ClassVar
@@ -39,6 +40,13 @@ from .translator import subagent_starts, translate_hermes_to_atif_events
 
 # Session columns that no other supported log has together at the top level.
 _SESSION_KEYS = {"id", "source", "started_at", "cost_status", "messages"}
+
+
+def _sessions(source: BinaryIO) -> Iterator[dict[str, Any]]:
+    """Decode the export's sessions one line at a time."""
+    for line in source:
+        if line.strip():
+            yield json.loads(line)
 
 
 class HermesAdapter:
@@ -71,12 +79,18 @@ class HermesAdapter:
     def iter_events(
         self, stream: BinaryIO, *, options: ConvertOptions | None = None
     ) -> Iterator[dict[str, Any]]:
-        """Yield the events of every session in the export, one session at a time."""
+        """Yield the events of every session in the export.
+
+        A file is read twice and holds one session in memory at a time. A stream that cannot
+        go back to its start, such as a pipe, is held in memory as raw bytes.
+        """
         opts = options or ConvertOptions()
-        # A subagent can come before its parent in the file, so every session is read first.
-        sessions = [json.loads(line) for line in stream if line.strip()]
-        starts = {session["id"]: subagent_starts(session) for session in sessions}
-        for session in sessions:
+        source = stream if stream.seekable() else io.BytesIO(stream.read())
+        start = source.tell()
+        # A subagent can come before its parent, so the calls that start them are found first.
+        starts = {session["id"]: subagent_starts(session) for session in _sessions(source)}
+        source.seek(start)
+        for session in _sessions(source):
             # The shared stream applies these only once, which would skip later sessions.
             yield from iter_apply_hints(
                 translate_hermes_to_atif_events(session, starts=starts),

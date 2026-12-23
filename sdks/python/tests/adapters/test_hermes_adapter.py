@@ -16,15 +16,18 @@
 
 from __future__ import annotations
 
+import io
 import json
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 import pytest
 
 from atif import adapters
 from atif.adapters._common.events import consolidate_events
+from atif.adapters.hermes import HermesAdapter
 from atif.adapters.hermes.translator import translate_hermes_to_atif_events
 from atif.adapters.protocol import ConvertOptions
+from atif.adapters.streams import PrefixedBinaryIO
 from atif.v2.documents import TrajectoryWithSteps
 
 
@@ -586,3 +589,36 @@ def test_subagent_links_to_its_parent_and_the_call_that_started_it(
         "child": ("parent", "subagent", expected_call),
         "parent": (None, None, None),
     }
+
+
+def test_a_file_is_converted_one_session_at_a_time() -> None:
+    first, second = (
+        json.dumps({**_session(_message(1, "user", "hello")), "id": session_id}).encode() + b"\n"
+        for session_id in ("first", "second")
+    )
+    file = io.BytesIO(b"earlier bytes" + first + second)
+    file.seek(len(b"earlier bytes"))
+
+    events = HermesAdapter().iter_events(file)
+    next(events)
+
+    assert file.readline() == second
+
+
+def test_a_pipe_gives_the_same_events_as_a_file() -> None:
+    child = {
+        **_session(_message(1, "user", "count the files")),
+        "id": "child",
+        "parent_session_id": "parent",
+        "model_config": json.dumps({"_delegate_from": "parent", "_subagent_id": "sa-1"}),
+    }
+    parent = {**_session(*_delegation(5, "call_5")), "id": "parent"}
+    export = "\n".join(json.dumps(session) for session in (child, parent)).encode()
+    adapter = HermesAdapter()
+
+    from_file = list(adapter.iter_events(io.BytesIO(export)))
+    # This stream cannot go back to its start, like a pipe.
+    from_pipe = list(adapter.iter_events(cast(BinaryIO, PrefixedBinaryIO(b"", io.BytesIO(export)))))
+
+    assert from_file[0]["event"]["trajectory"]["parent_action_id"] == "call_5"
+    assert from_pipe == from_file
