@@ -22,6 +22,7 @@ from functools import partial
 from typing import Any
 
 from atif.adapters._common._helpers import normalize_timestamp, safe_float, safe_int
+from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import parse_tool_args
 
@@ -275,16 +276,21 @@ def translate_hermes_to_atif_events(
         for call in calls:
             called.add(call["id"])
             last_event = f"{message_id}-{call['id']}"
+            name = call["function"]["name"]
+            arguments = parse_tool_args(call["function"]["arguments"])
+            action = {
+                "action_id": call["id"],
+                "type": "tool",
+                "name": name,
+                "arguments": arguments,
+            }
+            if canonical := canonicalize_action(name, arguments):
+                action["canonical"] = canonical
             yield make_event(
                 event_id=last_event,
                 timestamp=timestamp,
                 response_id=response_id,
-                action={
-                    "action_id": call["id"],
-                    "type": "tool",
-                    "name": call["function"]["name"],
-                    "arguments": parse_tool_args(call["function"]["arguments"]),
-                },
+                action=action,
             )
         if undone:
             after_undone = True

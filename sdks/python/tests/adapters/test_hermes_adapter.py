@@ -24,6 +24,7 @@ import pytest
 from atif import adapters
 from atif.adapters._common.events import consolidate_events
 from atif.adapters.hermes.translator import translate_hermes_to_atif_events
+from atif.adapters.protocol import ConvertOptions
 from atif.v2.documents import TrajectoryWithSteps
 
 
@@ -448,6 +449,35 @@ def test_cost_is_left_out_only_when_unknown(
     assert metrics.total_input_tokens == 50
     assert metrics.total_cost_usd == cost
     assert metrics.cost_source == cost_source
+
+
+@pytest.mark.parametrize(
+    ("normalize", "expected"),
+    [
+        (True, ["ls", None]),
+        (False, [None, None]),
+    ],
+)
+def test_known_tools_get_a_canonical_action_unless_turned_off(
+    normalize: bool, expected: list[str | None]
+) -> None:
+    calls = [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+        for call_id, name, arguments in [
+            ("call_7", "terminal", '{"command": "ls"}'),
+            ("call_8", "clarify", '{"question": "Which folder?"}'),
+        ]
+    ]
+    export = json.dumps(_session(_message(1, "assistant", "", tool_calls=calls)))
+
+    document = adapters.load_bytes(
+        export, from_format="hermes", options=ConvertOptions(normalize=normalize)
+    )
+
+    canonical = [action.canonical for action in document.trajectories[0].steps[0].actions]
+    commands = [c.shell_command.command if c and c.shell_command else None for c in canonical]
+    assert commands == expected
+    assert canonical[1] is None
 
 
 def test_each_line_of_an_export_becomes_its_own_trajectory() -> None:
