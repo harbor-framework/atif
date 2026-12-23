@@ -29,6 +29,13 @@ from atif.adapters.hermes.translator import translate_hermes_to_atif_events
 from atif.adapters.protocol import ConvertOptions
 from atif.adapters.streams import PrefixedBinaryIO
 from atif.v2.documents import TrajectoryWithSteps
+from atif.v2.models import ContentPart
+
+_LIST_FILES = {
+    "id": "call_7",
+    "type": "function",
+    "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
+}
 
 
 def _session(*messages: dict[str, Any]) -> dict[str, Any]:
@@ -79,15 +86,10 @@ def test_back_to_back_assistant_messages_stay_separate_steps() -> None:
 
 
 def test_tool_call_and_its_output_become_one_action() -> None:
-    call = {
-        "id": "call_7",
-        "type": "function",
-        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
-    }
     trajectory = _convert(
-        _message(6, "assistant", "", tool_calls=[call]),
+        _message(6, "assistant", "", tool_calls=[_LIST_FILES]),
         _message(7, "tool", "a.txt", tool_call_id="call_7"),
-        _message(8, "assistant", "Fixed with B."),
+        _message(8, "assistant", "There is one file."),
     )
 
     assert len(trajectory.steps) == 2
@@ -110,13 +112,8 @@ def test_output_without_its_call_keeps_the_tool_name() -> None:
 
 
 def test_archived_output_wins_over_its_trimmed_copy() -> None:
-    call = {
-        "id": "call_7",
-        "type": "function",
-        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
-    }
     trajectory = _convert(
-        _message(6, "assistant", "", tool_calls=[call], active=1, compacted=0),
+        _message(6, "assistant", "", tool_calls=[_LIST_FILES], active=1, compacted=0),
         _message(7, "tool", "[output trimmed]", tool_call_id="call_7", active=1, compacted=0),
         _message(8, "assistant", "I see three files.", active=1, compacted=0),
         _message(12, "tool", "a.txt, b.txt, c.txt", tool_call_id="call_7", active=0, compacted=1),
@@ -156,19 +153,17 @@ def test_undone_rows_leave_the_main_conversation() -> None:
 
 
 def test_older_copy_of_a_kept_message_is_not_a_rewind() -> None:
-    call = {
-        "id": "call_7",
-        "type": "function",
-        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
-    }
     time = {"timestamp": 1798000100.0}
     older = {"active": 0, "compacted": 0}
     document = consolidate_events(
         translate_hermes_to_atif_events(
             _session(
-                {**_message(3, "assistant", "Listing.", tool_calls=[call], **older), **time},
+                {**_message(3, "assistant", "Listing.", tool_calls=[_LIST_FILES], **older), **time},
                 _message(4, "tool", "a.txt, b.txt, c.txt", tool_call_id="call_7", **older),
-                {**_message(20, "assistant", "Listing.", tool_calls=[call], active=1), **time},
+                {
+                    **_message(20, "assistant", "Listing.", tool_calls=[_LIST_FILES], active=1),
+                    **time,
+                },
                 _message(21, "tool", "[output trimmed]", tool_call_id="call_7", active=1),
             )
         )
@@ -325,18 +320,13 @@ def test_message_archived_twice_appears_once_before_its_summary() -> None:
 
 
 def test_tool_call_stored_with_a_summary_stays_with_the_agent() -> None:
-    call = {
-        "id": "call_7",
-        "type": "function",
-        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
-    }
     trajectory = _convert(
         _message(1, "user", "list the files"),
         _message(
             2,
             "assistant",
             "Asked to list." + _SUMMARY_END,
-            tool_calls=[call],
+            tool_calls=[_LIST_FILES],
             _compressed_summary=1,
         ),
         _message(3, "tool", "a.txt", tool_call_id="call_7"),
@@ -363,14 +353,86 @@ def test_message_text_stored_with_a_summary_keeps_its_own_step(stored: str) -> N
     assert _source_and_text(trajectory) == [("system", ["Read a.txt."]), ("user", ["fix it"])]
 
 
-def test_reasoning_goes_on_the_step_and_not_on_the_action() -> None:
-    call = {
-        "id": "call_7",
-        "type": "function",
-        "function": {"name": "terminal", "arguments": '{"command": "ls"}'},
-    }
+_IMAGE_URI = "data:image/jpeg;base64,AAAA"
+_IMAGE = {"type": "image_url", "image_url": {"url": _IMAGE_URI}}
+
+
+def _parts(content: list[ContentPart]) -> list[Any]:
+    """Return the text, image address or data of each part, in order."""
+    return [part.text or (part.source and part.source.uri) or part.data for part in content]
+
+
+def test_message_with_an_image_keeps_its_parts_in_order() -> None:
+    audio = {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+    parts = [{"type": "text", "text": "look at this"}, _IMAGE, audio]
+
+    [step] = _convert({**_message(1, "user", ""), "content": parts}).steps
+
+    assert [part.type for part in step.content] == ["text", "image", "data"]
+    assert _parts(step.content) == ["look at this", _IMAGE_URI, audio]
+    assert step.content[1].source is not None
+    assert step.content[1].source.media_type == "image/jpeg"
+
+
+def test_tool_output_with_an_image_keeps_it() -> None:
+    parts = [{"type": "text", "text": "Took a screenshot."}, _IMAGE]
     trajectory = _convert(
-        _message(6, "assistant", "", reasoning="I'll list the files first.", tool_calls=[call]),
+        _message(6, "assistant", "", tool_calls=[_LIST_FILES]),
+        {**_message(7, "tool", "", tool_call_id="call_7"), "content": parts},
+    )
+
+    [action] = trajectory.steps[0].actions
+    assert _parts(action.output or []) == ["Took a screenshot.", _IMAGE_URI]
+
+
+def test_copy_with_the_image_wins_over_the_copy_without_it() -> None:
+    parts = [{"type": "text", "text": "look at this"}, _IMAGE]
+    uid = {"message_uid": "uid-1"}
+    trajectory = _convert(
+        _message(1, "user", "look at this\n[screenshot]", active=0, compacted=1, **uid),
+        {**_message(9, "user", "", active=1, **uid), "content": parts},
+    )
+
+    [step] = trajectory.steps
+    assert _parts(step.content) == ["look at this", _IMAGE_URI]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        [
+            {"type": "text", "text": "[PRIOR CONTEXT — for reference only; not a new message]\n"},
+            {"type": "text", "text": "fix it"},
+            _IMAGE,
+            {
+                "type": "text",
+                "text": "\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\nRead a.txt.",
+            },
+        ],
+        [
+            {"type": "text", "text": "Read a.txt." + _SUMMARY_END + "\n\n"},
+            {"type": "text", "text": "fix it"},
+            _IMAGE,
+        ],
+    ],
+    ids=["message before the summary", "message after the summary"],
+)
+def test_image_stored_with_a_summary_stays_with_its_own_message(
+    stored: list[dict[str, Any]],
+) -> None:
+    summary, own = _convert(
+        {**_message(5, "user", "", _compressed_summary=1), "content": stored}
+    ).steps
+
+    assert (summary.source, _parts(summary.content)) == ("system", ["Read a.txt."])
+    assert (own.source, _parts(own.content)) == ("user", ["fix it", _IMAGE_URI])
+
+
+def test_reasoning_goes_on_the_step_and_not_on_the_action() -> None:
+    trajectory = _convert(
+        _message(
+            6, "assistant", "", reasoning="I'll list the files first.", tool_calls=[_LIST_FILES]
+        ),
         _message(7, "tool", "a.txt", tool_call_id="call_7"),
     )
 

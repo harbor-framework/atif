@@ -24,7 +24,7 @@ from typing import Any
 from atif.adapters._common._helpers import normalize_timestamp, safe_float, safe_int
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.events import make_atif_event
-from atif.adapters._common.normalize import parse_tool_args
+from atif.adapters._common.normalize import data_uri_mime, parse_tool_args
 
 _STEP_SOURCES = {"user": "user", "assistant": "agent"}
 # Hermes stores 0 for an "unknown" cost, which would read as free, so it is left out.
@@ -85,21 +85,64 @@ def _copy_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
         return ("uid", uid)
     if not (timestamp := row.get("timestamp")):
         return ("id", row["id"])
-    return (row["role"], timestamp, row.get("content"), json.dumps(row.get("tool_calls")))
+    # Content with images is a list, which cannot be part of a key as is.
+    return (row["role"], timestamp, json.dumps([row.get("content"), row.get("tool_calls")]))
 
 
-def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
-    """Yield each message once, with the output its tool first returned.
+def _content_parts(content: Any) -> list[dict[str, Any]]:
+    """Return a message's content as ATIF parts.
+
+    Hermes stores plain text as a string, and text mixed with images as a list. Any other part,
+    such as audio, is kept unchanged as data.
+    """
+    if not content:
+        return []
+    parts: list[dict[str, Any]] = []
+    for part in content if isinstance(content, list) else [content]:
+        if isinstance(part, str):
+            parts.append({"type": "text", "text": part})
+        elif part.get("type") == "text":
+            parts.append({"type": "text", "text": part.get("text") or ""})
+        elif part.get("type") == "image_url":
+            uri = part["image_url"]["url"]
+            media_type = data_uri_mime(uri, default="image/png")
+            parts.append({"type": "image", "source": {"media_type": media_type, "uri": uri}})
+        else:
+            parts.append({"type": "data", "data": part})
+    return parts
+
+
+def _has_media(row: Mapping[str, Any]) -> bool:
+    return any(part["type"] != "text" for part in _content_parts(row.get("content")))
+
+
+def _output_preference(row: Mapping[str, Any]) -> int:
+    """Rank a stored copy by how likely it holds the full tool output, lowest first.
 
     Compaction can store a message again and trim the tool output in the newer copy. The
     original is in the replaced copy if there is one, then in the archived copy.
     """
+    if _is_undone(row):  # among copies of a kept message, this is the replaced one
+        return 0
+    return 2 if row.get("active", True) else 1
+
+
+def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
+    """Yield each message once, with its images and the output its tool first returned.
+
+    Hermes usually saves an image as the text ``[screenshot]``, but compaction can store a copy
+    that still has the image, so that copy's content is used.
+    """
     rows = list(messages)
     kept = {_copy_key(row) for row in rows if not _is_undone(row)}
     outputs: dict[tuple[Any, ...], Any] = {}
-    for row in sorted(rows, key=lambda r: (bool(r.get("active", True)), bool(r.get("compacted")))):
+    for row in sorted(rows, key=_output_preference):
         if row["role"] == "tool":
             outputs.setdefault(_copy_key(row), row.get("content"))
+    with_media: dict[tuple[Any, ...], Any] = {}
+    for row in rows:
+        if _has_media(row) and not row.get("_compressed_summary"):
+            with_media.setdefault(_copy_key(row), row["content"])
     seen: set[tuple[Any, ...]] = set()
     for row in rows:
         key = _copy_key(row)
@@ -111,6 +154,8 @@ def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str
             seen.add(key)
         if row["role"] == "tool":
             row = {**row, "content": outputs[key]}
+        if key in with_media and not is_summary:
+            row = {**row, "content": with_media[key]}
         yield row
 
 
@@ -153,17 +198,44 @@ def _parent_link(
     return link
 
 
-def _split_summary(text: str) -> tuple[str, str]:
-    """Return a compaction summary and the message text stored in the same row, if any.
+def _partition(
+    parts: list[dict[str, Any]], marker: str
+) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
+    """Split ``parts`` around the first ``marker`` in their text, as ``str.partition`` does."""
+    for i, part in enumerate(parts):
+        before, found, after = part.get("text", "").partition(marker)
+        if found:
+            return (
+                [*parts[:i], {"type": "text", "text": before}],
+                True,
+                [{"type": "text", "text": after}, *parts[i + 1 :]],
+            )
+    return parts, False, []
+
+
+def _without_blank_text(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Trim the text parts and drop those left empty."""
+    trimmed = [{**p, "text": p["text"].strip()} if p["type"] == "text" else p for p in parts]
+    return [part for part in trimmed if part["type"] != "text" or part["text"]]
+
+
+def _split_summary(parts: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Return a compaction summary and the message stored in the same row, if any.
 
     Hermes puts the message either before the summary or after it.
     """
-    before, found, rest = text.partition(_PRIOR_TEXT_END)
+    before, found, rest = _partition(parts, _PRIOR_TEXT_END)
     if not found:
-        before, rest = "", text
-    summary, _, after = rest.partition(_SUMMARY_END)
-    own_text = before.removeprefix(_PRIOR_TEXT_START).strip() or after.strip()
-    return summary.strip(), own_text
+        before, rest = [], parts
+    summary, _, after = _partition(rest, _SUMMARY_END)
+    if before and before[0]["type"] == "text":
+        text = before[0]["text"].removeprefix(_PRIOR_TEXT_START)
+        before = [{"type": "text", "text": text}, *before[1:]]
+    summary_text = "\n".join(part["text"] for part in summary if part["type"] == "text")
+    # An image is never part of a summary, so one found there belongs to the message.
+    media = [part for part in summary if part["type"] != "text"]
+    own = _without_blank_text(before) or _without_blank_text(after)
+    return summary_text.strip(), own + media
 
 
 def _compaction_step(summary: str, start: str | None, end: str | None) -> dict[str, Any]:
@@ -214,7 +286,7 @@ def translate_hermes_to_atif_events(
     for row in _merge_copies(session["messages"]):
         message_id = f"hermes-message-{row['id']}"
         timestamp = normalize_timestamp(row.get("timestamp"))
-        text = row.get("content") or ""
+        parts = _content_parts(row.get("content"))
         undone = _is_undone(row)
         # The rewind is its own event because ATIF ignores a branch on an action.
         if after_undone and not undone:
@@ -228,7 +300,7 @@ def translate_hermes_to_atif_events(
         if row["role"] == "tool":
             action = {
                 "action_id": row["tool_call_id"],
-                "output": [{"type": "text", "text": text}],
+                "output": parts or [{"type": "text", "text": ""}],
             }
             # Hermes can lose the call but keep its output; the name is then only on this row.
             if row["tool_call_id"] not in called and row.get("tool_name"):
@@ -242,7 +314,7 @@ def translate_hermes_to_atif_events(
             continue
 
         if row.get("_compressed_summary"):
-            summary, text = _split_summary(text)
+            summary, parts = _split_summary(parts)
             summary_id = f"{message_id}-summary"
             yield make_event(
                 event_id=summary_id,
@@ -257,13 +329,12 @@ def translate_hermes_to_atif_events(
         source = _STEP_SOURCES.get(row["role"])
         calls = row.get("tool_calls") or []
         reasoning = row.get("reasoning") or ""
-        if source is None or not (text or calls or reasoning):
+        if source is None or not (parts or calls or reasoning):
             continue
         content: list[dict[str, Any]] = []
         if reasoning:
             content.append({"type": "reasoning", "reasoning": {"text": reasoning}})
-        if text:
-            content.append({"type": "text", "text": text})
+        content += parts
         # Without a response_id, ATIF merges back-to-back agent messages into one step.
         response_id = message_id if source == "agent" else None
         yield make_event(
