@@ -176,6 +176,35 @@ def test_older_copy_of_a_kept_message_is_not_a_rewind() -> None:
     assert action.output_text == "a.txt, b.txt, c.txt"
 
 
+def test_older_copy_with_other_text_is_matched_by_its_message_uid() -> None:
+    shared = {"timestamp": 1798000100.0, "message_uid": "uid-1"}
+
+    assert _texts_by_trajectory(
+        {**_undone(3, "assistant", "Listing the files."), **shared},
+        {**_message(20, "assistant", "[text trimmed]", active=1), **shared},
+    ) == [["[text trimmed]"]]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({"message_uid": "uid-1"}, {"message_uid": "uid-2", "content": "On it."}),
+        ({}, {}),
+    ],
+    ids=["same text, different message_uid", "different text, no message_uid"],
+)
+def test_messages_sharing_a_timestamp_are_all_kept(
+    first: dict[str, Any], second: dict[str, Any]
+) -> None:
+    time = {"timestamp": 1798000100.0}
+    rows = [
+        {**_message(1, "assistant", "On it."), **time, **first},
+        {**_message(2, "assistant", "I read a.txt."), **time, **second},
+    ]
+
+    assert _texts_by_trajectory(*rows) == [[row["content"] for row in rows]]
+
+
 def test_only_the_first_row_after_a_rewind_has_a_branch() -> None:
     events = translate_hermes_to_atif_events(
         _session(

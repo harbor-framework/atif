@@ -73,10 +73,18 @@ def _is_undone(row: Mapping[str, Any]) -> bool:
 
 
 def _copy_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Return what every stored copy of one message has in common."""
+    """Return a key that only stored copies of the same message share.
+
+    Hermes gives each message a ``message_uid`` and keeps it on every copy. Exports from before
+    that field have no such ID, so there only a row with the same time and content is a copy.
+    """
     if row["role"] == "tool":
         return ("tool", row["tool_call_id"])
-    return (row["role"], row.get("timestamp") or row["id"])
+    if uid := row.get("message_uid"):
+        return ("uid", uid)
+    if not (timestamp := row.get("timestamp")):
+        return ("id", row["id"])
+    return (row["role"], timestamp, row.get("content"), json.dumps(row.get("tool_calls")))
 
 
 def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
@@ -94,7 +102,7 @@ def _merge_copies(messages: Iterable[Mapping[str, Any]]) -> Iterator[Mapping[str
     seen: set[tuple[Any, ...]] = set()
     for row in rows:
         key = _copy_key(row)
-        # A summary can reuse the timestamp of a message it does not repeat.
+        # Hermes can store a summary inside a copy of an earlier message, so it is never skipped.
         is_summary = bool(row.get("_compressed_summary"))
         if key in kept and (_is_undone(row) or (key in seen and not is_summary)):
             continue
