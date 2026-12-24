@@ -68,6 +68,7 @@ _EXCLUDED_CODEX_KEYS = frozenset(
         "resourceLogs",
         "resource_logs",
         "schema_version",
+        "trajectory_format",  # mini-swe-agent trajectory documents
     }
 )
 _NON_CODEX_MODEL_MARKERS = ("claude", "anthropic", "gemini")

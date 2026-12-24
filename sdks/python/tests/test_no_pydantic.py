@@ -785,6 +785,7 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         "claude-code",
         "codex",
         "cursor-cli",
+        "mini-swe-agent",
         "otel",
     }
 
