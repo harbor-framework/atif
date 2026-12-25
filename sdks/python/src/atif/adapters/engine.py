@@ -66,6 +66,7 @@ from atif.adapters.protocol import (
 from atif.adapters.registry import (
     AdapterRegistry,
     _coerce_bytes,
+    _detect_atif_past_sample,
     _read_detect_sample_from_binary,
     _stream_filename,
 )
@@ -649,6 +650,8 @@ def _resolve_stream_source(
 
     initial_nonempty = bool(sample.strip())
     detected = registry.detect_source_bytes(sample, filename=filename)
+    if detected is None and seekable:
+        detected = _detect_atif_past_sample(source, filename)
     if detected is None:
         target = f" for {filename}" if filename else ""
         raise UnsupportedFormatError(
