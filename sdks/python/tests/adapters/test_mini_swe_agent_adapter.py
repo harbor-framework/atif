@@ -435,7 +435,11 @@ def test_format_error_keeps_the_rejected_turn_and_its_cost() -> None:
     unreadable = {
         "role": "user",
         "content": "Format error.",
-        "extra": {"interrupt_type": "FormatError", "response": "<ModelResponse object>"},
+        "extra": {
+            "interrupt_type": "FormatError",
+            "cost": 0.5,
+            "response": "<ModelResponse object>",
+        },
     }
     traj = _load(_doc([error, text_error, unreadable, _exit("RepeatedFormatError")]))
     assert [s.source for s in traj.steps] == [
@@ -445,8 +449,14 @@ def test_format_error_keeps_the_rejected_turn_and_its_cost() -> None:
         "system",
         "agent",
         "system",
+        "agent",
         "system",
     ]
+    # mini-swe-agent saves the text form of a response that it cannot serialize. The turn
+    # and its cost are kept.
+    saved_as_text = traj.steps[6]
+    assert saved_as_text.content[0].text == "<ModelResponse object>"
+    assert saved_as_text.metrics is not None and saved_as_text.metrics.cost_usd == 0.5
     turn = traj.steps[2]
     assert turn.stop_reason == "errored"
     assert turn.error is not None
@@ -463,6 +473,64 @@ def test_format_error_keeps_the_rejected_turn_and_its_cost() -> None:
     assert traj.trajectory.status == "failed"
     assert traj.trajectory.error is not None
     assert traj.trajectory.error.code == "RepeatedFormatError"
+
+
+def test_format_error_reads_model_response_when_the_response_has_no_message() -> None:
+    error = {
+        "role": "user",
+        "content": "Expected exactly 1 action, found 0.",
+        "extra": {
+            "interrupt_type": "FormatError",
+            "cost": 0.25,
+            "response": {"id": "gen-empty", "usage": {"prompt_tokens": 30, "completion_tokens": 4}},
+            "model_response": "No command here.",
+        },
+    }
+    turn = _load(_doc([error])).steps[2]
+    assert (turn.source, turn.stop_reason) == ("agent", "errored")
+    assert turn.content[0].text == "No command here."
+    assert turn.metrics is not None
+    assert (turn.metrics.input_tokens, turn.metrics.cost_usd) == (30, 0.25)
+
+
+def test_refusal_text_is_kept_and_sets_the_stop_reason() -> None:
+    refused = {
+        "id": "gen-refused",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": None, "refusal": "I cannot help."},
+            }
+        ],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 4},
+    }
+    error = {
+        "role": "user",
+        "content": "No tool calls found in the response.",
+        "extra": {"interrupt_type": "FormatError", "response": refused},
+    }
+    turn = _load(_doc([error])).steps[2]
+    assert turn.content[0].text == "I cannot help."
+    assert turn.stop_reason == "refused"
+    assert turn.error is not None and turn.error.code == "format_error"
+
+    # The Responses API carries a refusal as a content part of a message item.
+    response = {
+        "object": "response",
+        "id": "resp-refused",
+        "output": [
+            {"type": "message", "content": [{"type": "refusal", "refusal": "I cannot help."}]}
+        ],
+        "extra": {"timestamp": T0 + 1},
+    }
+    turn = _load(_doc([response])).steps[2]
+    assert (turn.content[0].text, turn.stop_reason) == ("I cannot help.", "refused")
+
+    # A turn whose calls ran did not stop on a refusal.
+    mixed = _assistant([_call("c1", "ls")], at=1)
+    mixed["refusal"] = "I should not."
+    turn = _load(_doc([mixed, _tool("c1", at=2)])).steps[2]
+    assert (turn.stop_reason, turn.content[0].text) == ("tools", "I should not.")
 
 
 def test_compaction_step_carries_range_summary_and_metrics() -> None:
@@ -503,6 +571,12 @@ def test_compaction_step_carries_range_summary_and_metrics() -> None:
     assert (step.compaction.step_id_start, step.compaction.step_id_end) == (3, 3)
     assert step.metrics is not None
     assert (step.metrics.input_tokens, step.metrics.cost_usd) == (900, 0.5)
+
+    # A corrupt range is cut to the messages before the compaction message, not walked.
+    compaction["extra"]["compaction"]["replaced_messages"] = [-7, 10**6]
+    events = translate_mini_swe_agent_to_atif_events(doc, session_id="s1")
+    clamped = events[-1]["event"]["step"]["compaction"]
+    assert (clamped["event_id_start"], clamped["event_id_end"]) == ("msa-s-2", "msa-tr-5")
 
 
 @pytest.mark.parametrize(
@@ -587,6 +661,31 @@ def test_unexecuted_placeholder_and_raised_command() -> None:
     assert skipped.canonical.shell_command.exit_code is None
     assert skipped.output and skipped.end_time == "2026-10-30T12:00:02Z"
 
+    # A return code beyond 32 bits marks a failure and is not copied as an exit code.
+    huge = _tool("c1", at=2, returncode=2**31, output="boom")
+    action = _load(_doc([_assistant([_call("c1", "sleep 9")], at=1), huge])).steps[2].actions[0]
+    assert action.errored is True
+    assert action.canonical is not None and action.canonical.shell_command is not None
+    assert action.canonical.shell_command.exit_code is None
+
+    padded = _tool("c1", at=2, returncode=-1, exception="  Command 'sleep 9' timed out\n")
+    doc = _doc([_assistant([_call("c1", "sleep 9")], at=1), padded])
+    error = _load(doc).steps[2].actions[0].error
+    assert error is not None and error.message == "Command 'sleep 9' timed out"
+
+
+def test_exit_event_takes_the_time_of_the_exit_message() -> None:
+    turn = [_assistant([_call("c1", "ls")], at=1), _tool("c1", at=2)]
+    timed = _exit("Submitted")
+    timed["extra"]["timestamp"] = T0 + 7
+    events = translate_mini_swe_agent_to_atif_events(_doc([*turn, timed]), session_id="s1")
+    assert events[-1]["event"]["timestamp"] == "2026-10-30T12:00:07Z"
+    # An exit message without a time keeps the time of the last message.
+    events = translate_mini_swe_agent_to_atif_events(
+        _doc([*turn, _exit("Submitted")]), session_id="s1"
+    )
+    assert events[-1]["event"]["timestamp"] == "2026-10-30T12:00:02Z"
+
 
 def test_orphan_result_and_reused_call_ids() -> None:
     doc = _doc(
@@ -612,6 +711,36 @@ def test_orphan_result_and_reused_call_ids() -> None:
     stray = {"role": "user", "content": "out", "extra": {"raw_output": "out", "returncode": 0}}
     lone = _load(_doc([stray])).steps[2].actions[0]
     assert (lone.action_id, lone.name, lone.output[0].text) == ("msa-orphan-2", "bash", "out")
+
+
+def test_reused_call_id_pairs_with_the_latest_turn() -> None:
+    # The first turn's call gets no result, and the next turn reuses its ID.
+    doc = _doc(
+        [
+            _assistant([_call("c1", "ls")], at=1),
+            _assistant([_call("c1", "pwd")], at=2),
+            _tool("c1", at=3, output="second"),
+        ]
+    )
+    traj = _load(doc)
+    unanswered, answered = traj.steps[2].actions[0], traj.steps[3].actions[0]
+    assert unanswered.action_id == "c1" and not unanswered.output
+    assert (answered.action_id, answered.arguments) == ("c1#3-1", {"command": "pwd"})
+    assert answered.output[0].text == '{"returncode": 0, "output": "second"}'
+
+    # A call ID that no later turn reuses still pairs with its own call.
+    doc = _doc(
+        [
+            _assistant([_call("c1", "ls")], at=1),
+            _assistant([_call("c2", "pwd")], at=2),
+            _tool("c1", at=3, output="first"),
+            _tool("c2", at=4, output="second"),
+        ]
+    )
+    traj = _load(doc)
+    first, second = traj.steps[2].actions[0], traj.steps[3].actions[0]
+    assert first.output[0].text == '{"returncode": 0, "output": "first"}'
+    assert second.output[0].text == '{"returncode": 0, "output": "second"}'
 
 
 def test_repeated_response_id_does_not_merge_model_calls() -> None:
@@ -677,8 +806,29 @@ def test_reasoning_forms_and_provider_prefix_of_the_model() -> None:
     fallback["reasoning_content"] = "Then read."
     # The configured model carries a provider prefix that the provider's answer drops.
     fallback["extra"]["response"]["model"] = "gpt-test"
-    traj = _load(_doc([thinking, _tool("c1", at=2), fallback, _tool("c2", at=4)]))
+    # mini-swe-agent's OpenRouter model class keeps the provider's own key, ``reasoning``.
+    openrouter = _assistant([_call("c3", "ls")], at=5)
+    openrouter["reasoning"] = "Check again."
+    openrouter["reasoning_content"] = "  "
+    messages = [thinking, _tool("c1", at=2), fallback, _tool("c2", at=4), openrouter]
+    traj = _load(_doc([*messages, _tool("c3", at=6)]))
     first, second = traj.steps[2], traj.steps[3]
+    assert traj.steps[4].content[0].reasoning is not None
+    assert traj.steps[4].content[0].reasoning.text == "Check again."
+
+    # A redacted thinking block has no text; its opaque data is the signature.
+    redacted = _assistant([_call("c4", "ls")], at=7)
+    redacted["thinking_blocks"] = [{"type": "redacted_thinking", "data": "ENCRYPTED"}]
+    step = _load(_doc([redacted, _tool("c4", at=8)])).steps[2]
+    assert step.content[0].reasoning is not None
+    assert (step.content[0].reasoning.text, step.content[0].reasoning.signature) == (
+        None,
+        "ENCRYPTED",
+    )
+    # Reasoning text beside a redacted block is kept as well.
+    redacted["reasoning_content"] = "Visible part."
+    step = _load(_doc([redacted, _tool("c4", at=8)])).steps[2]
+    assert [p.reasoning.text for p in step.content if p.reasoning] == [None, "Visible part."]
     assert [p.type for p in first.content] == ["reasoning", "action"]
     assert first.content[0].reasoning is not None
     assert (first.content[0].reasoning.text, first.content[0].reasoning.signature) == (
@@ -721,20 +871,26 @@ def test_session_ids_and_output_are_deterministic() -> None:
     assert derive_session_id(explicit_id=" given ", filename="x.traj.json") == "given"
     assert derive_session_id(filename="runs/django__django-1.traj.json") == "django__django-1"
     assert derive_session_id(filename="C:\\runs\\case-7.trajectory.json") == "case-7"
-    # Names that every run shares do not identify a session: the content does.
-    generic = derive_session_id(filename="agent/mini-swe-agent.trajectory.json", raw_text=raw)
-    assert generic == derive_session_id(filename="last_mini_run.traj.json", raw_text=raw)
+    # Names that every run shares do not identify a session: the start of the run does.
+    generic = derive_session_id(filename="agent/mini-swe-agent.trajectory.json", document=doc)
+    assert generic == derive_session_id(filename="last_mini_run.traj.json", document=doc)
     assert generic.startswith("mini-swe-agent-") and len(generic) == len("mini-swe-agent-") + 12
-    assert generic != derive_session_id(filename="last_mini_run.traj.json", raw_text=raw + " ")
+    # mini-swe-agent saves after every step: the ID stays the same while the log grows.
+    grown = _doc([*doc["messages"][2:], _assistant([_call("c2", "pwd")], at=3), _exit("Submitted")])
+    assert generic == derive_session_id(filename="last_mini_run.traj.json", document=grown)
+    # Another run of the same task starts with another first model turn.
+    rerun = _doc([_assistant([_call("c1", "ls")], at=60), _tool("c1", at=61)])
+    assert generic != derive_session_id(filename="last_mini_run.traj.json", document=rerun)
 
     first = translate_mini_swe_agent_to_atif_events(raw, filename="last_mini_run.traj.json")
     second = translate_mini_swe_agent_to_atif_events(raw.encode(), filename="other/traj.json")
     assert first == second
     assert first[0]["session_id"] == first[0]["trajectory_id"] == generic
 
-    # A parsed document gets the same kind of ID, from its content.
+    # A parsed document gets the same ID as its text.
     parsed = translate_mini_swe_agent_to_atif_events(doc)[0]["session_id"]
     assert parsed == translate_mini_swe_agent_to_atif_events(json.loads(raw))[0]["session_id"]
+    assert parsed == generic
     other = _doc([_assistant([_call("c1", "pwd")], at=1)])
     assert parsed != translate_mini_swe_agent_to_atif_events(other)[0]["session_id"]
     assert parsed.startswith("mini-swe-agent-") and not parsed.endswith("e3b0c44298fc")
@@ -782,6 +938,27 @@ def test_session_store_discovers_trajectory_files(tmp_path: Path) -> None:
 
     refs = adapters.discover_sessions("mini-swe-agent", roots=(tmp_path,))
     assert {ref.path for ref in refs} == {named, harbor}
+    # Each ref carries the session ID that its conversion emits: the run name, or a hash of
+    # the content for a file name that every run shares.
+    ids = {ref.path: ref.session_id for ref in refs if ref.path is not None}
+    assert ids[named] == "case-1"
+    assert ids[harbor] == derive_session_id(filename=harbor.name, document=json.loads(doc))
+    assert ids[harbor].startswith("mini-swe-agent-")
+    for path, session_id in ids.items():
+        assert adapters.load(path).trajectories[0].session_id == session_id
+        by_id = adapters.load_session("mini-swe-agent", session_id, location=tmp_path)
+        assert by_id.trajectories[0].session_id == session_id
+    # A later save of the same run keeps the ID of its ref, and the session still converts
+    # through the store's own import path.
+    more = _doc([_assistant([_call("c1", "ls")], at=1), _tool("c1", at=2), _exit("Submitted")])
+    harbor.write_text(json.dumps(more, indent=2), encoding="utf-8")
+    with MiniSweAgentAdapter().open(tmp_path) as session:
+        later = {ref.path: ref for ref in session.discover()}
+        assert later[harbor].session_id == ids[harbor]
+        buffer = io.BytesIO()
+        import_session: Any = getattr(session, "import_session")  # noqa: B009
+        import_session(later[harbor], buffer)
+        assert ids[harbor].encode() in buffer.getvalue()
 
     out = tmp_path / "out.atif.jsonl"
     result = adapters.convert(harbor, out, from_format="mini-swe-agent")

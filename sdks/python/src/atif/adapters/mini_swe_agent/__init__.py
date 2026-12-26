@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
+from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
@@ -28,11 +31,67 @@ from atif.adapters.protocol import (
     ConvertOptions,
     ConvertResult,
     EmitsFormat,
+    PathLike,
+    SessionRef,
+    StoreSession,
 )
 from atif.adapters.streams import write_event_stream
 
-from .parser import looks_like_mini_swe_agent
+from .parser import (
+    decode_raw_text,
+    derive_session_id,
+    load_trajectory_document,
+    looks_like_mini_swe_agent,
+    session_stem,
+)
 from .translator import translate_mini_swe_agent_to_atif_events
+
+
+def _file_session_id(path: Path) -> str:
+    """Return the session ID that a conversion of ``path`` emits.
+
+    A file name that names the run is the ID. A name shared by every run
+    (``last_mini_run.traj.json``) takes its ID from the content, so only such a file is read.
+    """
+    if stem := session_stem(path.name):
+        return stem
+    try:
+        document = load_trajectory_document(decode_raw_text(path.read_bytes()))
+    except OSError:
+        document = None
+    return derive_session_id(document=document)
+
+
+class _MiniSweAgentStoreSession:
+    """File store session whose refs carry the session ID that their conversion emits.
+
+    The default file session names a ref by ``Path.stem``, which keeps ``.traj`` from the
+    two-part ``.traj.json`` suffix and never matches the ID of a file with a shared name.
+    Everything but discovery passes through to that session.
+    """
+
+    def __init__(self, inner: StoreSession) -> None:
+        self._inner = inner
+
+    def discover(self) -> list[SessionRef]:
+        return [
+            replace(ref, session_id=_file_session_id(ref.path)) if ref.path is not None else ref
+            for ref in self._inner.discover()
+        ]
+
+    def iter_events(
+        self, ref: SessionRef, *, options: ConvertOptions | None = None
+    ) -> Iterator[dict[str, Any]]:
+        return self._inner.iter_events(ref, options=options)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __getattr__(self, name: str) -> Any:
+        # ``import_session`` and any other method of the wrapped file session.
+        if name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
 
 
 class MiniSweAgentAdapter(FilesystemSessionMixin):
@@ -61,6 +120,17 @@ class MiniSweAgentAdapter(FilesystemSessionMixin):
 
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         return looks_like_mini_swe_agent(sample)
+
+    def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
+        """Open a :class:`StoreSession` whose refs carry the converted session ID."""
+        files = super().open(location)
+
+        @contextmanager
+        def _ctx() -> Generator[StoreSession, None, None]:
+            with files as session:
+                yield _MiniSweAgentStoreSession(session)
+
+        return _ctx()
 
     def iter_events(
         self, stream: BinaryIO, *, options: ConvertOptions | None = None

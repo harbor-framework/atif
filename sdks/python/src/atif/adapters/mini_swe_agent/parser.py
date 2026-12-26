@@ -39,6 +39,7 @@ _SESSION_SUFFIXES: tuple[str, ...] = (".traj.json", ".trajectory.json", ".json",
 _GENERIC_STEMS = frozenset(
     {"mini-swe-agent", "last_mini_run", "last_swebench_single_run", "trajectory", "traj"}
 )
+_SESSION_ID_MESSAGES = 3
 _ATIF_RECORD_TYPES = frozenset({"meta", "event", "session", "trajectory", "step"})
 _TOP_KEY_RE = re.compile(r'^\{\s*"(?:info|messages|trajectory_format)"\s*:')
 _FORMAT_MARKER_RE = re.compile(
@@ -128,26 +129,38 @@ def looks_like_mini_swe_agent(raw: str | bytes) -> bool:
     return bool(_TOP_KEY_RE.match(stripped)) and bool(_FORMAT_MARKER_RE.search(stripped))
 
 
-def derive_session_id(*, explicit_id: str = "", filename: str = "", raw_text: str = "") -> str:
+def derive_session_id(
+    *, explicit_id: str = "", filename: str = "", document: Mapping[str, Any] | None = None
+) -> str:
     """Resolve a deterministic session ID from the caller's hint, the file name, or the content.
 
     The saved document holds no session identifier. A file name that names the run is used
     as is. Names shared by every run (``last_mini_run.traj.json``, Harbor's
-    ``mini-swe-agent.trajectory.json``) fall back to a hash of the whole document.
+    ``mini-swe-agent.trajectory.json``) fall back to a hash of the first messages of the run:
+    the system prompt, the task and the first model turn, which carries a time and a
+    response ID. mini-swe-agent saves after every step, and this ID stays the same while the
+    log grows.
     """
     if explicit_id.strip():
         return explicit_id.strip()
-    if filename:
-        name = PurePosixPath(filename.replace("\\", "/")).name
-        for suffix in _SESSION_SUFFIXES:
-            if name.lower().endswith(suffix):
-                name = name[: -len(suffix)]
-                break
-        stem = name.strip()
-        if stem and stem.lower() not in _GENERIC_STEMS:
-            return stem
-    digest = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()[:12]
+    if stem := session_stem(filename):
+        return stem
+    messages = mapping(document).get("messages")
+    head = messages[:_SESSION_ID_MESSAGES] if isinstance(messages, list) else []
+    text = json.dumps(head, sort_keys=True, default=str)
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"{AGENT_NAME}-{digest}"
+
+
+def session_stem(filename: str) -> str | None:
+    """Return the part of ``filename`` that names one run, or ``None`` for a shared name."""
+    name = PurePosixPath(filename.replace("\\", "/")).name
+    for suffix in _SESSION_SUFFIXES:
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    stem = name.strip()
+    return stem if stem and stem.lower() not in _GENERIC_STEMS else None
 
 
 def mapping(value: Any) -> Mapping[str, Any]:
@@ -204,12 +217,16 @@ def content_parts(content: Any) -> list[dict[str, Any]]:
         elif btype == "input_image":
             if part := _media_part(block.get("image_url")):
                 parts.append(part)
-        elif btype in ("thinking", "reasoning"):
+        elif btype in ("thinking", "reasoning", "redacted_thinking"):
+            # A redacted block holds no text; its opaque ``data`` is kept as the signature.
             reasoning = reasoning_part(
-                block.get("thinking") or block.get("text"), block.get("signature")
+                block.get("thinking") or block.get("text"),
+                block.get("signature") or block.get("data"),
             )
             if reasoning is not None:
                 parts.append(reasoning)
+        elif btype == "refusal" and (text := non_empty_str(block.get("refusal"))):
+            parts.append({"text": text})
     return parts
 
 

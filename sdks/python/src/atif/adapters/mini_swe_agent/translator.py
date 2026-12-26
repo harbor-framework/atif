@@ -28,7 +28,7 @@ model class that made the run:
 
 from __future__ import annotations
 
-import json
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -100,7 +100,10 @@ class MiniSweAgentTranslator:
         self._pending: deque[str] = deque()
         self._by_native_id: dict[str, deque[str]] = {}
         self._canonical_types: dict[str, str] = {}
+        self._native_of: dict[str, str] = {}
         self._message_events: dict[int, tuple[str, str]] = {}
+        # Indexes of the messages that emitted an event, in ascending order.
+        self._message_order: list[int] = []
         self._exit: Mapping[str, Any] | None = None
 
     # ------------------------------------------------------------------ plumbing
@@ -133,6 +136,8 @@ class MiniSweAgentTranslator:
             )
         )
         if index is not None:
+            if index not in self._message_events:
+                self._message_order.append(index)
             first, _ = self._message_events.get(index, (event_id, event_id))
             self._message_events[index] = (first, event_id)
         return event_id
@@ -165,16 +170,19 @@ class MiniSweAgentTranslator:
         if native_id:
             queue = self._by_native_id.get(native_id)
             if queue:
-                action_id = queue.popleft()
+                # A provider can reuse a call ID in a later turn. The result then belongs to
+                # the latest turn's call, not to a call that an earlier turn left unanswered.
+                action_id = next((c for c in queue if c in self._pending), queue[0])
+                queue.remove(action_id)
                 if action_id in self._pending:
                     self._pending.remove(action_id)
                 return action_id, False
             return self._new_action_id(native_id, index, 1), True
         if self._pending:
             action_id = self._pending.popleft()
-            for queue in self._by_native_id.values():
-                if action_id in queue:
-                    queue.remove(action_id)
+            queue = self._by_native_id.get(self._native_of.get(action_id, ""))
+            if queue and action_id in queue:
+                queue.remove(action_id)
             return action_id, False
         return self._new_action_id(f"msa-orphan-{index}", index, 1), True
 
@@ -242,6 +250,7 @@ class MiniSweAgentTranslator:
                 self._pending.append(action_id)
                 if native_id:
                     self._by_native_id.setdefault(native_id, deque()).append(action_id)
+                    self._native_of[action_id] = native_id
             actions.append(action)
             markers.append({"type": "action", "action_id": action_id})
         return actions, markers
@@ -277,13 +286,23 @@ class MiniSweAgentTranslator:
         parts: list[dict[str, Any]] = []
         blocks = message.get("thinking_blocks")
         for block in blocks if isinstance(blocks, list) else []:
+            # A redacted block holds no text; its opaque ``data`` is kept as the signature.
             if isinstance(block, Mapping) and (
-                part := reasoning_part(block.get("thinking"), block.get("signature"))
+                part := reasoning_part(
+                    block.get("thinking"), block.get("signature") or block.get("data")
+                )
             ):
                 parts.append(part)
-        if not parts and (part := reasoning_part(message.get("reasoning_content"))):
+        # litellm names the reasoning text ``reasoning_content``; OpenRouter names it ``reasoning``.
+        has_text = any(part["reasoning"].get("text") for part in parts)
+        if not has_text and (
+            part := reasoning_part(message.get("reasoning_content"))
+            or reasoning_part(message.get("reasoning"))
+        ):
             parts.append(part)
         parts.extend(content_parts(message.get("content")))
+        if refusal := non_empty_str(message.get("refusal")):
+            parts.append({"text": refusal})
         calls: list[_Call] = []
         raw_calls = message.get("tool_calls")
         for call in raw_calls if isinstance(raw_calls, list) else []:
@@ -353,6 +372,8 @@ class MiniSweAgentTranslator:
         explicit = response_stop_reason(response)
         if explicit and explicit not in ("completed", "tools"):
             stop_reason = explicit
+        elif not actions and self._refused(message):
+            stop_reason = "refused"
         elif rejected is not None:
             stop_reason = "errored"
         elif actions:
@@ -374,6 +395,23 @@ class MiniSweAgentTranslator:
         if metrics := self._metrics(response.get("usage"), extra.get("cost")):
             step["metrics"] = metrics
         self._push("a", ts, index, response_id=self._response_id(response.get("id")), step=step)
+
+    @staticmethod
+    def _refused(message: Mapping[str, Any]) -> bool:
+        """True when the turn carries refusal text: a chat ``refusal`` or a refusal part."""
+        if non_empty_str(message.get("refusal")):
+            return True
+        output = message.get("output")
+        for holder in (message, *(output if isinstance(output, list) else [])):
+            content = holder.get("content") if isinstance(holder, Mapping) else None
+            for part in content if isinstance(content, list) else []:
+                if (
+                    isinstance(part, Mapping)
+                    and part.get("type") == "refusal"
+                    and non_empty_str(part.get("refusal"))
+                ):
+                    return True
+        return False
 
     def _is_configured_model(self, name: str) -> bool:
         """True when ``name`` is the configured model, with or without its provider prefix."""
@@ -411,11 +449,13 @@ class MiniSweAgentTranslator:
         if not not_executed:
             errored = exception_info is not None or exit_code not in (None, 0)
             action["errored"] = errored
-            if canonical := exit_code_canonical(self._canonical_types.get(action_id), exit_code):
+            # An exit code is a signed 32-bit value; a larger number still marks a failure.
+            in_range = exit_code if exit_code is not None and abs(exit_code) < 2**31 else None
+            if canonical := exit_code_canonical(self._canonical_types.get(action_id), in_range):
                 action["canonical"] = canonical
             if errored:
                 text = (
-                    exception_info
+                    (exception_info or "").strip()
                     or (non_empty_str(extra.get("raw_output")) or "").strip()
                     or parts_text(parts).strip()
                     or "Command failed"
@@ -443,12 +483,12 @@ class MiniSweAgentTranslator:
         if isinstance(replaced, list) and len(replaced) == 2:
             start, end = safe_optional_int(replaced[0]), safe_optional_int(replaced[1])
             if start is not None and end is not None:
-                covered = [
-                    self._message_events[i] for i in range(start, end) if i in self._message_events
-                ]
-                if covered:
-                    info["event_id_start"] = covered[0][0]
-                    info["event_id_end"] = covered[-1][1]
+                # Only earlier messages have events here, and a corrupt range is never walked.
+                first = bisect_left(self._message_order, start)
+                last = bisect_left(self._message_order, end) - 1
+                if first <= last:
+                    info["event_id_start"] = self._message_events[self._message_order[first]][0]
+                    info["event_id_end"] = self._message_events[self._message_order[last]][1]
         step: dict[str, Any] = {"source": "system", "compaction": info}
         if parts := content_parts(message.get("content")):
             step["content"] = parts
@@ -481,7 +521,11 @@ class MiniSweAgentTranslator:
                     **mapping(mapping(first).get("message")),
                     "extra": {"response": response, "cost": extra.get("cost")},
                 }
-        elif text := non_empty_str(extra.get("model_response")):
+                # A response without a message still bills; the text form keeps the reply apart.
+                if first is None and (text := non_empty_str(extra.get("model_response"))):
+                    turn["content"] = text
+        elif text := non_empty_str(extra.get("model_response")) or non_empty_str(response):
+            # mini-swe-agent saves ``repr(response)`` when it cannot serialize the response.
             turn = {"content": text, "extra": {"cost": extra.get("cost")}}
         if turn is not None:
             self._emit_agent_step(turn, index, ts, rejected=reason)
@@ -558,7 +602,7 @@ class MiniSweAgentTranslator:
                 "code": exit_status.strip(),
                 "message": str(text).strip()[:_ERROR_MESSAGE_LIMIT],
             }
-        self._push("end", self._last_ts or self._first_ts or EPOCH_ISO, trajectory=patch)
+        self._push("end", self._ts(exit_message), trajectory=patch)
 
     def translate(self) -> list[dict[str, Any]]:
         """Translate the document into ATIF v2.0 ``EventRecord`` dictionaries."""
@@ -585,10 +629,8 @@ def translate_mini_swe_agent_to_atif_events(
     """
     if isinstance(raw_data, Mapping):
         document: Mapping[str, Any] | None = raw_data if is_trajectory_document(raw_data) else None
-        text = json.dumps(raw_data, sort_keys=True, default=str) if document is not None else ""
     else:
-        text = decode_raw_text(raw_data)
-        document = load_trajectory_document(text)
+        document = load_trajectory_document(decode_raw_text(raw_data))
     if document is None:
         return []
     trajectory_format = document.get("trajectory_format")
@@ -597,7 +639,7 @@ def translate_mini_swe_agent_to_atif_events(
             f"mini-swe-agent trajectory format {trajectory_format!r} is not supported: "
             "this adapter reads format 'mini-swe-agent-1.1' (mini-swe-agent 2.0 and later)."
         )
-    resolved = derive_session_id(explicit_id=session_id, filename=filename, raw_text=text)
+    resolved = derive_session_id(explicit_id=session_id, filename=filename, document=document)
     return MiniSweAgentTranslator(
         document, session_id=resolved, trajectory_id=trajectory_id
     ).translate()

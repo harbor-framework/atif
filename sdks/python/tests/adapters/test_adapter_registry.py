@@ -226,6 +226,7 @@ def test_entry_points_registered_in_package_metadata() -> None:
         "ClaudeCodeAdapter",
         "CodexAdapter",
         "CursorAdapter",
+        "MiniSweAgentAdapter",
         "OtelAdapter",
     } <= set(adapters.__all__)
     assert {
@@ -233,6 +234,7 @@ def test_entry_points_registered_in_package_metadata() -> None:
         "ClaudeCodeAdapter",
         "CodexAdapter",
         "CursorAdapter",
+        "MiniSweAgentAdapter",
     } <= set(dir(adapters))
     assert "ClaudeCodeTranslator" not in adapters.__all__
     assert "list_mappers" not in adapters.__all__
