@@ -39,7 +39,7 @@ class MiniSweAgentAdapter(FilesystemSessionMixin):
     """Built-in ATIF v2.0 adapter and session store for mini-swe-agent trajectory files."""
 
     format: ClassVar[str] = "mini-swe-agent"
-    supported_versions: ClassVar[str | None] = None
+    supported_versions: ClassVar[str | None] = ">=2.0"
     emits_format: ClassVar[EmitsFormat] = ATIF_V2_EVENTS_FORMAT
     default_locations: ClassVar[tuple[str, ...]] = (
         "~/.config/mini-swe-agent",
@@ -54,6 +54,7 @@ class MiniSweAgentAdapter(FilesystemSessionMixin):
         version=__version__,
         description="mini-swe-agent trajectory documents (tool-call, text and Responses API).",
         source="builtin",
+        supported_versions=">=2.0",
         emits_format=ATIF_V2_EVENTS_FORMAT,
         capabilities=("import", "store"),
     )

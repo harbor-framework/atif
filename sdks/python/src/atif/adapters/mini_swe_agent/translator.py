@@ -38,6 +38,7 @@ from atif.adapters._common._helpers import EPOCH_ISO, safe_float, safe_optional_
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import exit_code_canonical, parse_tool_args
+from atif.errors import UnsupportedFormatError
 
 from .parser import (
     AGENT_NAME,
@@ -46,6 +47,7 @@ from .parser import (
     content_parts,
     decode_raw_text,
     derive_session_id,
+    is_supported_format,
     is_trajectory_document,
     load_trajectory_document,
     map_exit_status,
@@ -577,7 +579,9 @@ def translate_mini_swe_agent_to_atif_events(
 ) -> list[dict[str, Any]]:
     """Translate a mini-swe-agent trajectory document into ATIF v2.0 event records.
 
-    Input that is not a mini-swe-agent document yields no events.
+    Input that is not a mini-swe-agent document yields no events. A document in a format
+    that this adapter does not read (format 1, or a later major format) raises
+    :class:`~atif.errors.UnsupportedFormatError`.
     """
     if isinstance(raw_data, Mapping):
         document: Mapping[str, Any] | None = raw_data if is_trajectory_document(raw_data) else None
@@ -587,6 +591,12 @@ def translate_mini_swe_agent_to_atif_events(
         document = load_trajectory_document(text)
     if document is None:
         return []
+    trajectory_format = document.get("trajectory_format")
+    if not is_supported_format(trajectory_format):
+        raise UnsupportedFormatError(
+            f"mini-swe-agent trajectory format {trajectory_format!r} is not supported: "
+            "this adapter reads format 'mini-swe-agent-1.1' (mini-swe-agent 2.0 and later)."
+        )
     resolved = derive_session_id(explicit_id=session_id, filename=filename, raw_text=text)
     return MiniSweAgentTranslator(
         document, session_id=resolved, trajectory_id=trajectory_id

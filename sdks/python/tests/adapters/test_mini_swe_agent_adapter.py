@@ -28,11 +28,16 @@ import pytest
 import atif
 from atif import adapters
 from atif.adapters.mini_swe_agent import MiniSweAgentAdapter
-from atif.adapters.mini_swe_agent.parser import derive_session_id, looks_like_mini_swe_agent
+from atif.adapters.mini_swe_agent.parser import (
+    derive_session_id,
+    is_supported_format,
+    looks_like_mini_swe_agent,
+)
 from atif.adapters.mini_swe_agent.translator import (
     translate_mini_swe_agent,
     translate_mini_swe_agent_to_atif_events,
 )
+from atif.errors import UnsupportedFormatError
 from atif.v2 import AtifTrajectoriesDocument, TrajectoryWithSteps
 
 from ._compat import validate_events_strict, validate_trajectories_document_strict
@@ -145,6 +150,43 @@ def test_detection_and_exclusions() -> None:
 
     for raw in ("", "not json\n", "[]", '{"messages": []}', '{"info": {"mini_version": 3}}'):
         assert looks_like_mini_swe_agent(raw) is False
+
+
+def test_format_1_log_is_detected_and_refused() -> None:
+    """A mini-swe-agent 1.x log keeps each command in the text; a conversion would lose it."""
+    doc = {
+        "info": {"mini_version": "1.17.2", "exit_status": "Submitted"},
+        "messages": [
+            {"role": "system", "content": "Be useful."},
+            {"role": "user", "content": "Do it."},
+            {"role": "assistant", "content": "THOUGHT: list.\n\n```bash\nls\n```"},
+            {"role": "user", "content": "<returncode>0</returncode>\n<output>\na.py\n</output>"},
+        ],
+        "trajectory_format": "mini-swe-agent-1",
+    }
+    raw = json.dumps(doc, indent=2).encode()
+    assert adapters.detect_adapter_bytes(raw) == "mini-swe-agent"
+    with pytest.raises(UnsupportedFormatError, match="format 'mini-swe-agent-1' is not supported"):
+        translate_mini_swe_agent_to_atif_events(raw)
+    with pytest.raises(UnsupportedFormatError, match="mini-swe-agent 2.0 and later"):
+        adapters.convert_stream(io.BytesIO(raw), io.BytesIO(), from_format="mini-swe-agent")
+    assert MiniSweAgentAdapter.supported_versions == ">=2.0"
+
+
+@pytest.mark.parametrize(
+    ("name", "supported"),
+    [
+        ("mini-swe-agent-1.1", True),
+        ("mini-swe-agent-1.2", True),
+        ("mini-swe-agent-1", False),
+        ("mini-swe-agent-1.0", False),
+        ("mini-swe-agent-2", False),
+        ("mini-swe-agent", False),
+        (None, False),
+    ],
+)
+def test_supported_trajectory_formats(name: str | None, supported: bool) -> None:
+    assert is_supported_format(name) is supported
 
 
 def test_other_adapter_fixtures_are_not_claimed() -> None:

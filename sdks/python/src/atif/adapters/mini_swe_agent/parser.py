@@ -31,6 +31,9 @@ EXTENSION_NAMESPACE = "com.mini-swe-agent"
 NOT_EXECUTED_INFO = "action was not executed"
 
 _FORMAT_PREFIX = "mini-swe-agent"
+# mini-swe-agent 2.0 changed the document to format 1.1. Format 1 (mini-swe-agent 1.x) keeps
+# each command inside the assistant text and has none of the keys that this adapter reads.
+_SUPPORTED_FORMAT_RE = re.compile(r"^mini-swe-agent-1\.(\d+)$")
 _SESSION_SUFFIXES: tuple[str, ...] = (".traj.json", ".trajectory.json", ".json", ".jsonl")
 # File names that mini-swe-agent or Harbor give to every run; they do not identify a session.
 _GENERIC_STEMS = frozenset(
@@ -80,6 +83,12 @@ def is_trajectory_document(obj: Any) -> bool:
     if not isinstance(obj, Mapping) or not isinstance(obj.get("messages"), list):
         return False
     return str(obj.get("trajectory_format") or "").startswith(_FORMAT_PREFIX)
+
+
+def is_supported_format(trajectory_format: Any) -> bool:
+    """Return True for trajectory format 1.1 and the later 1.x formats."""
+    match = _SUPPORTED_FORMAT_RE.match(str(trajectory_format or ""))
+    return match is not None and int(match.group(1)) >= 1
 
 
 def load_trajectory_document(text: str) -> dict[str, Any] | None:
