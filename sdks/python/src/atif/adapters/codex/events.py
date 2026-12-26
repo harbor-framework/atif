@@ -320,7 +320,10 @@ def resolve_codex_ids(
             ).strip()
             if cand:
                 meta_id = cand
-        if kind == "response_item" and str(data.get("type") or "").lower() == "message":
+        if kind == "response_item" and str(data.get("type") or "").lower() in (
+            "message",
+            "agent_message",
+        ):
             has_resp_msgs = True
     eff_sid = (
         str(session_id or "").strip()

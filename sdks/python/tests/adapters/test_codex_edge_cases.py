@@ -322,3 +322,101 @@ def test_codex_rollout_branch_context_tools_errors_and_rollback_edges() -> None:
 
     direct = cx_translator.CodexTranslator(session_id="s", trajectory_id="t")
     assert direct.feed_record("", "unknown_kind", {}) == []
+
+
+def _item(sec: int, **payload: Any) -> dict[str, Any]:
+    return {
+        "timestamp": f"2026-12-18T12:00:0{sec}Z",
+        "type": "response_item",
+        "payload": payload,
+    }
+
+
+def _usage(sec: int, *, last: int, total: int) -> dict[str, Any]:
+    info = {
+        "last_token_usage": {"input_tokens": last, "output_tokens": 5},
+        "total_token_usage": {"input_tokens": total, "output_tokens": 5},
+    }
+    return {
+        "timestamp": f"2026-12-18T12:00:0{sec}Z",
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": info},
+    }
+
+
+def test_codex_agent_message_is_a_user_turn_between_model_calls() -> None:
+    lines: list[dict[str, Any]] = [
+        _item(1, type="message", role="user", content="Is the build green?"),
+        # The first model call returns only reasoning, then a subagent reports back.
+        _item(2, type="reasoning", encrypted_content="sig-1"),
+        _usage(3, last=100, total=100),
+        _item(
+            4,
+            type="agent_message",
+            author="/root/tests",
+            recipient="/root",
+            content=[{"type": "input_text", "text": "All tests pass."}],
+        ),
+        _item(5, type="message", role="assistant", content="Yes, it is green."),
+        _usage(6, last=150, total=250),
+    ]
+    for ev in translate_codex_to_atif_events(lines):
+        EventRecord.model_validate(ev)
+    doc = AtifTrajectoriesDocument.model_validate(translate_codex(lines))
+    steps = doc.trajectories[0].steps
+    assert [s.source for s in steps] == ["user", "agent", "user", "agent"]
+    assert steps[2].content is not None and steps[2].content[0].text == "All tests pass."
+    # `agent_name` says which agent ran a step, so the sender stays out of it.
+    assert [s.agent_name for s in steps] == [None] * 4
+    assert steps[2].extensions == {
+        "com.openai.codex": {"author": "/root/tests", "recipient": "/root"}
+    }
+    assert [s.metrics.input_tokens for s in steps if s.metrics is not None] == [100, 150]
+    final_metrics = doc.trajectories[0].trajectory.final_metrics
+    assert final_metrics is not None and final_metrics.total_input_tokens == 250
+
+    # Rolling back one turn drops the agent message and its reply, not the user's question.
+    lines.append(
+        {
+            "timestamp": "2026-12-18T12:00:07Z",
+            "type": "event_msg",
+            "payload": {"type": "thread_rolled_back", "num_turns": 1},
+        }
+    )
+    doc = AtifTrajectoriesDocument.model_validate(translate_codex(lines))
+    assert [s.source for s in doc.trajectories[0].steps] == ["user", "agent"]
+
+    # Malformed sender and recipient values are left out.
+    ts = "2026-12-18T12:00:04Z"
+    bare = cx_steps.build_agent_message_step(ts, {"author": 7, "recipient": None, "content": []})
+    assert bare == {"source": "user", "start_time": ts, "end_time": ts}
+
+
+def test_codex_encrypted_agent_message_in_a_rollout_without_messages() -> None:
+    lines: list[dict[str, Any]] = [
+        # The legacy copy of the reasoning is ignored, although no `message` item exists.
+        {
+            "timestamp": "2026-12-18T12:00:01Z",
+            "type": "event_msg",
+            "payload": {"type": "agent_reasoning", "text": "Waiting for the tests."},
+        },
+        _item(1, type="reasoning", summary=[{"text": "Waiting for the tests."}]),
+        _usage(2, last=100, total=100),
+        _item(
+            3,
+            type="agent_message",
+            author="/root/tests",
+            recipient="/root",
+            content=[{"type": "encrypted_content", "encrypted_content": "opaque"}],
+        ),
+        _item(4, type="reasoning", encrypted_content="sig-2"),
+        _usage(5, last=150, total=250),
+    ]
+    for ev in translate_codex_to_atif_events(lines):
+        EventRecord.model_validate(ev)
+    doc = AtifTrajectoriesDocument.model_validate(translate_codex(lines))
+    steps = doc.trajectories[0].steps
+    assert [s.source for s in steps] == ["agent", "user", "agent"]
+    assert steps[0].content is not None and len(steps[0].content) == 1
+    assert not steps[1].content
+    assert [s.metrics.input_tokens for s in steps if s.metrics is not None] == [100, 150]

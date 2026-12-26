@@ -208,6 +208,10 @@ class CodexTranslator:
             if built is not None:
                 step, is_u = built
                 out.append(self._emit(ts, step=step, is_user_start=is_u, reset_dedup=True))
+        elif rtype == "agent_message":
+            # Codex counts these as user turns in `thread_rolled_back`.
+            step = cx_steps.build_agent_message_step(ts, data)
+            out.append(self._emit(ts, step=step, is_user_start=True, reset_dedup=True))
         elif rtype == "reasoning":
             step = cx_steps.build_reasoning_step(ts, data, self.model, model_provider=prov)
             if step is not None:

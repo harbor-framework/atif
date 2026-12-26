@@ -35,6 +35,8 @@ from .norm import (
     parse_codex_output_envelope,
 )
 
+CODEX_EXT_NS = "com.openai.codex"
+
 
 def build_response_message_step(
     ts: str,
@@ -74,6 +76,22 @@ def build_response_message_step(
             step_obj["model"] = codex_model_meta(model, model_provider)
         return step_obj, False
     return None
+
+
+def build_agent_message_step(ts: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    """Builds the ATIF `user` step for an `agent_message`, model input sent by another agent."""
+    step_obj: dict[str, Any] = {"source": "user", "start_time": ts, "end_time": ts}
+    parts = extract_codex_message_parts(data.get("content"), "user")
+    if parts:
+        step_obj["content"] = parts
+    route = {
+        key: val.strip()
+        for key in ("author", "recipient")
+        if isinstance(val := data.get(key), str) and val.strip()
+    }
+    if route:
+        step_obj["extensions"] = {CODEX_EXT_NS: route}
+    return step_obj
 
 
 def _extract_reasoning_texts(val: Any) -> list[str]:
