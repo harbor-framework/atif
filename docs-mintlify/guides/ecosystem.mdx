@@ -30,7 +30,7 @@ ATIF complements runtime telemetry standards like **OpenTelemetry (OTel)** rathe
 - **OpenTelemetry Bridge ([`harbor-atif2otel`](https://github.com/harbor-framework/harbor/tree/main/packages/harbor-atif2otel))**: Converts ATIF v1.x `trajectory.json` files into OpenTelemetry spans using OpenInference span kinds; see [ATIF & OpenTelemetry](/guides/opentelemetry#how-they-connect) for mapping details and v2.0 status.
 - **Trace Correlation**: Store persistent OpenTelemetry `trace_id`/`span_id` fields inside a reverse-DNS or URI-namespaced object on `Trajectory.extensions`, `Step.extensions`, or `Action.extensions` (no standard correlation namespace is finalized yet; transport-only metadata stays on `TrajectoryEvent.extensions`).
 - **Observability Platforms**: External tracing and evaluation tools — including **Arize Phoenix**, **NVIDIA NeMo Relay**, **Langfuse**, and **Letta (`@letta-ai/trajectory`)** — integrate ATIF trajectories for debugging, prompt inspection, and cross-agent comparison.
-- **Local Session Search ([`Recall`](https://github.com/recall-org/Recall))**: CLI, terminal UI, and MCP server for offline search and usage reports across 46 local coding tools (Claude Code, Codex, Cursor, Gemini CLI). Exports and imports ATIF v2.0 `.atif.jsonl` trajectories (`recall export --format atif-v2`, `recall import <file>`).
+- **Local Session Search ([Recall](https://github.com/recall-org/Recall))**: CLI, terminal UI, and MCP server for offline search and usage reports across 40+ local coding tools (including Claude Code, Codex, Cursor, and Antigravity CLI). Exports and imports ATIF v2.0 `.atif.jsonl` trajectories (`recall export --format atif-v2`, `recall import <file>`).
 
 ---
 
