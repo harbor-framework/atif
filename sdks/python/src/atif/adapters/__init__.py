@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     from .claude_code import ClaudeCodeAdapter
     from .codex import CodexAdapter
     from .cursor import CursorAdapter
+    from .gemini_cli import GeminiCliAdapter
     from .otel import OtelAdapter
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -137,6 +138,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ClaudeCodeAdapter": ("claude_code", "ClaudeCodeAdapter"),
     "CodexAdapter": ("codex", "CodexAdapter"),
     "CursorAdapter": ("cursor", "CursorAdapter"),
+    "GeminiCliAdapter": ("gemini_cli", "GeminiCliAdapter"),
     "OtelAdapter": ("otel", "OtelAdapter"),
 }
 
@@ -162,6 +164,7 @@ __all__ = [
     "FilesystemSessionMixin",
     "Finding",
     "FormatSpec",
+    "GeminiCliAdapter",
     "Importer",
     "OpenedStore",
     "OtelAdapter",

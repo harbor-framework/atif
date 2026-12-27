@@ -1,0 +1,13 @@
+{"sessionId":"sess-gc-1","projectHash":"abc1234","startTime":"2026-10-30T10:00:00Z","lastUpdated":"2026-10-30T10:00:00Z","kind":"main"}
+{"id":"d04923d38bb0f6017037e74183378ef4","timestamp":"2026-10-30T10:00:00Z","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI.\n</session_context>"}]}
+{"$set":{"lastUpdated":"2026-10-30T10:00:00Z"}}
+{"id":"u1","timestamp":"2026-10-30T10:00:01Z","type":"user","content":[{"text":"What is in /app?"}]}
+{"$set":{"lastUpdated":"2026-10-30T10:00:01Z"}}
+{"id":"g1","timestamp":"2026-10-30T10:00:02Z","type":"gemini","content":"","thoughts":[{"subject":"Look","description":"List /app first.","timestamp":"2026-10-30T10:00:02Z"}],"tokens":{"input":120,"output":20,"cached":40,"thoughts":15,"tool":0,"total":155},"model":"gemini-3.5-flash-lite"}
+{"$set":{"lastUpdated":"2026-10-30T10:00:02Z"}}
+{"id":"g1","timestamp":"2026-10-30T10:00:02Z","type":"gemini","content":"","thoughts":[{"subject":"Look","description":"List /app first.","timestamp":"2026-10-30T10:00:02Z"}],"tokens":{"input":120,"output":20,"cached":40,"thoughts":15,"tool":0,"total":155},"model":"gemini-3.5-flash-lite","toolCalls":[{"id":"tc1","name":"list_directory","args":{"dir_path":"/app"},"status":"scheduled","timestamp":"2026-10-30T10:00:02Z","displayName":"ReadFolder","description":"Lists a directory.","renderOutputAsMarkdown":true}]}
+{"id":"g1","timestamp":"2026-10-30T10:00:02Z","type":"gemini","content":"","thoughts":[{"subject":"Look","description":"List /app first.","timestamp":"2026-10-30T10:00:02Z"}],"tokens":{"input":120,"output":20,"cached":40,"thoughts":15,"tool":0,"total":155},"model":"gemini-3.5-flash-lite","toolCalls":[{"id":"tc1","name":"list_directory","args":{"dir_path":"/app"},"status":"success","timestamp":"2026-10-30T10:00:03Z","displayName":"ReadFolder","description":".","renderOutputAsMarkdown":true,"result":[{"functionResponse":{"id":"tc1","name":"list_directory","response":{"output":"Directory /app is empty."}}}],"resultDisplay":"Directory is empty."}]}
+{"id":"r1","timestamp":"2026-10-30T10:00:03Z","type":"user","content":[{"functionResponse":{"id":"tc1","name":"list_directory","response":{"output":"Directory /app is empty."}}}]}
+{"$set":{"lastUpdated":"2026-10-30T10:00:03Z"}}
+{"id":"g2","timestamp":"2026-10-30T10:00:04Z","type":"gemini","content":"/app is empty.","thoughts":[],"tokens":{"input":180,"output":12,"cached":40,"thoughts":0,"tool":0,"total":192},"model":"gemini-3.5-flash-lite"}
+{"$set":{"lastUpdated":"2026-10-30T10:00:04Z"}}

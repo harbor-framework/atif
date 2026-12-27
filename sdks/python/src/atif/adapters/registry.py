@@ -79,6 +79,7 @@ _BUILTIN_ADAPTERS: dict[str, tuple[str, str]] = {
     "claude-code": ("atif.adapters.claude_code", "ClaudeCodeAdapter"),
     "codex": ("atif.adapters.codex", "CodexAdapter"),
     "cursor-cli": ("atif.adapters.cursor", "CursorAdapter"),
+    "gemini-cli": ("atif.adapters.gemini_cli", "GeminiCliAdapter"),
     "otel": ("atif.adapters.otel", "OtelAdapter"),
 }
 

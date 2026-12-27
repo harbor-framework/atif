@@ -172,7 +172,14 @@ def _canon_file_search(args: Mapping[str, Any]) -> dict[str, Any]:
 def _canon_file_list(args: Mapping[str, Any]) -> dict[str, Any]:
     directory = str(
         first_present(
-            args, "DirectoryPath", "SearchDirectory", "targetDirectory", "directory", "path", "Path"
+            args,
+            "DirectoryPath",
+            "SearchDirectory",
+            "targetDirectory",
+            "dir_path",
+            "directory",
+            "path",
+            "Path",
         )
         or "."
     )
