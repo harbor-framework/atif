@@ -115,12 +115,15 @@ describe("sources", () => {
     }
     assert.ok(isCanceled);
 
-    const [branch] = streamOf([bytesOf(text)]).tee();
-    assert.equal((await detectFormat(branch)).kind, "v2_events");
-
     const node = Readable.from([bytesOf("not json")]);
     await assert.rejects(readAll(node), AtifDecodeError);
     assert.ok(node.destroyed);
+  });
+
+  test("the reader does not wait for the source to stop", { timeout: 10_000 }, async () => {
+    // The cancel() of one branch waits for the other branch, and the stream stays open.
+    const [branch] = openStreamOf(text).tee();
+    assert.equal((await detectFormat(branch)).kind, "v2_events");
   });
 
   test("the source is not locked after the end, a stop or an error", async () => {

@@ -259,7 +259,7 @@ test("a schema_version of a wrong type gives a finding", async () => {
 
 test("a long value does not block the thread or fill the stack", async () => {
   const start = performance.now();
-  const time = `"start_time":"2026-10-30T10:00:01.${"0".repeat(100_000)}1Z"`;
+  const time = `"start_time":"2026-10-30T10:00:01.${"0".repeat(500_000)}1Z"`;
   assert.deepEqual(await validate(stepEvent(time)), []);
   const extension = (namespace: string) =>
     `${META}\n{"type":"extension","extension":{"namespace":"${namespace}","data":{}}}`;
