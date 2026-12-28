@@ -404,6 +404,14 @@ test("documents with a wrong frame give one clear finding", async () => {
     "invalid-json",
     "schema-violation",
   ]);
+  // The first meta record decides the kind of the document, also after a wrong line 1.
+  const event = { event_id: "1", timestamp, step: { source: "user" } };
+  const line = JSON.stringify({ type: "event", trajectory_id: "t", event });
+  assert.deepEqual(await frame(`5\n${TRAJECTORIES_META}\n${line}`), [
+    "invalid-document-framing",
+    "invalid-meta-header",
+    "invalid-record-type",
+  ]);
   await assert.rejects(validate('{"schema_version":"ATIF-v1.6"}'), /v1\.x/);
   await assert.rejects(validate('{\n"schema_version":"ATIF-v1.6"\n}'), /v1\.x/);
 });
