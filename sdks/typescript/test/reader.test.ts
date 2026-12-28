@@ -7,7 +7,10 @@ import { describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import {
   AtifDecodeError,
+  AtifError,
+  type AtifRecord,
   detectFormat,
+  dumpRecord,
   iterRecords,
   LimitExceededError,
   UnsupportedFormatError,
@@ -282,6 +285,17 @@ describe("numbers", () => {
       await assert.rejects(read(`,"extensions":{"a.b":{"n":${value}}}`), { line: 2 });
     }
   });
+
+  test("an integer with more than 4300 digits is an error", async () => {
+    const line = (digits: number) =>
+      `{"type":"extension","extension":{"namespace":"a.b","data":{"x":${"7".repeat(digits)}}}}`;
+    const { records } = await readAll(`${META}\n${line(4300)}\n`);
+    assert.equal(dumpRecord(records[1] as AtifRecord), line(4300));
+    await assert.rejects(readAll(`${META}\n${line(4301)}\n${event("1")}\n`), {
+      name: "AtifDecodeError",
+      message: "line 2: invalid JSON: an integer has more than 4300 digits",
+    });
+  });
 });
 
 test("a __proto__ key is only a key", async () => {
@@ -320,6 +334,24 @@ describe("limits", () => {
     assert.ok(chunks < 8);
   });
 
+  test("a long line in very small chunks does not use much more memory than the line", async () => {
+    const line = bytesOf(`${META}\n${event("x".repeat(2_000_000))}\n`);
+    async function* chunks() {
+      for (let start = 0; start < line.length; start++) yield line.subarray(start, start + 1);
+    }
+    const before = process.memoryUsage().heapUsed;
+    let peak = 0;
+    let count = 0;
+    async function* measured() {
+      for await (const chunk of chunks()) {
+        if (++count % 100_000 === 0) peak = Math.max(peak, process.memoryUsage().heapUsed - before);
+        yield chunk;
+      }
+    }
+    assert.equal((await readAll(measured())).records.length, 2);
+    assert.ok(peak < 100 * 2 ** 20, `it used ${peak} bytes`);
+  });
+
   test("the default accepts a line of 16 MiB", async () => {
     const empty = event("1", ',"extensions":{"a.b":{"s":""}}');
     const line = empty.replace('""', `"${"x".repeat(16 * 1024 * 1024 - empty.length)}"`);
@@ -343,6 +375,28 @@ describe("limits", () => {
   test("a limit must be more than 0", async () => {
     await assert.rejects(readAll(META, { limits: { maxLineBytes: 0 } }), RangeError);
   });
+});
+
+describe("a wrong start", () => {
+  const starts = {
+    "a record that is not a meta record": '{"type":"session","session_id":"s","session":{}}',
+    "a line that is not JSON": "Bad gateway",
+    "a damaged record": '{"type":"meta",,}',
+  };
+  for (const [name, start] of Object.entries(starts)) {
+    test(`${name} is an error before the end of the stream`, async () => {
+      let count = 0;
+      async function* stream() {
+        yield bytesOf(`${start}\n`);
+        for (; count < 100; count++) yield bytesOf(`${event(`${count}`)}\n`);
+      }
+      for (const run of [() => readAll(stream()), () => detectFormat(stream())]) {
+        count = 0;
+        await assert.rejects(run, AtifError);
+        assert.ok(count <= 1, `it read ${count} more lines`);
+      }
+    });
+  }
 });
 
 describe("detectFormat", () => {

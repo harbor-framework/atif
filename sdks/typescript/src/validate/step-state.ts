@@ -1,4 +1,5 @@
 import { isObject, type JsonObject } from "../json.ts";
+import { PersistentMap } from "./persistent-map.ts";
 import { findActionIds, getId } from "./values.ts";
 
 /** A content part that names an action. */
@@ -25,17 +26,41 @@ interface OpenStep {
   readonly isObserved: boolean;
 }
 
-/** The state after an event, and what the event added to the state of its parent. */
+/** The references to one action from one step. */
+interface ReferenceList {
+  readonly reference: ActionReference;
+  readonly previous: ReferenceList | undefined;
+}
+
+/** What the events of one branch declared. The keys are the numbers from `#getKey`. */
+interface BranchState {
+  readonly actionSteps: PersistentMap<number>;
+  readonly responseSteps: PersistentMap<number>;
+  /** The references to an action that the same step has not declared, by step and action. */
+  readonly openReferences: PersistentMap<ReferenceList>;
+}
+
+/** The state after an event. */
 interface Snapshot {
   readonly parentId: string | undefined;
   readonly openStep: OpenStep | undefined;
   readonly lastAgentStep: number | undefined;
-  readonly actions: readonly string[];
-  readonly step: number | undefined;
-  readonly responseId: string | undefined;
-  readonly references: readonly ActionReference[];
+  readonly branch: BranchState;
 }
 
+/** What an event adds to the state of its branch. */
+interface Additions {
+  step: number;
+  actions?: string[];
+  references?: ActionReference[];
+  responseId?: string | undefined;
+}
+
+const EMPTY_BRANCH: BranchState = {
+  actionSteps: new PersistentMap(),
+  responseSteps: new PersistentMap(),
+  openReferences: new PersistentMap(),
+};
 const LATE_STEP_KEYS = new Set(["source", "metrics", "stop_reason", "step_id", "event_ids"]);
 const LATE_STEP_EMPTY_KEYS = new Set(["content", "actions", "citations"]);
 
@@ -51,19 +76,22 @@ export class StepState {
   #headId: string | undefined;
   #openStep: OpenStep | undefined;
   #lastAgentStep: number | undefined;
-  #actionSteps = new Map<string, number>();
-  #responseSteps = new Map<string, number>();
-  #references: ActionReference[] = [];
+  #branch = EMPTY_BRANCH;
 
   // The state on all branches.
   #stepCount = 0;
   readonly #snapshots = new Map<string, Snapshot>();
+  readonly #keys = new Map<string, number>();
   /** The last event of each branch that is not active. */
   readonly #displacedTips: string[] = [];
+  /** The index of the first displaced tip that has the event in its history. */
+  readonly #tipOfEvent = new Map<string, number>();
   /** The event and the step that declared an action last. */
   readonly #declarations = new Map<string, { eventId: string; step: number }>();
   readonly #allActions = new Set<string>();
-  readonly #unresolved = new Map<string, ActionReference>();
+  readonly #unresolved = new Set<ActionReference>();
+  /** The parts of the open references that `#unresolved` already has. */
+  readonly #collected = new WeakSet<object>();
 
   /** True when a branch can start after the event. */
   has(eventId: string): boolean {
@@ -80,25 +108,26 @@ export class StepState {
 
     const responseId = getId(event.response_id);
     const parentId = this.#headId;
-    const added = { actions: [] as string[], references: [] as ActionReference[] };
-    const duplicates: DuplicateAction[] = [];
+    const actions: string[] = [];
+    const references: ActionReference[] = [];
+    let duplicates: DuplicateAction[] = [];
     let step: number | undefined;
 
     if (isObject(event.step)) {
       step = this.#findStep(event.step, responseId);
       if (step !== undefined) {
-        duplicates.push(...this.#addActions(event.step.actions, step, added.actions));
+        duplicates = this.#addActions(event.step.actions, step, actions);
         for (const [index, actionId] of findActionIds(event.step.content)) {
-          if (this.#actionSteps.get(actionId) === step) continue;
-          added.references.push({ actionId, index, line, step });
+          if (this.#getActionStep(actionId) === step) continue;
+          references.push({ actionId, index, line, step });
         }
-        this.#references.push(...added.references);
+        this.#extendActive({ step, references });
       }
     }
     const actionId = isObject(event.action) ? getId(event.action.action_id) : undefined;
     const eventId = getId(event.event_id);
     if (actionId !== undefined) {
-      const owner = this.#actionSteps.get(actionId);
+      const owner = this.#getActionStep(actionId);
       if (owner !== undefined) {
         // R2: a result for an action of the active branch.
         if (owner === this.#openStep?.step) this.#updateOpenStep({ isObserved: true });
@@ -107,25 +136,25 @@ export class StepState {
         return duplicates;
       } else {
         step = this.#joinStep(responseId, true);
-        this.#declare(actionId, step, added.actions);
+        this.#declare(actionId, step, actions);
       }
     }
     if (eventId === undefined || this.#snapshots.has(eventId)) return duplicates;
 
+    // An event without an event_id is not in the history, so start from the state of the parent.
+    let branch = this.#getSnapshot(parentId)?.branch ?? EMPTY_BRANCH;
+    if (step !== undefined) {
+      const isOwner = responseId !== undefined && this.#getResponseStep(responseId) === step;
+      const additions = { step, actions, references, responseId: isOwner ? responseId : undefined };
+      branch = this.#extend(branch, additions);
+      for (const id of actions) this.#declarations.set(id, { eventId, step });
+    }
     this.#snapshots.set(eventId, {
       parentId,
       openStep: this.#openStep,
       lastAgentStep: this.#lastAgentStep,
-      ...added,
-      step,
-      responseId:
-        responseId !== undefined && this.#responseSteps.get(responseId) === step
-          ? responseId
-          : undefined,
+      branch,
     });
-    if (step !== undefined) {
-      for (const id of added.actions) this.#declarations.set(id, { eventId, step });
-    }
     this.#headId = eventId;
     return duplicates;
   }
@@ -133,7 +162,7 @@ export class StepState {
   /** Returns the references to an action that never arrived in the same step, on all branches. */
   findUnresolved(): ActionReference[] {
     this.#collectUnresolved();
-    return [...this.#unresolved.values()];
+    return [...this.#unresolved];
   }
 
   /** Finds the step that a step event belongs to. Undefined: the event changes no step. */
@@ -144,7 +173,7 @@ export class StepState {
       this.#openStep = undefined;
       return ++this.#stepCount;
     }
-    let step = responseId === undefined ? undefined : this.#responseSteps.get(responseId);
+    let step = responseId === undefined ? undefined : this.#getResponseStep(responseId);
     if (step === undefined && isLateStep(event)) {
       // R9: late metrics belong to the last step of the agent.
       step = this.#lastAgentStep;
@@ -153,7 +182,7 @@ export class StepState {
       // R5 has the step already. R6, R7, R8 and R10 are in joinStep.
       step ??= this.#joinStep(responseId, typeof source !== "string" || source === "agent");
     }
-    if (responseId !== undefined) this.#responseSteps.set(responseId, step);
+    if (responseId !== undefined) this.#extendActive({ step, responseId });
     if (step === this.#openStep?.step && typeof event.stop_reason === "string") {
       this.#updateOpenStep({ hasStopReason: true });
     }
@@ -162,7 +191,7 @@ export class StepState {
 
   /** Returns the step of the response, or the open step (R7), or a new step (R6, R8 and R10). */
   #joinStep(responseId: string | undefined, isAgent: boolean): number {
-    const known = responseId === undefined ? undefined : this.#responseSteps.get(responseId);
+    const known = responseId === undefined ? undefined : this.#getResponseStep(responseId);
     if (known !== undefined) return known;
     const open = this.#openStep;
     if (responseId === undefined && open?.isAgent && !open.isObserved && !open.hasStopReason) {
@@ -171,7 +200,7 @@ export class StepState {
     const step = ++this.#stepCount;
     this.#openStep = { step, isAgent, hasStopReason: false, isObserved: false };
     if (isAgent) this.#lastAgentStep = step;
-    if (responseId !== undefined) this.#responseSteps.set(responseId, step);
+    if (responseId !== undefined) this.#extendActive({ step, responseId });
     return step;
   }
 
@@ -179,7 +208,7 @@ export class StepState {
     const duplicates: DuplicateAction[] = [];
     const inEvent = new Set<string>();
     for (const [index, actionId] of findActionIds(actions)) {
-      const owner = this.#actionSteps.get(actionId);
+      const owner = this.#getActionStep(actionId);
       if (inEvent.has(actionId) || (owner !== undefined && owner !== step)) {
         duplicates.push({ actionId, index });
       } else if (owner === undefined) {
@@ -192,7 +221,7 @@ export class StepState {
   }
 
   #declare(actionId: string, step: number, added: string[]): void {
-    this.#actionSteps.set(actionId, step);
+    this.#extendActive({ step, actions: [actionId] });
     this.#allActions.add(actionId);
     added.push(actionId);
   }
@@ -209,24 +238,21 @@ export class StepState {
     if (hasTarget && (targetId === undefined || !this.#snapshots.has(targetId))) return;
 
     this.#collectUnresolved();
-    if (this.#headId !== undefined && this.#headId !== targetId) {
-      this.#displacedTips.push(this.#headId);
-    }
+    if (this.#headId !== undefined && this.#headId !== targetId) this.#displaceTip(this.#headId);
+    const target = this.#getSnapshot(targetId);
     this.#headId = targetId;
-    this.#actionSteps = new Map();
-    this.#responseSteps = new Map();
-    this.#references = [];
-
-    const target = targetId === undefined ? undefined : this.#snapshots.get(targetId);
     this.#openStep = target?.openStep;
     this.#lastAgentStep = target?.lastAgentStep;
-    for (const snapshot of [...this.#walkBack(targetId)].reverse()) {
-      const { step, actions, responseId, references } = snapshot[1];
-      if (step !== undefined) {
-        for (const actionId of actions) this.#actionSteps.set(actionId, step);
-        if (responseId !== undefined) this.#responseSteps.set(responseId, step);
-      }
-      this.#references.push(...references);
+    this.#branch = target?.branch ?? EMPTY_BRANCH;
+  }
+
+  #displaceTip(tipId: string): void {
+    const tipIndex = this.#displacedTips.push(tipId) - 1;
+    // When an event has a tip, all events before it have one too.
+    let id: string | undefined = tipId;
+    while (id !== undefined && !this.#tipOfEvent.has(id)) {
+      this.#tipOfEvent.set(id, tipIndex);
+      id = this.#getSnapshot(id)?.parentId;
     }
   }
 
@@ -234,8 +260,9 @@ export class StepState {
   #updateDisplacedBranch(actionId: string, eventId: string): void {
     const declaration = this.#declarations.get(actionId);
     if (declaration === undefined || this.#snapshots.has(eventId)) return;
-    const tipIndex = this.#findDisplacedTip(declaration.eventId);
-    if (tipIndex === -1) return;
+    // The active branch does not have the action, so it does not have this event.
+    const tipIndex = this.#tipOfEvent.get(declaration.eventId);
+    if (tipIndex === undefined) return;
     const parentId = this.#displacedTips[tipIndex] as string;
     const tip = this.#snapshots.get(parentId) as Snapshot;
     const openStep =
@@ -246,44 +273,61 @@ export class StepState {
       parentId,
       openStep,
       lastAgentStep: tip.lastAgentStep,
-      actions: [],
-      references: [],
-      step: undefined,
-      responseId: undefined,
+      branch: tip.branch,
     });
     this.#displacedTips[tipIndex] = eventId;
-  }
-
-  /** Finds the oldest branch with the event. The events of the active branch do not count. */
-  #findDisplacedTip(eventId: string): number {
-    const visited = new Set<string>();
-    for (const [id] of this.#walkBack(this.#headId)) visited.add(id);
-    return this.#displacedTips.findIndex((tipId) => {
-      for (const [id] of this.#walkBack(tipId)) {
-        if (visited.has(id)) return false;
-        if (id === eventId) return true;
-        visited.add(id);
-      }
-      return false;
-    });
-  }
-
-  *#walkBack(eventId: string | undefined): Iterable<[string, Snapshot]> {
-    let id = eventId;
-    while (id !== undefined) {
-      const snapshot = this.#snapshots.get(id) as Snapshot;
-      yield [id, snapshot];
-      id = snapshot.parentId;
-    }
+    this.#tipOfEvent.set(eventId, tipIndex);
   }
 
   #collectUnresolved(): void {
-    for (const reference of this.#references) {
-      const { actionId, step, line, index } = reference;
-      if (this.#actionSteps.get(actionId) !== step) {
-        this.#unresolved.set(`${line}:${index}`, reference);
+    this.#branch.openReferences.visitNew(this.#collected, (references) => {
+      let list: ReferenceList | undefined = references;
+      for (; list !== undefined && !this.#collected.has(list); list = list.previous) {
+        this.#collected.add(list);
+        this.#unresolved.add(list.reference);
       }
+    });
+  }
+
+  #extendActive(additions: Additions): void {
+    this.#branch = this.#extend(this.#branch, additions);
+  }
+
+  #extend(branch: BranchState, additions: Additions): BranchState {
+    const { step, actions = [], references = [], responseId } = additions;
+    let { actionSteps, responseSteps, openReferences } = branch;
+    for (const actionId of actions) {
+      actionSteps = actionSteps.set(this.#getKey(actionId), step);
+      openReferences = openReferences.set(this.#getKey(`${step} ${actionId}`), undefined);
     }
+    for (const reference of references) {
+      const key = this.#getKey(`${step} ${reference.actionId}`);
+      openReferences = openReferences.set(key, { reference, previous: openReferences.get(key) });
+    }
+    if (responseId !== undefined) responseSteps = responseSteps.set(this.#getKey(responseId), step);
+    return { actionSteps, responseSteps, openReferences };
+  }
+
+  #getActionStep(actionId: string): number | undefined {
+    return this.#branch.actionSteps.get(this.#getKey(actionId));
+  }
+
+  #getResponseStep(responseId: string): number | undefined {
+    return this.#branch.responseSteps.get(this.#getKey(responseId));
+  }
+
+  #getSnapshot(eventId: string | undefined): Snapshot | undefined {
+    return eventId === undefined ? undefined : this.#snapshots.get(eventId);
+  }
+
+  /** Returns the number of a text, for the persistent maps. */
+  #getKey(text: string): number {
+    let key = this.#keys.get(text);
+    if (key === undefined) {
+      key = this.#keys.size;
+      this.#keys.set(text, key);
+    }
+    return key;
   }
 }
 

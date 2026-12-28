@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { NUMBER_FIELDS } from "../src/generated/number-fields.ts";
@@ -8,6 +9,7 @@ import {
   canonicalActionsSchema,
   commonDefsSchema,
   type Finding,
+  LimitExceededError,
   validate,
 } from "../src/validate/index.ts";
 import { checkRecord } from "../src/validate/record-rules.ts";
@@ -224,6 +226,29 @@ test("documents with a wrong frame give one clear finding", async () => {
 
 test("the limits apply", async () => {
   await assert.rejects(validate(META, { limits: { maxLineBytes: 10 } }), /over 10 bytes/);
+});
+
+test("too many findings stop the validation", async () => {
+  const bomb = gzipSync(
+    Buffer.concat([Buffer.from(`${META}\n`), Buffer.alloc(64 * 2 ** 20, "1\n")]),
+  );
+  await assert.rejects(validate(bomb), (error) => {
+    assert.ok(error instanceof LimitExceededError);
+    assert.equal(error.message, "line 100002: more than 100000 findings");
+    return true;
+  });
+  const document = `${META}\n1\n2\n3\n`;
+  assert.equal((await validate(document, { maxFindings: 3 })).length, 3);
+  assert.equal((await validate(document, { maxFindings: Number.POSITIVE_INFINITY })).length, 3);
+  await assert.rejects(validate(document, { maxFindings: 2 }), LimitExceededError);
+  await assert.rejects(validate(document, { maxFindings: 0 }), RangeError);
+});
+
+test("an integer can have 4300 digits, as in the Python SDK", async () => {
+  const document = (digits: number) =>
+    `${META}\n{"type":"extension","extension":{"namespace":"a.b","data":{"x":-${"7".repeat(digits)}}}}\n`;
+  assert.deepEqual(await validate(document(4300)), []);
+  assert.deepEqual(rulesOf(await validate(document(4301))), ["invalid-json"]);
 });
 
 test("timestamps follow RFC 3339", () => {

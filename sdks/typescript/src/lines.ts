@@ -43,28 +43,39 @@ export async function* splitLines(
   const maxDocumentBytes = checkLimit("maxDocumentBytes", limits.maxDocumentBytes ?? 512 * MIB);
   let number = 1;
   let documentBytes = 0;
-  let parts: Uint8Array[] = [];
-  let partBytes = 0;
+  // The start of the current line. A chunk can be very small, so do not keep a list of the chunks.
+  let buffer: Uint8Array = new Uint8Array(0);
+  let length = 0;
 
   const addPart = (part: Uint8Array) => {
-    parts.push(part);
-    partBytes += part.length;
     documentBytes += part.length;
     if (documentBytes > maxDocumentBytes) {
       throw new LimitExceededError(`line ${number}: document over ${maxDocumentBytes} bytes`);
     }
     // Stop before the end of a long line. The byte order mark and the CR do not count.
-    checkLineLength(partBytes - BYTE_ORDER_MARK.length - 1);
+    checkLineLength(length + part.length - BYTE_ORDER_MARK.length - 1);
+    if (length === 0) {
+      // Most lines are in one chunk: do not copy them.
+      buffer = part;
+    } else {
+      if (length + part.length > buffer.length) {
+        const larger = new Uint8Array(Math.max(2 * length, length + part.length));
+        larger.set(buffer.subarray(0, length));
+        buffer = larger;
+      }
+      buffer.set(part, length);
+    }
+    length += part.length;
   };
-  const checkLineLength = (length: number) => {
-    if (length > maxLineBytes) {
+  const checkLineLength = (size: number) => {
+    if (size > maxLineBytes) {
       throw new LimitExceededError(`line ${number}: line over ${maxLineBytes} bytes`);
     }
   };
   const takeLine = (isTerminated: boolean): Line => {
-    let bytes = concat(parts, partBytes);
-    parts = [];
-    partBytes = 0;
+    let bytes = buffer.subarray(0, length);
+    buffer = new Uint8Array(0);
+    length = 0;
     if (bytes.at(-1) === CR) bytes = bytes.subarray(0, -1);
     if (number === 1 && startsWith(bytes, BYTE_ORDER_MARK)) {
       bytes = bytes.subarray(BYTE_ORDER_MARK.length);
@@ -91,7 +102,7 @@ export async function* splitLines(
     const ErrorClass = error instanceof CutGzipError ? TruncatedGzipError : AtifDecodeError;
     throw new ErrorClass(`invalid gzip data: ${error.message}`, number, { cause: error });
   }
-  if (partBytes > 0) {
+  if (length > 0) {
     const line = takeLine(false);
     if (!isEmpty(line)) yield line;
   }

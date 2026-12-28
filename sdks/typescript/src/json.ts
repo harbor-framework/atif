@@ -26,6 +26,8 @@ const MESSAGES = new Map(
 // JSON.parse can change a number of this form: 16 or more digits, or an exponent of 3 or more digits.
 const RISKY_NUMBER = /[:,[\s]-?(?:\d{16}|\d[\d.]*[eE]\+?\d{3})/;
 const INTEGER = /^-?\d+$/;
+// The conversion of a very long integer blocks the thread for seconds. Python has the same limit.
+const MAX_INTEGER_DIGITS = 4300;
 const DECIMAL_STRING = /^(?:0|-?[1-9]\d*)$/;
 const SURROGATE_ESCAPE = /\\u[dD][89a-fA-F]/;
 
@@ -77,8 +79,14 @@ function reviveNumber(_key: string, value: unknown, context?: { source?: string 
   if (source === undefined) {
     throw new RangeError("this JavaScript engine does not give the digits of large numbers");
   }
-  if (INTEGER.test(source)) return BigInt(source);
-  if (!Number.isFinite(value)) throw new RangeError(`the number ${source} is too large`);
+  if (INTEGER.test(source)) {
+    if (source.length - (value < 0 ? 1 : 0) > MAX_INTEGER_DIGITS) {
+      throw new RangeError(`an integer has more than ${MAX_INTEGER_DIGITS} digits`);
+    }
+    return BigInt(source);
+  }
+  if (!Number.isFinite(value))
+    throw new RangeError(`the number ${source.slice(0, 100)} is too large`);
   return value;
 }
 

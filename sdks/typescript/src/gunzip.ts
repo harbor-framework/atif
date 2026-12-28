@@ -66,6 +66,9 @@ export class Gunzip {
   #outputStart = 0;
   #outputEnd = 0;
 
+  #headerFields = 0;
+  #headerSize = 0;
+  #skipLeft = 0;
   #members = 0;
   #memberSize = 0;
   #crc = -1;
@@ -142,11 +145,36 @@ export class Gunzip {
     if (this.#readBits(8) !== 8) throw new GzipError("unknown compression method");
     const flags = this.#readBits(8);
     if (flags & HEADER_RESERVED) throw new GzipError("unknown header flags");
-    this.#skipBytes(6);
-    if (flags & HEADER_EXTRA) this.#skipBytes(this.#readBits(16));
-    if (flags & HEADER_NAME) this.#skipText();
-    if (flags & HEADER_COMMENT) this.#skipText();
-    if (flags & HEADER_CRC) this.#skipBytes(2);
+    this.#readBits(16);
+    this.#readBits(16);
+    this.#readBits(16);
+    this.#headerFields = flags & (HEADER_EXTRA | HEADER_NAME | HEADER_COMMENT | HEADER_CRC);
+    this.#headerSize = 0;
+    this.#step = this.#readHeaderField;
+  }
+
+  /** Reads a small part of the optional fields, because a header can be long and the chunks small. */
+  #readHeaderField(): void {
+    const fields = this.#headerFields;
+    if (this.#skipLeft > 0) {
+      this.#readBits(8);
+      this.#skipLeft--;
+    } else if (fields & HEADER_EXTRA) {
+      this.#skipLeft = this.#readBits(16);
+      this.#headerFields ^= HEADER_EXTRA;
+    } else if (fields & (HEADER_NAME | HEADER_COMMENT)) {
+      if (this.#readBits(8) === 0) {
+        this.#headerFields ^= fields & HEADER_NAME ? HEADER_NAME : HEADER_COMMENT;
+      } else if (++this.#headerSize > MAX_HEADER_SIZE) {
+        throw new GzipError("the header is too long");
+      }
+    } else {
+      if (fields & HEADER_CRC) this.#readBits(16);
+      this.#startMember();
+    }
+  }
+
+  #startMember(): void {
     this.#members++;
     this.#memberSize = 0;
     this.#crc = -1;
@@ -383,18 +411,6 @@ export class Gunzip {
     if (length === 0 || length > this.#bitCount) throw missingCode(table, length, this.#bitCount);
     this.#takeBits(length);
     return entry >>> 4;
-  }
-
-  #skipBytes(count: number): void {
-    for (let index = 0; index < count; index++) this.#readBits(8);
-  }
-
-  #skipText(): void {
-    while (this.#readBits(8) !== 0) {
-      if (this.#position > MAX_HEADER_SIZE + this.#mark.position) {
-        throw new GzipError("the header is too long");
-      }
-    }
   }
 }
 

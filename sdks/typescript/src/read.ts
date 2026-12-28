@@ -34,7 +34,7 @@ export interface ReadOptions extends DetectOptions {
   format?: StreamFormat;
   /** What to do with a record of an unknown type. The default is "skip". */
   unknown?: "skip" | "preserve" | "error";
-  /** Receives a report each time that the reader accepts something that is not strict ATIF. */
+  /** Receives a report of each thing that the reader repairs or skips. */
   onFinding?: (finding: Finding) => void;
 }
 
@@ -223,12 +223,7 @@ async function detectKind(
   first: Line,
   rest: AsyncIterable<Line>,
 ): Promise<Omit<DetectedFormat, "compression">> {
-  let value: unknown;
-  try {
-    ({ value } = parseJson(first.bytes, first.number));
-  } catch (error) {
-    if (!(error instanceof JsonSyntaxError)) throw error;
-  }
+  const value = await parseStart(first, rest);
   if (isObject(value)) {
     if (value.type === "meta") {
       const { document_type: documentType, schema_version: schemaVersion } = checkMeta(
@@ -244,21 +239,44 @@ async function detectKind(
     }
     if (isV1(value)) return describeV1(value);
     if (value.type === "event") return { kind: "v2_events", isHeaderless: true };
-  }
-
-  // The document can be a v1.x document with line breaks: parse it as a whole.
-  const newline = new Uint8Array([0x0a]);
-  const parts = [first.bytes];
-  for await (const line of rest) parts.push(newline, line.bytes);
-  const length = parts.reduce((sum, part) => sum + part.length, 0);
-  ({ value } = parseJson(concat(parts, length), first.number));
-  if (isObject(value)) {
-    if (isV1(value) || "steps" in value || "agent" in value) return describeV1(value);
-    if (value.type === "meta" || value.type === "event") {
-      throw new UnsupportedFormatError(NOT_ONE_LINE);
-    }
+    if ("steps" in value || "agent" in value) return describeV1(value);
   }
   throw new UnsupportedFormatError("The input is not an ATIF document");
+}
+
+/** Parses line 1, or the full input when it can be one JSON object on many lines (ATIF v1.x). */
+async function parseStart(first: Line, rest: AsyncIterable<Line>): Promise<unknown> {
+  try {
+    return parseJson(first.bytes, first.number).value;
+  } catch (error) {
+    if (!(error instanceof JsonSyntaxError) || !startsWithBrace(first)) throw error;
+    const newline = new Uint8Array([0x0a]);
+    const parts = [first.bytes];
+    for await (const line of rest) {
+      // Line 2 is a record: line 1 is damaged, so do not read a long or live stream to its end.
+      if (parts.length === 1 && isJsonObject(line)) throw error;
+      parts.push(newline, line.bytes);
+    }
+    const length = parts.reduce((sum, part) => sum + part.length, 0);
+    const { value } = parseJson(concat(parts, length), first.number);
+    if (isObject(value) && (value.type === "meta" || value.type === "event")) {
+      throw new UnsupportedFormatError(NOT_ONE_LINE);
+    }
+    return value;
+  }
+}
+
+function startsWithBrace({ bytes }: Line): boolean {
+  return bytes.find((byte) => byte !== 0x20 && byte !== 0x09) === 0x7b;
+}
+
+function isJsonObject(line: Line): boolean {
+  try {
+    return isObject(parseJson(line.bytes, line.number).value);
+  } catch (error) {
+    if (error instanceof AtifDecodeError) return false;
+    throw error;
+  }
 }
 
 function isV1(value: JsonObject): boolean {
