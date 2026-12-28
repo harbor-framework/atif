@@ -390,8 +390,8 @@ function locate(place: Place): Details {
       details.action_id ??= action_id as string;
     }
   }
-  // The path starts with the empty key of the record.
-  if (path.length > 1) details.field_path = path.slice(2);
+  // The path starts with the empty key of the record. No rule is about the record as a whole.
+  details.field_path = path.slice(2);
   return details;
 }
 
