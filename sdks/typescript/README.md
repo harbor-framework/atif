@@ -5,15 +5,21 @@ TypeScript SDK for the [Agent Trajectory Interchange Format (ATIF)](../../spec/v
 | Entry point     | Content                                                                                              |
 | :-------------- | :--------------------------------------------------------------------------------------------------- |
 | `atif`          | The types, `iterRecords`, `detectFormat`, `writeRecords`, `EventWriter`, `dumpRecord` and the errors |
-| `atif/validate` | `validate`, and the JSON Schemas of ATIF v2.0 without their descriptions                             |
+| `atif/validate` | `validate` and the errors                                                                            |
 
 ## Install
 
-The package is not on npm yet. Pack it from a clone of this repository, and install the file in your project:
+This package is not on npm yet. **`atif` on npm is another package: do not run `npm install atif`.** Pack this one from a clone of this repository:
 
 ```bash
-(cd sdks/typescript && npm ci && npm pack)
-npm install ./sdks/typescript/atif-*.tgz
+git clone https://github.com/harbor-framework/atif.git
+(cd atif/sdks/typescript && npm ci && npm pack)
+```
+
+Then install the file in your own project, with the path to the clone:
+
+```bash
+npm install /path/to/atif/sdks/typescript/atif-0.0.0.tgz
 ```
 
 ## Read a file in Node.js
@@ -29,7 +35,7 @@ for await (const record of iterRecords(createReadStream("session.atif.jsonl"))) 
 }
 ```
 
-The source is a string, a `Uint8Array`, a `ReadableStream` of bytes or an async iterable of bytes. The reader finds the document type and gzip data by itself. It yields each record as soon as its line is complete, so it can follow a live stream.
+The source is a string, a `Uint8Array`, a `ReadableStream` of bytes or an async iterable of bytes. The reader finds the document type and gzip data by itself. It also reads a gzip file that has several members, which the Python SDK writes when it continues a file. It yields each record as soon as its line is complete, so it can follow a live stream.
 
 The reader is lenient and does not validate the records. It accepts, for example, a cut last line in an events document. Use the option `onFinding` to receive a report of each thing that it repairs or skips.
 
@@ -106,7 +112,7 @@ for (const { line, rule_id, field_path, message } of errors) {
 console.log(errors.length === 0 ? "valid" : "not valid");
 ```
 
-Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above a limit. It does not generate code, so it runs in a page with a strict content security policy.
+Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs or skips. Only a byte order mark and a lone surrogate give no finding, as in the Python SDK. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above a limit. It does not generate code, so it runs in a page with a strict content security policy.
 
 ## Limits
 
@@ -119,7 +125,7 @@ The option `maxFindings` of `validate` is the largest number of findings. The de
 
 The limits of the size count the bytes after decompression. Input above a limit is a `LimitExceededError`. Change these limits with the option `limits` of `iterRecords`, `detectFormat` and `validate`, for example `{ limits: { maxDocumentBytes: Infinity } }` for a stream that does not end.
 
-The reader keeps only the current line in memory. The validator also keeps the identifiers of the document, and for a file with very many small records this can be 20 times the size of the file. Set a lower `maxDocumentBytes` when you validate files that you do not trust.
+The reader keeps only the current line in memory. When line 1 is only the start of a JSON value, it keeps the full document, because it can be ATIF v1.x. The validator also keeps the identifiers of the document, and for a file with very many small records this can be 20 times the size of the file. Set a lower `maxDocumentBytes` when you validate files that you do not trust.
 
 ## Large integers
 
@@ -146,8 +152,6 @@ npm test
 npm run build
 ```
 
-`npm run generate` writes `src/generated/` and `test/generated/` from `spec/v2.0/`. Do not edit these files by hand.
+`npm run generate` writes `src/generated/` from `spec/v2.0/`, and `test/generated/` from the examples of the specification and `conformance/v2/`. Do not edit these files by hand.
 
 `npm test` runs each TypeScript example of this file.
-
-`node scripts/compare-python.mjs` changes the valid conformance cases at random and compares the validator with the Python SDK. It needs `uv`, and it does not run in CI.
