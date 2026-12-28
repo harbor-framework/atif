@@ -27,8 +27,9 @@ export class PersistentMap<Value> {
   set(key: number, value: Value | undefined): PersistentMap<Value> {
     if (value === undefined && this.get(key) === undefined) return this;
     if (key === 0) return new PersistentMap(value, this.#children);
-    const child = this.#children[key & 7] ?? new PersistentMap<Value>();
-    const children = this.#children.with(key & 7, child.set(key >>> 3, value));
+    const children = this.#children.slice();
+    const child = children[key & 7] ?? new PersistentMap<Value>();
+    children[key & 7] = child.set(key >>> 3, value);
     return new PersistentMap(this.#value, children);
   }
 

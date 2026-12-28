@@ -167,6 +167,9 @@ function checkObject(
     for (const key of required) if (!Object.hasOwn(value, key)) fail("dependentRequired", key);
   }
   const { properties = {}, additionalProperties = true, propertyNames, minProperties = 0 } = schema;
+  // Many branches have only "required".
+  if (!schema.properties && !schema.additionalProperties && !propertyNames && !minProperties)
+    return;
   const keys = Object.keys(value);
   if (keys.length < minProperties) fail("minProperties");
   for (const key of keys) {

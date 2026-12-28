@@ -99,8 +99,9 @@ export async function* readBytes(source: Source): AsyncGenerator<Uint8Array, voi
       if (!(chunk instanceof Uint8Array)) {
         throw new TypeError(`The source must give Uint8Array chunks, got ${typeof chunk}`);
       }
-      // The source can use its buffer again, and an open line waits for the next chunk.
-      yield new Uint8Array(chunk);
+      // The source can use its buffer again, and an open line waits for the next chunk. The method
+      // slice of a Node.js Buffer does not copy. The copy stays a Buffer, which finds a LF faster.
+      yield Uint8Array.prototype.slice.call(chunk);
     }
   }
 }
