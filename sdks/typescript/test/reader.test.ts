@@ -52,6 +52,15 @@ function streamOf(chunks: Uint8Array[], onCancel = () => {}): ReadableStream<Uin
   });
 }
 
+/** A stream that gives the text and then stays open. */
+function openStreamOf(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytesOf(text));
+    },
+  });
+}
+
 describe("conformance/v2/reader", () => {
   const cases = loadCases("v2/reader");
   test("there are 5 cases", () => assert.equal(cases.length, 5));
@@ -513,6 +522,18 @@ describe("a wrong start", () => {
         await assert.rejects(run, AtifError);
         assert.ok(count <= 1, `it read ${count} more lines`);
       }
+    });
+  }
+});
+
+test("a complete line 1 with a wrong number is an error before line 2", {
+  timeout: 10_000,
+}, async () => {
+  const line = event("1", ',"extensions":{"a.b":{"n":1e400}}');
+  for (const read of [readAll, detectFormat]) {
+    await assert.rejects(read(openStreamOf(`${line}\n`)), {
+      line: 1,
+      message: /1e400 is too large/,
     });
   }
 });

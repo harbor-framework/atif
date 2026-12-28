@@ -1,5 +1,5 @@
 import { AtifDecodeError } from "./errors.ts";
-import { isObject, parseJson } from "./json.ts";
+import { isObject, JsonSyntaxError, parseJson } from "./json.ts";
 import { ByteBuffer, type Line } from "./lines.ts";
 
 /** What the start of a document shows. */
@@ -28,8 +28,10 @@ const LF = Uint8Array.of(0x0a);
 
 /** Parses line 1, or the full document when line 1 is only the start of a JSON value. */
 export async function parseStart(first: Line, rest: AsyncGenerator<Line>): Promise<DocumentStart> {
-  const { value, error } = parseLine(first);
-  if (error === undefined) return { value, isSpread: false };
+  const parsed = parseLine(first);
+  const { error } = parsed;
+  // Only a syntax error can mean that the value goes on in the next line.
+  if (!(error instanceof JsonSyntaxError)) return { ...parsed, isSpread: false };
   const start = first.bytes.find((byte) => byte !== 0x20 && byte !== 0x09);
   if (start !== 0x7b && start !== 0x5b) return { error, isSpread: false };
 
