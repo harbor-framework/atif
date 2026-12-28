@@ -3,6 +3,7 @@ import { NUMBER_FIELDS } from "../generated/number-fields.ts";
 import { isObject, type JsonObject } from "../json.ts";
 import { checkSchema, getDefinition, joinPath, type SchemaError } from "./schema.ts";
 import { isAfter } from "./timestamp.ts";
+import { getId, getInteger } from "./values.ts";
 
 export type Report = (finding: Finding) => void;
 
@@ -116,21 +117,6 @@ export function checkRecord(
 
 export function isSchemaVersion(value: unknown): value is string {
   return typeof value === "string" && V2_VERSION.test(value);
-}
-
-/** Returns a non-empty string, or undefined. */
-export function getId(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" ? value : undefined;
-}
-
-/**
- * Returns an integer with the digits of the document, or undefined.
- * A number above 2^53 that is not a BigInt had an exponent or a decimal point: it is not exact.
- */
-export function getInteger(value: unknown): number | bigint | undefined {
-  return typeof value === "bigint" || Number.isSafeInteger(value)
-    ? (value as number | bigint)
-    : undefined;
 }
 
 /** Turns an error of the schemas into a finding. Undefined: an object rule reports it. */

@@ -11,6 +11,7 @@ import {
   splitLines,
 } from "../lines.ts";
 import { checkRecord, isSchemaVersion, type Report } from "./record-rules.ts";
+import { TrajectoriesRules } from "./trajectories.ts";
 
 export * from "../errors.ts";
 export type { Finding, Severity } from "../findings.ts";
@@ -87,15 +88,17 @@ async function checkLines(
   const document = new DocumentRules(report);
   for (const line of head) document.check(line);
   for await (const line of lines) document.check(line);
+  document.finish();
 }
 
-/** The rules about the kind of a document and the place of its records. */
+/** The rules about the kind of a document. It gives each record to the rules that apply to it. */
 class DocumentRules {
   readonly #report: Report;
   #isFirst = true;
   #hasMeta = false;
   #isNewerMinor = false;
   #type: DocumentType | undefined;
+  #rules: TrajectoriesRules | undefined;
 
   constructor(report: Report) {
     this.#report = report;
@@ -112,6 +115,11 @@ class DocumentRules {
     } else {
       this.#checkRecord(parsed.value, line.number, isFirst);
     }
+  }
+
+  /** Reports the errors that show only at the end of the document. */
+  finish(): void {
+    this.#rules?.finish();
   }
 
   #checkRecord(record: JsonObject, line: number, isFirst: boolean): void {
@@ -137,13 +145,19 @@ class DocumentRules {
       this.#checkMeta(record.meta, line, isFirst);
     } else {
       // Without a correct meta record, the first record of a clear type decides.
-      this.#type ??= findDocumentType(type);
+      if (this.#type === undefined) this.#setType(findDocumentType(type));
       if (this.#type !== undefined && !BODY_TYPES[this.#type].includes(type)) {
         const message = `A document of the type "${this.#type}" must not have a "${type}" record.`;
         this.#add("invalid-record-type", message, line, "type");
       }
     }
     checkRecord(record, line, this.#isNewerMinor, this.#report);
+    this.#rules?.check(record, line);
+  }
+
+  #setType(type: DocumentType | undefined): void {
+    this.#type = type;
+    if (type === "trajectories") this.#rules = new TrajectoriesRules(this.#report);
   }
 
   #checkMeta(meta: unknown, line: number, isFirst: boolean): void {
@@ -154,7 +168,7 @@ class DocumentRules {
     if ((isFirst || (!this.#hasMeta && this.#type === undefined)) && isObject(meta)) {
       const { schema_version: version, document_type: type } = meta;
       this.#isNewerMinor = isSchemaVersion(version) && version !== "ATIF-v2.0";
-      if (type === "events" || type === "trajectories") this.#type = type;
+      if (type === "events" || type === "trajectories") this.#setType(type);
     }
     this.#hasMeta = true;
   }
