@@ -8,18 +8,14 @@ interface ActionReference {
   /** The place of the content part in event.step.content. */
   index: number;
   line: number;
+  /** The reference before it, from the same step to the same action. */
+  previous: ActionReference | undefined;
 }
 
 interface DuplicateAction {
   actionId: string;
   /** The place of the action in event.step.actions. */
   index: number;
-}
-
-/** The references to one action from one step. */
-interface ReferenceList {
-  readonly reference: ActionReference;
-  readonly previous: ReferenceList | undefined;
 }
 
 /** What the next event depends on. It never changes. The keys of the maps are from `#getKey`. */
@@ -31,8 +27,8 @@ interface State {
   readonly actions: PersistentMap<number>;
   /** The step of each response. */
   readonly responses: PersistentMap<number>;
-  /** The references to an action that the same step has not declared, by step and action. */
-  readonly openReferences: PersistentMap<ReferenceList>;
+  /** The last reference to an action that the same step has not declared, by step and action. */
+  readonly openReferences: PersistentMap<ActionReference>;
 }
 
 /** An event of the history, with the state after it. */
@@ -114,10 +110,10 @@ export class StepState {
       for (let at: HistoryEvent | undefined = tip; at && !visited.has(at); at = at.parent) {
         visited.add(at);
       }
-      tip.state.openReferences.visitNew(seen, (references) => {
-        let list: ReferenceList | undefined = references;
-        for (; list && !unresolved.has(list.reference); list = list.previous) {
-          unresolved.add(list.reference);
+      tip.state.openReferences.visitNew(seen, (last) => {
+        let reference: ActionReference | undefined = last;
+        for (; reference && !unresolved.has(reference); reference = reference.previous) {
+          unresolved.add(reference);
         }
       });
     }
@@ -142,8 +138,8 @@ export class StepState {
       if (this.#getActionStep(actionId) === step) continue;
       const { openReferences } = this.#head.state;
       const key = this.#getKey(`${step} ${actionId}`);
-      const list = { reference: { actionId, index, line }, previous: openReferences.get(key) };
-      this.#update({ openReferences: openReferences.set(key, list) });
+      const reference = { actionId, index, line, previous: openReferences.get(key) };
+      this.#update({ openReferences: openReferences.set(key, reference) });
     }
     return duplicates;
   }
