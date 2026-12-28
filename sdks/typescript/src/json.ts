@@ -75,8 +75,10 @@ export function show(value: unknown): string {
   if (typeof value === "object" && value !== null) {
     return Array.isArray(value) ? "an array" : "an object";
   }
-  const text = typeof value === "string" ? JSON.stringify(value) : String(value);
-  return text.length > 100 ? `${text.slice(0, 100)}…` : text;
+  const text = String(value);
+  // Cut first: a part of the result of JSON.stringify would keep all of that new text in memory.
+  const short = text.length > 100 ? `${text.slice(0, 100)}…` : text;
+  return typeof value === "string" ? JSON.stringify(short) : short;
 }
 
 function reviveNumber(_key: string, value: unknown, context?: { source?: string }): unknown {

@@ -170,3 +170,16 @@ test("memory use does not grow with the content of 100,000 steps", async () => {
   assert.deepEqual(await validate(generate()), []);
   assert.ok(peak - before < 40e6, `the heap grew by ${peak - before} bytes`);
 });
+
+test("a finding does not keep a long value in memory", async () => {
+  const parent = trajectory("t", {}, { session_id: "s".repeat(1_000_000) });
+  const steps = Array.from({ length: 300 }, (_, index) =>
+    step("t", index + 1, {}, { session_id: "other" }),
+  );
+  const document = [META, parent, ...steps].map((record) => JSON.stringify(record)).join("\n");
+  const before = measureHeap();
+  const findings = await validate(document);
+  const size = measureHeap() - before;
+  assert.equal(findings.length, 300);
+  assert.ok(size < 10e6, `the findings use ${size} bytes`);
+});
