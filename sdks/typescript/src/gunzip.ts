@@ -304,9 +304,7 @@ function buildTable(lengths: ArrayLike<number>): HuffmanTable {
     for (; index < table.length; index += 1 << length) table[index] = (symbol << 4) | length;
     next += 1 << (bits - length);
   }
-  // RFC 1951 permits an incomplete code only for one distance, which then uses 1 bit.
-  if (next !== table.length && !(symbols.length === 1 && bits === 1)) {
-    throw new GzipError("invalid code lengths");
-  }
+  // RFC 1951 permits an incomplete code only for distances: no code, or one code of 1 bit.
+  if (next !== table.length && bits > 1) throw new GzipError("invalid code lengths");
   return table;
 }
