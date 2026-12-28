@@ -120,6 +120,18 @@ test("state: a rewind keeps the errors of the old branch", () => {
   ]);
 });
 
+test("state: a later event can go on with an old branch and declare the action", () => {
+  const start = { response_id: "r", ...agent([], ["a"]) };
+  const rejoin = { ...branch("1"), response_id: "r", ...agent(["a"]) };
+  assert.deepEqual(run(start, { ...branch(), ...user }, rejoin), []);
+  assert.deepEqual(run(start, { ...branch(), ...user }, branch("1"), rejoin), []);
+  assert.deepEqual(run(start, branch("1"), rejoin), []);
+  // The third branch is the trunk, so event 1 is the end of a branch in the result.
+  assert.deepEqual(run(start, { ...branch(), ...user }, rejoin, { ...branch(), ...user }), [
+    "1 unresolved a",
+  ]);
+});
+
 test("state: a retry after the user step can declare the same action", () => {
   assert.deepEqual(
     run(user, agent(["a"]), result("a"), { ...branch("1"), ...agent(["a"], ["a"]) }, result("a")),

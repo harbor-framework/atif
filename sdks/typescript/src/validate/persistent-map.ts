@@ -1,65 +1,42 @@
-const BITS = 3;
-const SIZE = 1 << BITS;
-const MASK = SIZE - 1;
-
-/** A node has SIZE places at most. A place holds a value (at shift 0) or another node. */
-type Node = readonly unknown[];
+const NO_CHILDREN = Array<undefined>(8).fill(undefined);
 
 /**
  * A map from integers that never changes: `set` returns a new map, which shares almost all of its
- * nodes with the old one. Thus each event can keep its own state, and a branch can go back to it.
+ * parts with the old one. Thus each event can keep its own state, and a branch can go back to it.
  *
- * The keys must be small integers from 0, for example the numbers that a counter gives.
+ * It is a tree of maps. A map holds the value of the key 0. For another key, the lowest 3 bits choose
+ * one of the 8 children, and the child holds the value at the other bits of the key.
  */
-export class PersistentMap<Value extends object | number> {
-  readonly #root: Node;
-  readonly #shift: number;
+export class PersistentMap<Value> {
+  readonly #value: Value | undefined;
+  readonly #children: readonly (PersistentMap<Value> | undefined)[];
 
-  constructor(root: Node = [], shift = 0) {
-    this.#root = root;
-    this.#shift = shift;
+  constructor(
+    value?: Value,
+    children: readonly (PersistentMap<Value> | undefined)[] = NO_CHILDREN,
+  ) {
+    this.#value = value;
+    this.#children = children;
   }
 
   get(key: number): Value | undefined {
-    if (key >>> this.#shift >= SIZE) return undefined;
-    let place: unknown = this.#root;
-    for (let shift = this.#shift; shift >= 0 && place !== undefined; shift -= BITS) {
-      place = (place as Node)[(key >>> shift) & MASK];
-    }
-    return place as Value | undefined;
+    return key === 0 ? this.#value : this.#children[key & 7]?.get(key >>> 3);
   }
 
   /** The value undefined removes the key. */
   set(key: number, value: Value | undefined): PersistentMap<Value> {
     if (value === undefined && this.get(key) === undefined) return this;
-    let root = this.#root;
-    let shift = this.#shift;
-    for (; key >>> shift >= SIZE; shift += BITS) root = [root];
-    return new PersistentMap(replace(root, shift, key, value), shift);
+    if (key === 0) return new PersistentMap(value, this.#children);
+    const child = this.#children[key & 7] ?? new PersistentMap<Value>();
+    const children = this.#children.with(key & 7, child.set(key >>> 3, value));
+    return new PersistentMap(this.#value, children);
   }
 
-  /** Calls `visit` for the values in nodes that are not in `seen`, and adds the nodes to it. */
+  /** Calls `visit` for the values in parts that are not in `seen`, and adds the parts to it. */
   visitNew(seen: WeakSet<object>, visit: (value: Value) => void): void {
-    const visitNode = (node: Node, shift: number) => {
-      if (seen.has(node)) return;
-      seen.add(node);
-      for (const place of node) {
-        if (place === undefined) continue;
-        if (shift === 0) visit(place as Value);
-        else visitNode(place as Node, shift - BITS);
-      }
-    };
-    visitNode(this.#root, this.#shift);
+    if (seen.has(this)) return;
+    seen.add(this);
+    if (this.#value !== undefined) visit(this.#value);
+    for (const child of this.#children) child?.visitNew(seen, visit);
   }
-}
-
-function replace(node: Node, shift: number, key: number, value: unknown): Node {
-  const index = (key >>> shift) & MASK;
-  const copy = [...node];
-  while (copy.length <= index) copy.push(undefined);
-  copy[index] =
-    shift === 0
-      ? value
-      : replace((node[index] as Node | undefined) ?? [], shift - BITS, key, value);
-  return copy;
 }
