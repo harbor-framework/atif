@@ -17,8 +17,6 @@ export interface EventWriterOptions {
   startSeq?: number;
 }
 
-const EVENTS_META: DocumentMeta = { schema_version: "ATIF-v2.0", document_type: "events" };
-
 const encoder = new TextEncoder();
 
 /**
@@ -66,7 +64,7 @@ export async function writeRecords(
   try {
     let isFirst = true;
     for await (const record of records) {
-      if (isFirst && record.type === "event") await writer.write(encodeLine(createMeta()));
+      if (isFirst && record.type === "event") await writer.write(encodeMeta());
       else if (isFirst !== (record.type === "meta")) {
         throw new AtifEncodeError(
           isFirst ? "the first record must be the meta record" : "a second meta record",
@@ -100,7 +98,7 @@ export class EventWriter {
       throw new RangeError(`startSeq must be an integer from 1, got ${startSeq}`);
     }
     this.#nextSeq = autoSeq ? startSeq : undefined;
-    const line = encodeLine(createMeta(meta));
+    const line = encodeMeta(meta);
     this.#writer = sink.getWriter();
     // When this fails, the stream has an error, and the next call reports it.
     this.#writer.write(line).catch(() => {});
@@ -117,7 +115,7 @@ export class EventWriter {
       throw new AtifEncodeError(`an events document cannot have a record of the type ${type}`);
     }
     checkEnvelope(record);
-    const seq = record.event.seq ?? this.#nextSeq;
+    const { seq = this.#nextSeq } = record.event;
     if (seq !== undefined && !Number.isSafeInteger(seq)) {
       throw new AtifEncodeError(`event.seq must be a safe integer, got ${show(seq)}`);
     }
@@ -136,9 +134,10 @@ export class EventWriter {
   }
 }
 
-function createMeta(more: EventWriterOptions["meta"] = {}): AtifRecord {
-  // `more` can be a full DocumentMeta. The first EVENTS_META gives the order, the last one the values.
-  return { type: "meta", meta: { ...EVENTS_META, ...more, ...EVENTS_META } };
+/** The option can be a full DocumentMeta, but its other fields are about another document. */
+function encodeMeta({ create_time, extensions }: EventWriterOptions["meta"] = {}): Uint8Array {
+  const meta = { schema_version: "ATIF-v2.0", document_type: "events", create_time, extensions };
+  return encodeLine({ type: "meta", meta });
 }
 
 function encodeLine(record: AtifRecord | UnknownRecord): Uint8Array {

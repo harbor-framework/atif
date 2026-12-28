@@ -270,18 +270,19 @@ describe("EventWriter", () => {
     ]);
   });
 
-  test("the option meta cannot change the kind of the document", async () => {
+  test("the option meta gives only the time and the extensions", async () => {
     const sink = createSink();
+    const more = { create_time: "2026-10-30T14:00:00Z", extensions: { "a.b": {} } };
+    // The meta record of another document.
     const meta: DocumentMeta = {
-      create_time: "2026-10-30T14:00:00Z",
+      ...more,
       schema_version: "ATIF-v2.0",
       document_type: "trajectories",
+      manifest: { sessions: [{ type: "session", session_id: "s", session: {} }] },
     };
     await new EventWriter(sink.stream, { meta }).close();
-    assert.equal(
-      sink.bytes().toString(),
-      '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T14:00:00Z"}}\n',
-    );
+    const { records } = await readAll(sink.bytes());
+    assert.deepEqual(records, [{ type: "meta", meta: { ...META.meta, ...more } }]);
   });
 
   test("it refuses records that an events document cannot have", async () => {
@@ -297,7 +298,10 @@ describe("EventWriter", () => {
       { type: "event", trajectory_id: "t", event: session },
       { type: "event", session_id: "s", trajectory_id: "t", event: session },
       event("1", { seq: 1.5 }),
+      event("1", { seq: null }),
     ];
+    const autoSeq = new EventWriter(createSink().stream, { autoSeq: true });
+    await assert.rejects(autoSeq.write(event("1", { seq: null })), AtifEncodeError);
     for (const record of records) {
       await assert.rejects(writer.write(record as EventRecord), AtifEncodeError);
     }
