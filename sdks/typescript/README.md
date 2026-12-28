@@ -4,9 +4,9 @@ TypeScript SDK for the [Agent Trajectory Interchange Format (ATIF)](../../spec/v
 
 The package is not on npm yet.
 
-| Entry point     | Content                                                                   |
-| :-------------- | :------------------------------------------------------------------------ |
-| `atif`          | The types of ATIF v2.0, the reader and the writer                         |
+| Entry point     | Content                                                                     |
+| :-------------- | :-------------------------------------------------------------------------- |
+| `atif`          | The types of ATIF v2.0, the reader and the writer                           |
 | `atif/validate` | The validator, and the JSON Schemas of ATIF v2.0 without their descriptions |
 
 ## Read a document
@@ -75,5 +75,7 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+`node scripts/compare-python.mjs` changes the valid conformance cases at random and compares the validator with the Python SDK. It needs `uv`, and it does not run in CI.
 
 `npm run generate` writes `src/generated/` and `test/generated/` from `spec/v2.0/`. Do not edit these files by hand.

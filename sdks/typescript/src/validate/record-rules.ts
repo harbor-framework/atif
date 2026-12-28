@@ -188,14 +188,13 @@ function getMissingRule(definition: string, key: string): string {
 
 function checkInteger(field: string, value: number | bigint, path: string): Problem | undefined {
   const type = INTEGER_TYPES.get(field) ?? "int64";
-  const { min, max } = RANGES[type] as (typeof RANGES)[string];
+  const isExact = getInteger(value) !== undefined;
+  const { min, max } = RANGES[isExact ? type : "int64"] as (typeof RANGES)[string];
   if (value < min || value > max) {
     return ["integer-out-of-range", `${value} is out of the range of ${type}.`, path];
   }
-  if (getInteger(value) === undefined) {
-    return ["schema-violation", `${value} is above 2^53 and has no exact digits.`, path];
-  }
-  return undefined;
+  if (isExact) return undefined;
+  return ["schema-violation", `${value} is above 2^53 and has no exact digits.`, path];
 }
 
 function checkObject(

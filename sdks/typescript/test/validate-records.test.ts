@@ -165,8 +165,13 @@ test("integers are compared by their original digits", async () => {
   assert.deepEqual(await metrics('"retry_count":2147483648'), [
     "integer-out-of-range event.step.metrics.retry_count",
   ]);
-  assert.deepEqual(await metrics('"input_tokens":1e17'), [
+  // A number with an exponent has no exact digits above 2^53, also in an int32 field.
+  assert.deepEqual(await metrics('"input_tokens":1e17,"retry_count":1e17'), [
     "schema-violation event.step.metrics.input_tokens",
+    "schema-violation event.step.metrics.retry_count",
+  ]);
+  assert.deepEqual(await metrics('"input_tokens":1e19'), [
+    "integer-out-of-range event.step.metrics.input_tokens",
   ]);
   assert.deepEqual(
     await metrics('"input_tokens":9007199254740992,"cache_read_tokens":9007199254740993'),
