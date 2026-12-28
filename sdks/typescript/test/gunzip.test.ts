@@ -65,22 +65,22 @@ test("it decodes what zlib writes, for each level, strategy and split", () => {
   }
 });
 
-test("a block of literals can have no distance code, and a match is then an error", () => {
-  // zlib never writes such a block. The lowest bit of a number comes first.
+test("a block with unusual codes is accepted or refused as zlib does", () => {
+  // zlib never writes such blocks. The lowest bit of a number comes first.
   const put = (count: number, value: number) =>
     [...value.toString(2).padStart(count, "0")].reverse().join("");
   // The codes of the code lengths 0, 1 and 2 are 0, 10 and 11.
   const codeLengths = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2];
-  const header = [
-    // The last block, a dynamic block, 258 symbols, 1 distance, 18 code lengths.
-    ...[put(1, 1), put(2, 2), put(5, 1), put(5, 0), put(4, 14)],
-    ...codeLengths.map((length) => put(3, length)),
-    // The codes of "a", the end and a match of 3 bytes are 10, 11 and 0. The distance has no code.
-    ...["0".repeat(97), "11", "0".repeat(158), "11", "10", "0"],
-  ].join("");
-  const createGzip = (codes: string) => {
-    const bytes = (header + codes).match(/.{1,8}/g) ?? [];
-    const block = bytes.map((bits) => Number.parseInt([...bits].reverse().join(""), 2));
+  /** The codes of "a", the end and a match of 3 bytes have 2, 2 and 1 bits. The distance has no code. */
+  const createGzip = (codes: string, matchLength = "10") => {
+    const bits = [
+      // The last block, a dynamic block, 258 symbols, 1 distance, 18 code lengths.
+      ...[put(1, 1), put(2, 2), put(5, 1), put(5, 0), put(4, 14)],
+      ...codeLengths.map((length) => put(3, length)),
+      ...["0".repeat(97), "11", "0".repeat(158), "11", matchLength, "0", codes],
+    ].join("");
+    const bytes = bits.match(/.{1,8}/g) ?? [];
+    const block = bytes.map((byte) => Number.parseInt([...byte].reverse().join(""), 2));
     const plain = gzipSync("a");
     return Buffer.concat([plain.subarray(0, 10), Uint8Array.from(block), plain.subarray(-8)]);
   };
@@ -94,6 +94,11 @@ test("a block of literals can have no distance code, and a match is then an erro
   const match = createGzip("10011");
   assert.throws(() => gunzipSync(match), /invalid distance code/);
   assert.match(String(decode([match]).error), /invalid code/);
+
+  // Without a code for the match, the other two codes are not complete.
+  const incomplete = createGzip("0001", "0");
+  assert.throws(() => gunzipSync(incomplete), /invalid literal\/lengths set/);
+  assert.match(String(decode([incomplete]).error), /invalid code lengths/);
 });
 
 test("a cut stream gives a correct start and is not complete", () => {

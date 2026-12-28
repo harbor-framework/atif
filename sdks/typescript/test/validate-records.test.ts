@@ -394,6 +394,7 @@ test("documents with a wrong frame give one clear finding", async () => {
   const frame = async (document: string) => rulesOf(await validate(document));
   assert.deepEqual(await frame(""), ["invalid-document-framing"]);
   assert.deepEqual(await frame(" \n\n"), ["invalid-document-framing"]);
+  assert.deepEqual(await frame(`\n${META}`), []);
   const pretty = JSON.stringify(JSON.parse(META), null, 2);
   assert.deepEqual(await frame(pretty), ["invalid-document-framing"]);
   assert.deepEqual(await frame('{"type":'), ["invalid-json"]);
@@ -412,6 +413,11 @@ test("documents with a wrong frame give one clear finding", async () => {
     "invalid-meta-header",
     "invalid-record-type",
   ]);
+  // A later meta record does not change the kind.
+  for (const first of [META, META.replace(',"document_type":"events"', ""), line]) {
+    const rules = await frame(`${first}\n${TRAJECTORIES_META}\n${line}`);
+    assert.ok(!rules.includes("invalid-record-type"), first);
+  }
   await assert.rejects(validate('{"schema_version":"ATIF-v1.6"}'), /v1\.x/);
   await assert.rejects(validate('{\n"schema_version":"ATIF-v1.6"\n}'), /v1\.x/);
 });

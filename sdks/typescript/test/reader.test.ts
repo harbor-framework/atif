@@ -229,7 +229,8 @@ test("the split of the bytes into chunks does not change the result", async () =
 
 describe("cut and invalid lines", () => {
   test("only the last line of an events document can be invalid", async () => {
-    for (const tail of ['{"type":"ev', "not json\n", "not json\n\n", "12"]) {
+    const wrongMeta = '{"type":"meta","meta":{}}';
+    for (const tail of ['{"type":"ev', "not json\n", "not json\n\n", "12", wrongMeta]) {
       const { records, findings } = await readAll(`${META}\n${tail}`);
       assert.equal(records.length, 1);
       assert.deepEqual(
@@ -239,6 +240,7 @@ describe("cut and invalid lines", () => {
     }
     await assert.rejects(readAll(`${META}\nnot json\n${event("1")}\n`), { line: 2 });
     await assert.rejects(readAll(`${META}\n12\n`), { line: 2 });
+    await assert.rejects(readAll(`${META}\n${wrongMeta}\n`), { line: 2 });
     await assert.rejects(readAll(`${TRAJECTORIES_META}\n{"type":"st`), { line: 2 });
   });
 
