@@ -1,46 +1,88 @@
 # ATIF TypeScript SDK
 
-TypeScript SDK for the [Agent Trajectory Interchange Format (ATIF)](../../spec/v2.0/SPEC.md) v2.0. It has no runtime dependencies and uses web standard APIs only, so it runs in Node.js 22 or later and in browsers.
+TypeScript SDK for the [Agent Trajectory Interchange Format (ATIF)](../../spec/v2.0/SPEC.md) v2.0: types, a streaming reader, a writer and a validator. It has no runtime dependencies and uses web standard APIs only, so it runs in Node.js 22 or later and in browsers.
 
-The package is not on npm yet.
+| Entry point     | Content                                                                                              |
+| :-------------- | :--------------------------------------------------------------------------------------------------- |
+| `atif`          | The types, `iterRecords`, `detectFormat`, `writeRecords`, `EventWriter`, `dumpRecord` and the errors |
+| `atif/validate` | `validate`, and the JSON Schemas of ATIF v2.0 without their descriptions                             |
 
-| Entry point     | Content                                                                     |
-| :-------------- | :-------------------------------------------------------------------------- |
-| `atif`          | The types of ATIF v2.0, the reader and the writer                           |
-| `atif/validate` | The validator, and the JSON Schemas of ATIF v2.0 without their descriptions |
+## Install
 
-## Read a document
+The package is not on npm yet. Pack it from a clone of this repository, and install the file in your project:
+
+```bash
+(cd sdks/typescript && npm ci && npm pack)
+npm install ./sdks/typescript/atif-*.tgz
+```
+
+## Read a file in Node.js
 
 ```ts
 import { createReadStream } from "node:fs";
 import { iterRecords } from "atif";
 
-for await (const record of iterRecords(createReadStream("session.atif-e.jsonl.gz"), {
-  onFinding: (finding) => console.warn(finding.rule_id, finding.line),
-})) {
+for await (const record of iterRecords(createReadStream("session.atif.jsonl"))) {
+  if (record.type !== "step") continue;
+  console.log(record.step.step_id, record.step.source);
+  for (const action of record.step.actions ?? []) console.log("  tool call:", action.name);
+}
+```
+
+The source is a string, a `Uint8Array`, a `ReadableStream` of bytes or an async iterable of bytes. The reader finds the document type and gzip data by itself. It yields each record as soon as its line is complete, so it can follow a live stream.
+
+The reader is lenient and does not validate the records. It accepts, for example, a cut last line in an events document. Use the option `onFinding` to receive a report of each thing that it repairs or skips.
+
+## Read a `fetch` response in a browser
+
+```ts
+import { iterRecords } from "atif";
+
+const response = await fetch("https://example.com/session.atif-e.jsonl.gz");
+if (!response.ok || response.body === null) throw new Error(`HTTP ${response.status}`);
+
+const onFinding = ({ rule_id, line }: { rule_id: string; line?: number }) =>
+  console.warn(rule_id, line);
+for await (const record of iterRecords(response.body, { onFinding })) {
   if (record.type === "event") console.log(record.event.event_id);
 }
 ```
 
-The source is a string, a `Uint8Array`, a `ReadableStream` of bytes (for example the body of a `fetch` response) or an async iterable of bytes. The reader finds gzip data by itself. It yields each record as soon as its line is complete, so it can follow a live stream. It does not validate the records.
-
-An integer above 2^53 - 1 in free-form JSON, for example in tool arguments, becomes a `BigInt`. In a typed field, such an integer is an error.
-
-## Write a document
+## Write a file
 
 ```ts
-import { EventWriter, writeRecords } from "atif";
+import { createWriteStream } from "node:fs";
+import { Writable } from "node:stream";
+import { type AtifRecord, writeRecords } from "atif";
 
-// A complete document. It closes the sink, a WritableStream of bytes.
-await writeRecords(records, sink, { gzip: true });
+const records: AtifRecord[] = [
+  { type: "meta", meta: { schema_version: "ATIF-v2.0", document_type: "trajectories" } },
+  { type: "trajectory", trajectory_id: "run-1", trajectory: { agent: { name: "my-agent" } } },
+  {
+    type: "step",
+    trajectory_id: "run-1",
+    step: { step_id: 1, source: "user", content: [{ type: "text", text: "Hello" }] },
+  },
+];
+await writeRecords(records, Writable.toWeb(createWriteStream("run.atif.jsonl.gz")), { gzip: true });
+```
 
-// One event at a time, while the agent runs. The writer adds the meta record.
+The sink is a `WritableStream` of bytes, and `writeRecords` closes it. A value that JSON cannot hold, for example `NaN`, is an `AtifEncodeError` that names the field. The writer does not validate the records.
+
+## Write live events
+
+```ts
+import { createWriteStream } from "node:fs";
+import { Writable } from "node:stream";
+import { EventWriter } from "atif";
+
+const sink = Writable.toWeb(createWriteStream("run.atif-e.jsonl"));
 const writer = new EventWriter(sink, { autoSeq: true });
 await writer.write({
   type: "event",
   trajectory_id: "run-1",
   event: {
-    event_id: "1",
+    event_id: "event-1",
     timestamp: new Date().toISOString(),
     step: { source: "user", content: [{ text: "Hello" }] },
   },
@@ -48,9 +90,9 @@ await writer.write({
 await writer.close();
 ```
 
-In Node.js, `Writable.toWeb(createWriteStream(path))` makes a sink from a file. A value that JSON cannot hold, for example `NaN`, is an error that names the field.
+The writer adds the meta record. When `write` resolves, the sink has the record.
 
-## Validate a document
+## Validate a file
 
 ```ts
 import { createReadStream } from "node:fs";
@@ -61,9 +103,33 @@ const errors = findings.filter((finding) => finding.severity === "ERROR");
 for (const { line, rule_id, field_path, message } of errors) {
   console.error(`line ${line}: ${rule_id} at ${field_path}: ${message}`);
 }
+console.log(errors.length === 0 ? "valid" : "not valid");
 ```
 
 Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above the limit. It does not generate code, so it runs in a page with a strict content security policy.
+
+## Limits
+
+| Option             | Default | Meaning                                                         |
+| :----------------- | :------ | :-------------------------------------------------------------- |
+| `maxLineBytes`     | 16 MiB  | The largest line, which the specification requires as a minimum |
+| `maxDocumentBytes` | 512 MiB | The largest document                                            |
+
+The limits count the bytes after decompression. Input above a limit is a `LimitExceededError`. Change them with the option `limits` of `iterRecords`, `detectFormat` and `validate`, for example `{ limits: { maxDocumentBytes: Infinity } }` for a stream that does not end.
+
+## Large integers
+
+- In free-form JSON, for example in tool arguments, an integer outside ±(2^53 - 1) becomes a `BigInt`, so no digit is lost. `JSON.stringify` refuses a `BigInt`. Use `dumpRecord`, `writeRecords` or `EventWriter`, which write its digits.
+- In a typed field, for example `input_tokens`, such an integer is an error of the reader. All other typed integers are a `number`, also when the document has them as a string (`"1200"`).
+
+## What this package does not do
+
+- It does not read or convert ATIF v1.x documents. `detectFormat` recognizes them.
+- It does not consolidate events into trajectories, and it does not hydrate documents.
+- It does not convert the native logs of agents.
+- It does not read Zstandard files or `.atif.tar.zst` archives, and it does not load or check blobs.
+
+The [Python SDK](../python/README.md) has consolidation, hydration, migration and the adapters.
 
 ## Development
 
@@ -76,6 +142,8 @@ npm test
 npm run build
 ```
 
-`node scripts/compare-python.mjs` changes the valid conformance cases at random and compares the validator with the Python SDK. It needs `uv`, and it does not run in CI.
-
 `npm run generate` writes `src/generated/` and `test/generated/` from `spec/v2.0/`. Do not edit these files by hand.
+
+`npm test` runs each TypeScript example of this file.
+
+`node scripts/compare-python.mjs` changes the valid conformance cases at random and compares the validator with the Python SDK. It needs `uv`, and it does not run in CI.

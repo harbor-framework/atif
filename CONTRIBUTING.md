@@ -33,7 +33,7 @@ Contributions that strengthen test coverage are always welcome:
 
 ### 4. SDKs & Tooling (`sdks/`)
 
-- See [`sdks/README.md`](./sdks/README.md) and [`sdks/python/README.md`](./sdks/python/README.md) for current SDK scope and conventions.
+- See [`sdks/README.md`](./sdks/README.md) and [`sdks/python/README.md`](./sdks/python/README.md) / [`sdks/typescript/README.md`](./sdks/typescript/README.md) for current SDK scope and conventions.
 - SDK PRs must pass language-specific linters, type checks, unit tests, and (once implemented) the shared [`conformance/`](./conformance/README.md) suite.
 
 ## Local Verification Before Opening a PR
@@ -52,13 +52,16 @@ node scripts/sync-mintlify.mjs --check
 
 # Python SDK checks
 (cd sdks/python && uv sync --dev && uv run ruff check . && uv run ruff format --check . && uv run ty check && uv run pytest)
+
+# TypeScript SDK checks
+(cd sdks/typescript && npm ci && npm run generate -- --check && npm run lint && npm run typecheck && npm test && npm run build)
 ```
 
 ## Pull Request Hygiene
 
 - Keep PRs focused: separate normative spec/RFC PRs from docsite or SDK implementation PRs whenever possible.
 - Write clear PR descriptions explaining **why** the change is needed and referencing relevant RFCs or issues.
-- Ensure all CI checks (`spec-ci`, `docsite-ci`, `python-sdk-ci`) pass before requesting final review.
+- Ensure all CI checks (`spec-ci`, `docsite-ci`, `python-sdk-ci`, `typescript-sdk-ci`) pass before requesting final review.
 - Do not commit local cache or environment files (`node_modules/`, `.venv/`, `.mintlify/`).
 
 ## Licensing

@@ -1,6 +1,6 @@
 ---
 title: "SDKs & Tooling"
-description: "Current status of the atif Python SDK (2.0.0), harness adapters, the atif CLI, planned Go and TypeScript SDKs, Buf Protobuf codegen, and the language-agnostic conformance suite."
+description: "Current status of the atif Python SDK (2.0.0), harness adapters, the atif CLI, the TypeScript SDK, the planned Go SDK, Buf Protobuf codegen, and the language-agnostic conformance suite."
 ---
 
 ATIF is designed as a language-agnostic specification backed by machine-readable schemas and a shared conformance suite. This page documents what is shipping today in `harbor-framework/atif` and what is on the SDK and CLI roadmap.
@@ -17,7 +17,7 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Harness Adapters (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (`2.0.0` on PyPI)** | Zero-dependency adapters for Antigravity (`antigravity-cli`), Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.adapters` entry-point plugins. |
 | **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (`2.0.0` on PyPI)** | `agents`, `sessions`, `convert`, `sync`, `validate`, `inspect`, and `diff`. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
-| **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
+| **TypeScript SDK (`atif`)** | `sdks/typescript/` | **Available from source** (not on npm yet) | Zero-dependency v2.0 types, streaming reader and writer, and validator for Node.js and browsers. |
 
 ---
 
@@ -88,12 +88,31 @@ Because `atif.proto` ships with a `buf.yaml` configuration and maps 1:1 to the A
 
 ---
 
-## Planned Go & TypeScript SDKs
+## TypeScript SDK (`sdks/typescript/`)
 
-The multi-language roadmap in [`sdks/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/README.md) prioritizes two additional SDKs:
+The TypeScript package **`atif`** lives in [`sdks/typescript/`](https://github.com/harbor-framework/atif/tree/main/sdks/typescript). It has no runtime dependencies and runs in Node.js `>= 22` and in browsers. It is not on npm yet: [install it from a clone of the repository](https://github.com/harbor-framework/atif/blob/main/sdks/typescript/README.md#install).
+
+- **`atif`:** ATIF v2.0 types, format detection (`detectFormat`), a streaming reader for plain and gzip documents (`iterRecords`), and writers (`writeRecords`, `EventWriter`).
+- **`atif/validate`:** `validate`, which reports the rule slugs of `conformance/rules.json`. It works under a strict content security policy.
+
+```ts
+import { createReadStream } from "node:fs";
+import { iterRecords } from "atif";
+import { validate } from "atif/validate";
+
+for await (const record of iterRecords(createReadStream("session.atif.jsonl"))) {
+  if (record.type === "step") console.log(record.step.step_id, record.step.source);
+}
+const findings = await validate(createReadStream("session.atif.jsonl"));
+```
+
+It does not consolidate, hydrate, or migrate v1.x documents: use the Python SDK for these.
+
+## Planned Go SDK
+
+The multi-language roadmap in [`sdks/README.md`](https://github.com/harbor-framework/atif/blob/main/sdks/README.md) prioritizes one more SDK:
 
 - **Go SDK (`sdks/go/`)**: Backed by generated `atif.proto` packages (`github.com/harbor-framework/atif/proto/atif/v2`), focused on high-throughput stream ingestion, crash-tolerant `.atif-e.jsonl` reading, consolidation, and `.atif.tar.zst` archive packing.
-- **TypeScript SDK (`sdks/typescript/`)**: Shared TypeScript interfaces matching `spec/v2.0/SPEC.md`, Ajv Draft 2020-12 validation helpers, and browser-ready trajectory tree builders for trace UIs.
 
 ---
 
