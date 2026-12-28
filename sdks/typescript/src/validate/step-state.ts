@@ -51,7 +51,8 @@ const LATE_STEP_EMPTY_KEYS = new Set(["content", "actions", "citations"]);
 
 /**
  * Finds the step of each event of one trajectory, as phases 1 and 2 of the stream consolidation in
- * SPEC.md do. The names R2 to R10 in the comments are the rules of phase 2.
+ * SPEC.md do. The names R2 to R10 in the comments are the rules of phase 2. One part of R4 is missing:
+ * a compaction boundary and its summary stay two steps.
  *
  * The state is a pure function of the events: it reports nothing, and it does not know the rules of
  * the validator. Give it each event_id only once.

@@ -42,7 +42,7 @@ export function parseJson(
     throw new JsonSyntaxError("invalid UTF-8", line, { cause: error });
   }
   try {
-    // The reviver makes the parse some times slower, so use it only when it can matter.
+    // The reviver makes the parse several times slower, so use it only when it can matter.
     value = RISKY_NUMBER.test(text) ? JSON.parse(text, reviveNumber) : JSON.parse(text);
     if (!SURROGATE_ESCAPE.test(text)) return { value, hasReplacedSurrogate: false };
     return replaceLoneSurrogates(value);

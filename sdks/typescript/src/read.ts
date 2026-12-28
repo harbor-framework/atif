@@ -41,7 +41,10 @@ export interface ReadOptions extends DetectOptions {
   format?: StreamFormat;
   /** What to do with a record of an unknown type. The default is "skip". */
   unknown?: "skip" | "preserve" | "error";
-  /** Receives a report of each thing that the reader repairs or skips. */
+  /**
+   * Receives a report of what the reader repairs or skips. An empty line and a number in a string
+   * give no report.
+   */
   onFinding?: (finding: Finding) => void;
 }
 
@@ -244,6 +247,7 @@ function parseRecord(line: Line, onFinding: (finding: Finding) => void): ParsedR
   if (typeof value.type !== "string" || value.type === "") {
     throw new AtifDecodeError("a record must have a type", line.number);
   }
+  // checkMetaPlace is too late: here, an error in a last line without a line ending is a cut end.
   if (value.type === "meta") checkMeta(value, line.number);
   if (RECORD_TYPES.has(value.type)) normalizeNumbers(value, line.number);
   if (hasReplacedSurrogate) {
