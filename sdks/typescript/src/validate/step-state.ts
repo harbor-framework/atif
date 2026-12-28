@@ -169,28 +169,28 @@ export class StepState {
   #findStep(content: JsonObject, responseId: string | undefined): number | undefined {
     const { source } = content;
     const { openStep, lastAgentStep, responses } = this.#head.state;
-    if (source === "user" || source === "system") {
-      // R3 and R4: the event is a complete step.
-      this.#update({ openStep: undefined });
-      return ++this.#stepCount;
+    const response = responseId === undefined ? undefined : this.#getKey(responseId);
+    const responseStep = response === undefined ? undefined : responses.get(response);
+    let step: number | undefined;
+    if (source !== "user" && source !== "system") {
+      // R5: the step of the same response.
+      step = responseStep;
+      if (step === undefined && isLateStep(content)) {
+        // R9: late metrics belong to the last step of the agent.
+        step = lastAgentStep;
+        if (step === undefined) return undefined;
+      }
+      // R7: the open step.
+      if (response === undefined) step ??= openStep;
     }
-    // R5: the step of the same response.
-    let step = responseId === undefined ? undefined : responses.get(this.#getKey(responseId));
-    if (step === undefined && isLateStep(content)) {
-      // R9: late metrics belong to the last step of the agent.
-      step = lastAgentStep;
-      if (step === undefined) return undefined;
-    }
-    // R7: the open step.
-    if (responseId === undefined) step ??= openStep;
     if (step === undefined) {
-      // R6, R8 and R10: a new step.
+      // R3, R4, R6, R8 and R10: a new step.
       step = ++this.#stepCount;
       const isAgent = typeof source !== "string" || source === "agent";
       this.#update(isAgent ? { openStep: step, lastAgentStep: step } : { openStep: undefined });
     }
-    if (responseId !== undefined) {
-      this.#update({ responses: responses.set(this.#getKey(responseId), step) });
+    if (response !== undefined && responseStep === undefined) {
+      this.#update({ responses: responses.set(response, step) });
     }
     if (typeof content.stop_reason === "string" && step === this.#head.state.openStep) {
       this.#update({ openStep: undefined });

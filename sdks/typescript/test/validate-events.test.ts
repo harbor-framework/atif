@@ -97,6 +97,20 @@ test("state: a response_id finds its step again", () => {
   );
 });
 
+test("state: a response_id also finds the step of a user", () => {
+  const response = { response_id: "r" };
+  const message = agent([], ["a"], { source: "user" });
+  assert.deepEqual(run({ ...response, ...message }, { ...response, ...agent(["a"]) }), []);
+  // The turn of the agent stays closed.
+  assert.deepEqual(
+    run({ ...response, ...user }, { ...response, ...agent(["a"]) }, agent([], ["a"])),
+    ["3 unresolved a"],
+  );
+  // The first step of the response stays its step.
+  const start = { ...response, ...agent(["a"]) };
+  assert.deepEqual(run(start, { ...response, ...user }, { ...response, ...agent([], ["a"]) }), []);
+});
+
 test("state: late metrics belong to the last agent step", () => {
   const late = { response_id: "r", step: { source: "agent", metrics: {} } };
   assert.deepEqual(run(agent(["a"]), user, late, { response_id: "r", ...agent([], ["a"]) }), []);
