@@ -73,7 +73,7 @@ node scripts/sync-mintlify.mjs --check
 
 ### TypeScript SDK (`sdks/typescript/`)
 
-`src/generated/` and `test/generated/` are generated from `spec/v2.0/`. Regenerate them with `npm run generate` after a schema edit.
+`src/generated/` is generated from `spec/v2.0/`, and `test/generated/` from the spec examples and `conformance/v2/`. Regenerate them with `npm run generate` after an edit there.
 
 ```bash
 (cd sdks/typescript && npm ci && npm run generate -- --check && npm run lint && npm run typecheck && npm test && npm run build)
