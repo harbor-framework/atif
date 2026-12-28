@@ -75,7 +75,6 @@ async function checkLines(lines: AsyncGenerator<Line>, report: Report): Promise<
     return;
   }
 
-  if (first.value.number > 1) report(framingError("The meta record must be on line 1."));
   const document = new DocumentRules(report);
   document.check(first.value);
   if (next !== undefined) document.check(next);

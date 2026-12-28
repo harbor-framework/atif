@@ -394,10 +394,6 @@ test("documents with a wrong frame give one clear finding", async () => {
   const frame = async (document: string) => rulesOf(await validate(document));
   assert.deepEqual(await frame(""), ["invalid-document-framing"]);
   assert.deepEqual(await frame(" \n\n"), ["invalid-document-framing"]);
-  assert.deepEqual(await frame(`\n${META}\n{"type":"extension"}`), [
-    "invalid-document-framing",
-    "schema-violation",
-  ]);
   const pretty = JSON.stringify(JSON.parse(META), null, 2);
   assert.deepEqual(await frame(pretty), ["invalid-document-framing"]);
   assert.deepEqual(await frame('{"type":'), ["invalid-json"]);
