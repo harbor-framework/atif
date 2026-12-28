@@ -8,10 +8,8 @@ import {
   atifRecordSchema,
   canonicalActionsSchema,
   commonDefsSchema,
-  type Finding,
-  LimitExceededError,
-  validate,
-} from "../src/validate/index.ts";
+} from "../src/generated/schemas.ts";
+import { type Finding, LimitExceededError, validate } from "../src/validate/index.ts";
 import { checkRecord } from "../src/validate/record-rules.ts";
 import { checkSchema } from "../src/validate/schema.ts";
 import { isAfter, parseTimestamp } from "../src/validate/timestamp.ts";
@@ -210,6 +208,10 @@ test("documents with a wrong frame give one clear finding", async () => {
   const frame = async (document: string) => rulesOf(await validate(document));
   assert.deepEqual(await frame(""), ["invalid-document-framing"]);
   assert.deepEqual(await frame(" \n\n"), ["invalid-document-framing"]);
+  assert.deepEqual(await frame(`\n${META}\n{"type":"extension"}`), [
+    "invalid-document-framing",
+    "schema-violation",
+  ]);
   const pretty = JSON.stringify(JSON.parse(META), null, 2);
   assert.deepEqual(await frame(pretty), ["invalid-document-framing"]);
   assert.deepEqual(await frame('{"type":'), ["invalid-json"]);

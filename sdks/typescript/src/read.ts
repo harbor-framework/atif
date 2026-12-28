@@ -1,17 +1,24 @@
 import { AtifDecodeError, UnsupportedFormatError, UnsupportedVersionError } from "./errors.ts";
 import type { Finding } from "./findings.ts";
+import { isV1, isV2Version, parseStart, RECORD_TYPES } from "./format.ts";
 import type { AtifRecord } from "./generated/types.ts";
-import { isObject, type JsonObject, JsonSyntaxError, normalizeNumbers, parseJson } from "./json.ts";
+import { CutGzipError } from "./gunzip.ts";
+import {
+  isObject,
+  type JsonObject,
+  JsonSyntaxError,
+  normalizeNumbers,
+  parseJson,
+  show,
+} from "./json.ts";
 import {
   type Compression,
-  concat,
   decompress,
   type Line,
   type ReadLimits,
   readBytes,
   type Source,
   splitLines,
-  TruncatedGzipError,
 } from "./lines.ts";
 
 export type StreamFormat = "v2_events" | "v2_trajectories";
@@ -46,10 +53,6 @@ export interface UnknownRecord {
 
 type ParsedRecord = JsonObject & { type: string };
 
-const RECORD_TYPES = new Set(["meta", "event", "session", "trajectory", "step", "extension"]);
-const NOT_ONE_LINE = "An ATIF v2 document must have one record on each line";
-const V2_VERSION = /^ATIF-v2\.(?:0|[1-9]\d*)$/;
-
 /**
  * Yields the records of an ATIF v2 document, each one as soon as its line is complete.
  *
@@ -58,64 +61,48 @@ const V2_VERSION = /^ATIF-v2\.(?:0|[1-9]\d*)$/;
  */
 export function iterRecords(
   source: Source,
-  options: ReadOptions & { unknown: "preserve" },
-): AsyncGenerator<AtifRecord | UnknownRecord, void, undefined>;
+  options?: ReadOptions & { unknown?: "skip" | "error" },
+): AsyncGenerator<AtifRecord, void, undefined>;
 export function iterRecords(
   source: Source,
-  options?: ReadOptions,
-): AsyncGenerator<AtifRecord, void, undefined>;
+  options: ReadOptions,
+): AsyncGenerator<AtifRecord | UnknownRecord, void, undefined>;
 export async function* iterRecords(
   source: Source,
   options: ReadOptions = {},
 ): AsyncGenerator<AtifRecord | UnknownRecord, void, undefined> {
   const { unknown = "skip", onFinding = () => {} } = options;
+  const inform = (rule_id: string, message: string, line: number) =>
+    onFinding({ rule_id, severity: "INFO", message, line });
   const bytes = readBytes(source);
   try {
     const { chunks } = await decompress(bytes);
     const lines = splitLines(chunks, options.limits, () =>
-      onFinding({
-        rule_id: "reader-stripped-bom",
-        severity: "INFO",
-        message: "Removed the UTF-8 byte order mark.",
-        line: 1,
-      }),
+      inform("reader-stripped-bom", "Removed the UTF-8 byte order mark.", 1),
     );
     let isFirstRecord = true;
     let schemaVersion: string | undefined;
 
     for await (const { record, format, line } of parseLines(lines, options.format, onFinding)) {
-      if (record.type === "meta") {
-        const version = checkMetaPlace(record, format, isFirstRecord, schemaVersion, line);
-        schemaVersion = version;
+      const { type } = record;
+      if (type === "meta") {
+        schemaVersion = checkMetaPlace(record, format, isFirstRecord, schemaVersion, line);
         if (!isFirstRecord) {
-          onFinding({
-            rule_id: "reader-repeated-meta",
-            severity: "INFO",
-            message: "Ignored a repeated meta record.",
-            line,
-          });
+          inform("reader-repeated-meta", "Ignored a repeated meta record.", line);
           continue;
         }
-      } else if (!RECORD_TYPES.has(record.type)) {
+      } else if (!RECORD_TYPES.has(type)) {
         if (unknown === "error") {
-          throw new AtifDecodeError(`unknown record type "${record.type}"`, line);
+          throw new AtifDecodeError(`unknown record type ${show(type)}`, line);
         }
         if (unknown === "skip") {
-          onFinding({
-            rule_id: "reader-skipped-unknown-record",
-            severity: "INFO",
-            message: `Skipped a record of the unknown type "${record.type}".`,
-            line,
-          });
+          const message = `Skipped a record of the unknown type ${show(type)}.`;
+          inform("reader-skipped-unknown-record", message, line);
           continue;
         }
-      } else if (isFirstRecord && record.type === "event" && format === "v2_events") {
-        onFinding({
-          rule_id: "reader-headerless-stream",
-          severity: "INFO",
-          message: "Accepted an events document that has no meta record on line 1.",
-          line,
-        });
+      } else if (isFirstRecord && type === "event" && format === "v2_events") {
+        const message = "Accepted an events document that has no meta record on line 1.";
+        inform("reader-headerless-stream", message, line);
       }
       isFirstRecord = false;
       yield record as unknown as AtifRecord | UnknownRecord;
@@ -147,10 +134,10 @@ export async function detectFormat(
 
 /** Parses each line. In an events document, a cut end is a finding and not an error. */
 async function* parseLines(
-  lines: AsyncGenerator<Line, void, undefined>,
+  lines: AsyncGenerator<Line>,
   knownFormat: StreamFormat | undefined,
   onFinding: (finding: Finding) => void,
-): AsyncGenerator<{ record: ParsedRecord; format: StreamFormat; line: number }, void, undefined> {
+): AsyncGenerator<{ record: ParsedRecord; format: StreamFormat; line: number }> {
   let format = knownFormat;
   let failure: AtifDecodeError | undefined;
   try {
@@ -170,7 +157,8 @@ async function* parseLines(
       yield { record, format, line: line.number };
     }
   } catch (error) {
-    if (format !== "v2_events" || !(error instanceof TruncatedGzipError)) throw error;
+    const isCut = error instanceof AtifDecodeError && error.cause instanceof CutGzipError;
+    if (format !== "v2_events" || !isCut) throw error;
     failure ??= error;
   }
   if (format === undefined) throw new AtifDecodeError("the document is empty", 1);
@@ -184,7 +172,7 @@ async function* parseLines(
   }
 }
 
-async function detectStreamFormat(first: Line, rest: AsyncIterable<Line>): Promise<StreamFormat> {
+async function detectStreamFormat(first: Line, rest: AsyncGenerator<Line>): Promise<StreamFormat> {
   const { kind } = await detectKind(first, rest);
   if (kind === "v1_trajectory") {
     throw new UnsupportedFormatError("ATIF v1.x documents are not supported");
@@ -203,7 +191,7 @@ function checkMetaPlace(
   const meta = checkMeta(record, line);
   const documentType = format === "v2_events" ? "events" : "trajectories";
   if (meta.document_type !== documentType) {
-    const actual = JSON.stringify(meta.document_type);
+    const actual = show(meta.document_type);
     throw new AtifDecodeError(`expected document_type "${documentType}", got ${actual}`, line);
   }
   if (!isFirstRecord && format === "v2_trajectories") {
@@ -221,74 +209,31 @@ function checkMetaPlace(
 /** The 4 steps of "Format detection" in spec/v2.0/references/v1-migration.md. */
 async function detectKind(
   first: Line,
-  rest: AsyncIterable<Line>,
+  rest: AsyncGenerator<Line>,
 ): Promise<Omit<DetectedFormat, "compression">> {
-  const value = await parseStart(first, rest);
-  if (isObject(value)) {
-    if (value.type === "meta") {
-      const { document_type: documentType, schema_version: schemaVersion } = checkMeta(
-        value,
-        first.number,
+  const { value, error, isSpread } = await parseStart(first, rest);
+  if (error !== undefined) throw error;
+  const start = isObject(value) ? value : {};
+  const { type, schema_version: version } = start;
+  if (type === "meta" && !isSpread) {
+    const { document_type: documentType, schema_version } = checkMeta(start, first.number);
+    if (documentType !== "events" && documentType !== "trajectories") {
+      throw new UnsupportedFormatError(
+        `Unsupported document_type ${show(documentType)}: expected "events" or "trajectories"`,
       );
-      if (documentType !== "events" && documentType !== "trajectories") {
-        throw new UnsupportedFormatError(
-          `Unsupported document_type ${JSON.stringify(documentType)}: expected "events" or "trajectories"`,
-        );
-      }
-      return { kind: `v2_${documentType}`, schemaVersion, isHeaderless: false };
     }
-    if (isV1(value)) return describeV1(value);
-    if (value.type === "event") return { kind: "v2_events", isHeaderless: true };
-    if ("steps" in value || "agent" in value) return describeV1(value);
+    return { kind: `v2_${documentType}`, schemaVersion: schema_version, isHeaderless: false };
   }
+  if (isV1(start)) {
+    const schemaVersion = typeof version === "string" ? { schemaVersion: version } : {};
+    return { kind: "v1_trajectory", ...schemaVersion, isHeaderless: false };
+  }
+  if (type === "event" && !isSpread) return { kind: "v2_events", isHeaderless: true };
+  if (type === "meta" || type === "event" || isV2Version(version)) {
+    throw new UnsupportedFormatError("An ATIF v2 document must have one record on each line");
+  }
+  if (typeof version === "string") throw new UnsupportedVersionError(version);
   throw new UnsupportedFormatError("The input is not an ATIF document");
-}
-
-/** Parses line 1, or the full input when it can be one JSON object on many lines (ATIF v1.x). */
-async function parseStart(first: Line, rest: AsyncIterable<Line>): Promise<unknown> {
-  try {
-    return parseJson(first.bytes, first.number).value;
-  } catch (error) {
-    if (!(error instanceof JsonSyntaxError) || !startsWithBrace(first)) throw error;
-    const newline = new Uint8Array([0x0a]);
-    const parts = [first.bytes];
-    for await (const line of rest) {
-      // Line 2 is a record: line 1 is damaged, so do not read a long or live stream to its end.
-      if (parts.length === 1 && isJsonObject(line)) throw error;
-      parts.push(newline, line.bytes);
-    }
-    const length = parts.reduce((sum, part) => sum + part.length, 0);
-    const { value } = parseJson(concat(parts, length), first.number);
-    if (isObject(value) && (value.type === "meta" || value.type === "event")) {
-      throw new UnsupportedFormatError(NOT_ONE_LINE);
-    }
-    return value;
-  }
-}
-
-function startsWithBrace({ bytes }: Line): boolean {
-  return bytes.find((byte) => byte !== 0x20 && byte !== 0x09) === 0x7b;
-}
-
-function isJsonObject(line: Line): boolean {
-  try {
-    return isObject(parseJson(line.bytes, line.number).value);
-  } catch (error) {
-    if (error instanceof AtifDecodeError) return false;
-    throw error;
-  }
-}
-
-function isV1(value: JsonObject): boolean {
-  return typeof value.schema_version === "string" && value.schema_version.startsWith("ATIF-v1");
-}
-
-function describeV1(value: JsonObject): Omit<DetectedFormat, "compression"> {
-  const version = value.schema_version;
-  if (typeof version !== "string") return { kind: "v1_trajectory", isHeaderless: false };
-  if (V2_VERSION.test(version)) throw new UnsupportedFormatError(NOT_ONE_LINE);
-  if (!isV1(value)) throw new UnsupportedVersionError(version);
-  return { kind: "v1_trajectory", schemaVersion: version, isHeaderless: false };
 }
 
 function parseRecord(line: Line, onFinding: (finding: Finding) => void): ParsedRecord {
@@ -313,9 +258,10 @@ function parseRecord(line: Line, onFinding: (finding: Finding) => void): ParsedR
 function checkMeta(record: JsonObject, line: number): JsonObject & { schema_version: string } {
   const { meta } = record;
   if (!isObject(meta)) throw new AtifDecodeError("a meta record must have a meta object", line);
-  if (typeof meta.schema_version !== "string") {
+  const { schema_version: version } = meta;
+  if (typeof version !== "string") {
     throw new AtifDecodeError("meta.schema_version must be a string", line);
   }
-  if (!V2_VERSION.test(meta.schema_version)) throw new UnsupportedVersionError(meta.schema_version);
+  if (!isV2Version(version)) throw new UnsupportedVersionError(version);
   return meta as JsonObject & { schema_version: string };
 }

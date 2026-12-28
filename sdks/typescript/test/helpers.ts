@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
   type AtifRecord,
   type Finding,
@@ -7,6 +9,9 @@ import {
   type ReadOptions,
   type Source,
 } from "../src/index.ts";
+
+setFlagsFromString("--expose-gc");
+const collectGarbage = runInNewContext("gc") as () => void;
 
 const CONFORMANCE_DIR = path.resolve(import.meta.dirname, "../../../conformance");
 
@@ -45,7 +50,7 @@ export async function readAll(
   const findings: Finding[] = [];
   const onFinding = (finding: Finding) => findings.push(finding);
   const records = await Array.fromAsync(iterRecords(source, { ...options, onFinding }));
-  return { records, findings };
+  return { records: records as AtifRecord[], findings };
 }
 
 export function rulesOf(findings: Finding[]): string[] {
@@ -70,4 +75,10 @@ export async function* splitAtRandom(bytes: Uint8Array, random: () => number) {
     yield bytes.subarray(start, start + size);
     start += size;
   }
+}
+
+/** The size of the live objects. */
+export function measureHeap(): number {
+  collectGarbage();
+  return process.memoryUsage().heapUsed;
 }

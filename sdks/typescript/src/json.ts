@@ -6,19 +6,13 @@ export type JsonObject = { [key: string]: unknown };
 /** The line is not JSON, or not UTF-8. A cut last line gives this error too. */
 export class JsonSyntaxError extends AtifDecodeError {}
 
-interface NumberField {
-  name: string;
-  /** "int32", "int64", "double" or the name of a message. */
-  type: string;
-  container: "" | "[]" | "{}";
-}
-
+/** For each message, its fields. The type is "int32", "int64", "double" or the name of a message. */
 const MESSAGES = new Map(
   Object.entries(NUMBER_FIELDS).map(([message, fields]) => [
     message,
-    Object.entries(fields).map(([name, type]): NumberField => {
-      const container = type.endsWith("[]") ? "[]" : type.endsWith("{}") ? "{}" : "";
-      return { name, type: type.slice(0, type.length - container.length), container };
+    Object.entries(fields).map(([name, fullType]) => {
+      const type = fullType.replace(/\[\]$|\{\}$/, "");
+      return { name, type, hasItems: type !== fullType };
     }),
   ]),
 );
@@ -28,6 +22,8 @@ const RISKY_NUMBER = /[:,[\s]-?(?:\d{16}|\d[\d.]*[eE]\+?\d{3})/;
 const INTEGER = /^-?\d+$/;
 // The conversion of a very long integer blocks the thread for seconds. Python has the same limit.
 const MAX_INTEGER_DIGITS = 4300;
+// Canonical actions can contain actions. Without this limit, a deep record fills the stack.
+const MAX_DEPTH = 1000;
 const DECIMAL_STRING = /^(?:0|-?[1-9]\d*)$/;
 const SURROGATE_ESCAPE = /\\u[dD][89a-fA-F]/;
 
@@ -73,6 +69,16 @@ export function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Shows a value of the document in a message. */
+export function show(value: unknown): string {
+  // String() calls the toString of an object, and that can be a field of the document.
+  if (typeof value === "object" && value !== null) {
+    return Array.isArray(value) ? "an array" : "an object";
+  }
+  const text = typeof value === "string" ? JSON.stringify(value) : String(value);
+  return text.length > 100 ? `${text.slice(0, 100)}…` : text;
+}
+
 function reviveNumber(_key: string, value: unknown, context?: { source?: string }): unknown {
   if (typeof value !== "number" || Number.isSafeInteger(value)) return value;
   const source = context?.source;
@@ -92,18 +98,21 @@ function reviveNumber(_key: string, value: unknown, context?: { source?: string 
 
 function normalizeMessage(value: unknown, message: string, path: string[], line: number): void {
   if (!isObject(value)) return;
-  for (const field of MESSAGES.get(message) ?? []) {
-    const child = value[field.name];
+  if (path.length > MAX_DEPTH) {
+    throw new AtifDecodeError(`the record has more than ${MAX_DEPTH} levels`, line);
+  }
+  for (const { name, type, hasItems } of MESSAGES.get(message) ?? []) {
+    const child = value[name];
     if (child === undefined) continue;
-    path.push(field.name);
-    if (field.container === "") {
-      value[field.name] = normalizeValue(child, field.type, path, line);
-    } else if (field.container === "[]" ? Array.isArray(child) : isObject(child)) {
+    path.push(name);
+    if (!hasItems) {
+      value[name] = normalizeValue(child, type, path, line);
+    } else if (typeof child === "object" && child !== null) {
       const items = child as JsonObject;
       for (const key of Object.keys(items)) {
         path.push(key);
-        const item = normalizeValue(items[key], field.type, path, line);
-        // Only an array has items that change. An assignment to a "__proto__" key is not safe.
+        const item = normalizeValue(items[key], type, path, line);
+        // Only a number changes. An assignment of an object to a "__proto__" key is not safe.
         if (item !== items[key]) items[key] = item;
         path.pop();
       }
@@ -113,21 +122,20 @@ function normalizeMessage(value: unknown, message: string, path: string[], line:
 }
 
 function normalizeValue(value: unknown, type: string, path: string[], line: number): unknown {
-  if (type === "double") return typeof value === "bigint" ? Number(value) : value;
-  if (type !== "int32" && type !== "int64") {
+  const isDouble = type === "double";
+  if (!isDouble && !type.startsWith("int")) {
     normalizeMessage(value, type, path, line);
     return value;
   }
   const isInteger =
     typeof value === "bigint" ||
-    Number.isInteger(value) ||
-    (typeof value === "string" && DECIMAL_STRING.test(value));
+    (!isDouble &&
+      (Number.isInteger(value) || (typeof value === "string" && DECIMAL_STRING.test(value))));
   if (!isInteger) return value;
   const number = Number(value);
-  if (!Number.isSafeInteger(number)) {
-    throw new AtifDecodeError(`${path.join(".")}: the integer ${value} is too large`, line);
-  }
-  return number;
+  // A double can hold a large integer approximately.
+  if (isDouble ? Number.isFinite(number) : Number.isSafeInteger(number)) return number;
+  throw new AtifDecodeError(`${path.join(".")}: the integer ${show(value)} is too large`, line);
 }
 
 /** Replaces each lone surrogate with U+FFFD. */

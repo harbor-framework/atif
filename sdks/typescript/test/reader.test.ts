@@ -13,10 +13,19 @@ import {
   dumpRecord,
   iterRecords,
   LimitExceededError,
+  type ReadOptions,
   UnsupportedFormatError,
   UnsupportedVersionError,
 } from "../src/index.ts";
-import { createRandom, loadCases, readAll, rulesOf, splitAtRandom } from "./helpers.ts";
+import { validate } from "../src/validate/index.ts";
+import {
+  createRandom,
+  loadCases,
+  measureHeap,
+  readAll,
+  rulesOf,
+  splitAtRandom,
+} from "./helpers.ts";
 
 const META = '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}';
 const TRAJECTORIES_META = META.replace('"events"', '"trajectories"');
@@ -102,6 +111,43 @@ describe("sources", () => {
     const node = Readable.from([bytesOf("not json")]);
     await assert.rejects(readAll(node), AtifDecodeError);
     assert.ok(node.destroyed);
+  });
+
+  test("the source is not locked after the end, a stop or an error", async () => {
+    const run = async (read: (source: ReadableStream<Uint8Array>) => Promise<unknown>) => {
+      const source = streamOf([bytesOf(text)]);
+      await read(source).catch(() => {});
+      return source.locked;
+    };
+    assert.equal(await run(readAll), false);
+    assert.equal(await run(detectFormat), false);
+    const stop = async (source: ReadableStream<Uint8Array>) => {
+      for await (const _ of iterRecords(source)) break;
+    };
+    assert.equal(await run(stop), false);
+    assert.equal(await run((source) => readAll(source, { limits: { maxLineBytes: 9 } })), false);
+  });
+
+  test("a source can use its buffer again", async () => {
+    const wanted = (await readAll(text)).records;
+    const bytes = bytesOf(text);
+    for (const buffer of [new Uint8Array(50), Buffer.alloc(50)]) {
+      async function* reuse() {
+        for (let start = 0; start < bytes.length; start += buffer.length) {
+          const part = bytes.subarray(start, start + buffer.length);
+          buffer.set(part);
+          yield buffer.subarray(0, part.length);
+        }
+      }
+      assert.deepEqual((await readAll(reuse())).records, wanted);
+    }
+  });
+
+  test("a Uint8Array source is not copied", async () => {
+    const bytes = bytesOf(text.padEnd(32 * 2 ** 20));
+    const before = process.memoryUsage().arrayBuffers;
+    for await (const _ of iterRecords(bytes)) break;
+    assert.ok(process.memoryUsage().arrayBuffers - before < 2 ** 20);
   });
 
   test("a stream that stays open gives each record before the next line starts", async () => {
@@ -213,7 +259,26 @@ describe("cut and invalid lines", () => {
   });
 });
 
+test("a very deep record is an error with the line", async () => {
+  const canonical = `${'{"multi":{"actions":['.repeat(5000)}{}${"]}}".repeat(5000)}`;
+  const deep = event("1", `,"action":{"action_id":"a","canonical":${canonical}}`);
+  await assert.rejects(readAll(`${META}\n${deep}\n${event("2")}\n`), {
+    name: "AtifDecodeError",
+    line: 2,
+  });
+});
+
 describe("meta records", () => {
+  test("a wrong document_type is an error that shows the value", async () => {
+    const wrong = META.replace('"events"', BIG);
+    await assert.rejects(detectFormat(wrong), { name: "UnsupportedFormatError", message: /12345/ });
+    await assert.rejects(readAll(wrong), { name: "UnsupportedFormatError", message: /12345/ });
+    await assert.rejects(readAll(wrong, { format: "v2_events" }), {
+      name: "AtifDecodeError",
+      message: /12345/,
+    });
+  });
+
   test("a repeated meta record must have the same version", async () => {
     const newer = META.replace("v2.0", "v2.1");
     await assert.rejects(readAll(`${META}\n${newer}\n`), { line: 2 });
@@ -237,6 +302,22 @@ test("the option unknown", async () => {
   assert.deepEqual(records[1], { type: "future", a: 1 });
   assert.deepEqual(findings, []);
   await assert.rejects(readAll(text, { unknown: "error" }), { line: 2 });
+});
+
+test("the type of the result has unknown records only when the options can preserve them", async () => {
+  type Known = AsyncGenerator<AtifRecord, void, undefined>;
+  const options: ReadOptions = {};
+  const known: Known[] = [
+    iterRecords(META),
+    iterRecords(META, {}),
+    iterRecords(META, { unknown: "skip" }),
+    iterRecords(META, { unknown: "error" }),
+  ];
+  // @ts-expect-error The records can be unknown.
+  known.push(iterRecords(META, { unknown: "preserve" }));
+  // @ts-expect-error The variable can have the value "preserve".
+  known.push(iterRecords(META, options));
+  for (const records of known) assert.equal((await Array.fromAsync(records)).length, 1);
 });
 
 describe("numbers", () => {
@@ -278,6 +359,13 @@ describe("numbers", () => {
       source: "agent",
       metrics: { duration_ms: Number(BIG), logprobs: [-Number(BIG)] },
     });
+  });
+
+  test("an integer above the range of a double is an error in a typed field for all numbers", async () => {
+    await assert.rejects(
+      read(`,"step":{"source":"agent","metrics":{"duration_ms":${"9".repeat(400)}}}`),
+      { name: "AtifDecodeError", line: 2, message: /event\.step\.metrics\.duration_ms/ },
+    );
   });
 
   test("a number above the range of a double is an error", async () => {
@@ -352,6 +440,20 @@ describe("limits", () => {
     assert.ok(peak < 100 * 2 ** 20, `it used ${peak} bytes`);
   });
 
+  test("the limit of the document counts each byte, also the last line ending", async () => {
+    const text = `\uFEFF${META}\r\n`;
+    for (const source of [text, gzipSync(text)]) {
+      const maxDocumentBytes = bytesOf(text).length;
+      for (const read of [readAll, detectFormat, validate]) {
+        await read(source, { limits: { maxDocumentBytes } });
+        await assert.rejects(
+          read(source, { limits: { maxDocumentBytes: maxDocumentBytes - 1 } }),
+          LimitExceededError,
+        );
+      }
+    }
+  });
+
   test("the default accepts a line of 16 MiB", async () => {
     const empty = event("1", ',"extensions":{"a.b":{"s":""}}');
     const line = empty.replace('""', `"${"x".repeat(16 * 1024 * 1024 - empty.length)}"`);
@@ -399,6 +501,22 @@ describe("a wrong start", () => {
   }
 });
 
+test("a document that starts as JSON on many lines uses little memory for each line", async () => {
+  for (const run of [readAll, validate]) {
+    let peak = 0;
+    async function* lines() {
+      yield bytesOf("{\n");
+      for (let count = 0; count < 100; count++) {
+        yield bytesOf("1\n".repeat(10_000));
+        if (count % 20 === 19) peak = Math.max(peak, measureHeap());
+      }
+    }
+    const before = measureHeap();
+    await run(lines()).catch(() => {});
+    assert.ok(peak - before < 20e6, `the heap grew by ${peak - before} bytes`);
+  }
+});
+
 describe("detectFormat", () => {
   test("ATIF v2", async () => {
     assert.deepEqual(await detectFormat(gzipSync(META)), {
@@ -427,6 +545,17 @@ describe("detectFormat", () => {
         assert.deepEqual([kind, schemaVersion], ["v1_trajectory", value.schema_version]);
         await assert.rejects(readAll(text), UnsupportedFormatError);
       }
+    }
+  });
+
+  test("a document that is one JSON object with a version of ATIF v2 is not ATIF v1", async () => {
+    const object = { schema_version: "ATIF-v2.0", steps: [] };
+    for (const text of [JSON.stringify(object), JSON.stringify(object, null, 2)]) {
+      await assert.rejects(detectFormat(text), {
+        name: "UnsupportedFormatError",
+        message: /one record on each line/,
+      });
+      assert.notDeepEqual(await validate(text), []);
     }
   });
 

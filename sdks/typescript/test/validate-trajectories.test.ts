@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
 import { validate } from "../src/validate/index.ts";
-import { loadCases, rulesOf } from "./helpers.ts";
-
-setFlagsFromString("--expose-gc");
-const collectGarbage = runInNewContext("gc") as () => void;
+import { loadCases, measureHeap, rulesOf } from "./helpers.ts";
 
 type Fields = { [key: string]: unknown };
 
@@ -169,9 +164,3 @@ test("memory use does not grow with the content of 100,000 steps", async () => {
   assert.deepEqual(await validate(generate()), []);
   assert.ok(peak - before < 40e6, `the heap grew by ${peak - before} bytes`);
 });
-
-/** The size of the live objects. */
-function measureHeap(): number {
-  collectGarbage();
-  return process.memoryUsage().heapUsed;
-}

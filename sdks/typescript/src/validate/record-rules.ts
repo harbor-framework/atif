@@ -1,6 +1,7 @@
 import type { Finding, Severity } from "../findings.ts";
+import { isV2Version } from "../format.ts";
 import { NUMBER_FIELDS } from "../generated/number-fields.ts";
-import { isObject, type JsonObject } from "../json.ts";
+import { isObject, type JsonObject, show } from "../json.ts";
 import { checkSchema, getDefinition, joinPath, type SchemaError } from "./schema.ts";
 import { isAfter } from "./timestamp.ts";
 import { getId, getInteger } from "./values.ts";
@@ -30,7 +31,6 @@ const INTEGER_TYPES = new Map(
     .filter(([, type]) => type in RANGES),
 );
 
-const V2_VERSION = /^ATIF-v2\.(?:0|[1-9]\d*)$/;
 const REVERSE_DNS = /^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+$/;
 const URI =
   /^[A-Za-z][A-Za-z0-9+.-]*:(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9\-._~:/?[\]@!$&'()*+,;=])+(?:#(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9\-._~:/?@!$&'()*+,;=])*)?$/;
@@ -115,10 +115,6 @@ export function checkRecord(
   });
 }
 
-export function isSchemaVersion(value: unknown): value is string {
-  return typeof value === "string" && V2_VERSION.test(value);
-}
-
 /** Turns an error of the schemas into a finding. Undefined: an object rule reports it. */
 function describeError(error: SchemaError, isNewerMinor: boolean): Problem | undefined {
   const { definition, keyword, schema, value, path, key = "" } = error;
@@ -150,7 +146,7 @@ function describeError(error: SchemaError, isNewerMinor: boolean): Problem | und
       if (!isVersion) {
         return ["schema-violation", `Expected ${show(schema.const)}, got ${show(value)}.`, path];
       }
-      if (isSchemaVersion(value)) return undefined;
+      if (isV2Version(value)) return undefined;
       return ["invalid-schema-version", `Expected "ATIF-v2.<minor>", got ${show(value)}.`, path];
     case "pattern":
       return [
@@ -439,10 +435,4 @@ function describe(schema: JsonObject): string {
     .filter(([key]) => key.startsWith("min") || key.startsWith("max"))
     .map(([key, value]) => `${key} ${value}`)
     .join(", ");
-}
-
-/** Shows a value of the document in a message. */
-function show(value: unknown): string {
-  const text = typeof value === "string" ? JSON.stringify(value) : String(value);
-  return text.length > 100 ? `${text.slice(0, 100)}…` : text;
 }
