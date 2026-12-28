@@ -8,4 +8,9 @@ export interface Finding {
   message: string;
   /** The line of the input, from 1. */
   line?: number;
+  trajectory_id?: string;
+  step_id?: number;
+  action_id?: string;
+  /** The place in the record, for example "step.content[0].type". */
+  field_path?: string;
 }

@@ -4,10 +4,10 @@ TypeScript SDK for the [Agent Trajectory Interchange Format (ATIF)](../../spec/v
 
 The package is not on npm yet.
 
-| Entry point     | Content                                                   |
-| :-------------- | :-------------------------------------------------------- |
-| `atif`          | The types of ATIF v2.0                                    |
-| `atif/validate` | The JSON Schemas of ATIF v2.0, without their descriptions |
+| Entry point     | Content                                                                     |
+| :-------------- | :-------------------------------------------------------------------------- |
+| `atif`          | The types of ATIF v2.0, the reader and the writer                           |
+| `atif/validate` | The validator, and the JSON Schemas of ATIF v2.0 without their descriptions |
 
 ## Read a document
 
@@ -50,6 +50,21 @@ await writer.close();
 
 In Node.js, `Writable.toWeb(createWriteStream(path))` makes a sink from a file. A value that JSON cannot hold, for example `NaN`, is an error that names the field.
 
+## Validate a document
+
+```ts
+import { createReadStream } from "node:fs";
+import { validate } from "atif/validate";
+
+const findings = await validate(createReadStream("session.atif.jsonl"));
+const errors = findings.filter((finding) => finding.severity === "ERROR");
+for (const { line, rule_id, field_path, message } of errors) {
+  console.error(`line ${line}: ${rule_id} at ${field_path}: ${message}`);
+}
+```
+
+Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above the limit. It does not generate code, so it runs in a page with a strict content security policy.
+
 ## Development
 
 ```bash
@@ -60,5 +75,7 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+`node scripts/compare-python.mjs` changes the valid conformance cases at random and compares the validator with the Python SDK. It needs `uv`, and it does not run in CI.
 
 `npm run generate` writes `src/generated/` and `test/generated/` from `spec/v2.0/`. Do not edit these files by hand.
