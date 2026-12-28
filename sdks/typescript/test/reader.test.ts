@@ -395,6 +395,18 @@ test("a __proto__ key is only a key", async () => {
   assert.equal(JSON.stringify(extensions), '{"__proto__":{"seq":"1","x":"\uFFFD"}}');
 });
 
+test("a lone surrogate is replaced in each part of a record", async () => {
+  const data = (text: string) => `{"${text}":["${text}",[{"a":"${text}"}],1,null]}`;
+  const line = (text: string) =>
+    `{"type":"extension","extension":{"namespace":"a.b","data":${data(text)}}}`;
+  const { records, findings } = await readAll(`${META}\n${line("\\udc00")}\n${line("é")}`);
+  assert.deepEqual(records.slice(1), [JSON.parse(line("\uFFFD")), JSON.parse(line("é"))]);
+  assert.deepEqual(
+    findings.map(({ rule_id, line }) => `${line} ${rule_id}`),
+    ["2 reader-replaced-surrogate"],
+  );
+});
+
 test("a string source with a lone surrogate gives a finding", async () => {
   const { records, findings } = await readAll(`${META}\n${event("\ud800")}\n`);
   assert.equal((records[1] as { event: { event_id: string } }).event.event_id, "\uFFFD");

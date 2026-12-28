@@ -62,39 +62,114 @@ async function summarize(document: string): Promise<string[]> {
   return findings.map(({ rule_id, field_path }) => `${rule_id} ${field_path}`);
 }
 
-/** A line that is not a JSON object is an error for the schemas too. */
-const schemaCases = invalidCases.filter((item) => {
-  const records = parseLines(item);
-  const lineCount = item.input.toString().trim().split("\n").length;
-  return records.length < lineCount || !records.every(isValidForAjv);
-});
-const EXTRA_CASES = [
-  "v2/events/invalid/int64-overflow",
-  "v2/events/invalid/non-inclusive-tokens",
-  "v2/trajectories/invalid/int32-overflow",
-  "v2/trajectories/invalid/invalid-extension-namespace",
+const TRAJECTORIES_META = META.replace('"events"', '"trajectories"');
+const agent = { agent: { name: "a" } };
+const timestamp = "2026-10-30T10:00:01Z";
+
+/** Checks that have no conformance case. A document is a meta record and more records. */
+const SHORT_DOCUMENTS: [name: string, meta: string, records: unknown[], findings: string[]][] = [
+  [
+    "two sessions with one session_id",
+    TRAJECTORIES_META,
+    [
+      { type: "session", session_id: "s", session: {} },
+      { type: "session", session_id: "s", session: {} },
+    ],
+    ["3 duplicate-record-id session_id"],
+  ],
+  [
+    "a trajectory with no parent that has a depth or ancestors",
+    TRAJECTORIES_META,
+    [
+      { type: "trajectory", trajectory_id: "a", trajectory: { ...agent, trajectory_depth: 0 } },
+      { type: "trajectory", trajectory_id: "b", trajectory: { ...agent, trajectory_depth: 1 } },
+      {
+        type: "trajectory",
+        trajectory_id: "c",
+        trajectory: { ...agent, ancestor_trajectory_ids: ["a"] },
+      },
+    ],
+    [
+      "3 schema-violation trajectory.trajectory_depth",
+      "4 schema-violation trajectory.ancestor_trajectory_ids",
+    ],
+  ],
+  [
+    "environments with one name, or with no name",
+    TRAJECTORIES_META,
+    [
+      {
+        type: "trajectory",
+        trajectory_id: "a",
+        trajectory: { ...agent, environments: [{ name: "x" }, { name: "x" }, {}] },
+      },
+      { type: "trajectory", trajectory_id: "b", trajectory: { ...agent, environments: [{}] } },
+    ],
+    [
+      "2 invalid-environment-name trajectory.environments[1].name",
+      "2 invalid-environment-name trajectory.environments[2].name",
+    ],
+  ],
+  [
+    "no schema_version",
+    '{"type":"meta","meta":{"document_type":"events"}}',
+    [],
+    ["1 invalid-schema-version meta.schema_version"],
+  ],
+  [
+    "no identifier in the envelope of a trajectories document",
+    TRAJECTORIES_META,
+    [
+      { type: "session", session: {} },
+      { type: "trajectory", trajectory: agent },
+      { type: "step", step: { step_id: 1, source: "user" } },
+    ],
+    [
+      "2 invalid-envelope-id session_id",
+      "3 invalid-envelope-id trajectory_id",
+      "4 invalid-envelope-id trajectory_id",
+    ],
+  ],
+  [
+    "no identifier in the envelope of an event",
+    META,
+    [
+      { type: "event", event: { event_id: "1", timestamp, step: { source: "user" } } },
+      { type: "event", event: { event_id: "1", timestamp, session: {} } },
+    ],
+    ["2 invalid-envelope-id trajectory_id", "3 invalid-envelope-id session_id"],
+  ],
+  [
+    "two session events with one event_id",
+    META,
+    [
+      { type: "event", session_id: "s", event: { event_id: "1", timestamp, session: {} } },
+      { type: "event", session_id: "s", event: { event_id: "1", timestamp, session: {} } },
+      { type: "event", session_id: "other", event: { event_id: "1", timestamp, session: {} } },
+    ],
+    ["3 duplicate-event-id event.event_id"],
+  ],
+  [
+    "records without a type",
+    META,
+    [{}, { type: null }, { type: "" }, []],
+    [
+      "2 schema-violation type",
+      "3 schema-violation type",
+      "4 invalid-record-type type",
+      "5 invalid-document-framing undefined",
+    ],
+  ],
 ];
 
-for (const item of [...schemaCases, ...invalidCases.filter(({ id }) => EXTRA_CASES.includes(id))]) {
-  test(`${item.id} gives the expected rules`, async () => {
-    // As in the Python SDK, a case can give more rules than it lists.
-    const rules = rulesOf(errorsOf(await validate(item.input)));
+for (const [name, meta, records, expected] of SHORT_DOCUMENTS) {
+  test(`short document: ${name}`, async () => {
+    const lines = [meta, ...records.map((record) => JSON.stringify(record))];
+    const findings = await validate(lines.join("\n"));
     assert.deepEqual(
-      item.rules.filter((rule) => !rules.includes(rule)),
-      [],
+      findings.map(({ line, rule_id, field_path }) => `${line} ${rule_id} ${field_path}`),
+      expected,
     );
-    assert.notEqual(item.rules.length, 0);
-  });
-}
-
-test("the schemas catch the expected number of cases", () => {
-  assert.equal(schemaCases.length, 22);
-  assert.equal(validCases.length, 21);
-});
-
-for (const item of validCases) {
-  test(`${item.id} has no error`, async () => {
-    assert.deepEqual(errorsOf(await validate(item.input)), []);
   });
 }
 

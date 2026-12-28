@@ -94,6 +94,12 @@ test("a delta trajectory needs the steps before its first step", async () => {
   assert.deepEqual(await check(...parent, trajectory("c", delta("p", { parent_step_id: 3 }))), [
     "5 non-contiguous-step-id",
   ]);
+  // The steps of the parent after a gap do not count.
+  const withGap = [trajectory("p"), step("p", 1), step("p", 3), step("p", 4)];
+  assert.deepEqual(await check(...withGap, trajectory("c", delta("p")), step("c", 5)), [
+    "4 non-contiguous-step-id",
+    "7 non-contiguous-step-id",
+  ]);
   // The middle trajectory replaces step 2 and adds step 3.
   const middle = [trajectory("m", delta("p")), step("m", 2), step("m", 3)];
   assert.deepEqual(
