@@ -27,7 +27,7 @@ export function parseTimestamp(text: string): Timestamp | undefined {
     (sign === "-" ? -offset : offset);
   // A leap second is the last second of a day in UTC.
   if (second === "60" && seconds % DAY !== 0) return undefined;
-  return { seconds, fraction: fraction.replace(/0+$/, "") };
+  return { seconds, fraction: /^\d*[1-9]/.exec(fraction)?.[0] ?? "" };
 }
 
 /** True when both texts are timestamps and the first one is later. */

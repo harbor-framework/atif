@@ -153,6 +153,84 @@ test("a finding names the place, and a wrong part gives one finding", async () =
   ]);
 });
 
+test("a key of the document cannot confuse the path of a finding", async () => {
+  assert.deepEqual(await summarize(stepEvent('"actions[0]":5')), [
+    "unknown-field event.step.actions[0]",
+  ]);
+  const manifest = '"manifest":{"trajectories[0]":5}';
+  assert.deepEqual(await summarize(META.replace('"events"', `"trajectories",${manifest}`)), [
+    "unknown-field meta.manifest.trajectories[0]",
+  ]);
+});
+
+test("a long key is cut in the path of each finding", async () => {
+  const redactions = Array(1000).fill('{"count":0}').join();
+  const fields = `{"${"k".repeat(1_000_000)}":{"redactions":[${redactions}]}}`;
+  const findings = await validate(stepEvent(`"modified_fields":${fields}`));
+  assert.equal(findings.length, 1000);
+  assert.equal(
+    findings[0]?.field_path,
+    `event.step.modified_fields.${"k".repeat(100)}….redactions[0].count`,
+  );
+});
+
+test("a schema_version of a wrong type gives a finding", async () => {
+  for (const version of ['{"toString":0}', "[]", "null", "9007199254740993", '"ATIF-v3.0"']) {
+    assert.deepEqual(await summarize(META.replace('"ATIF-v2.0"', version)), [
+      "invalid-schema-version meta.schema_version",
+    ]);
+  }
+});
+
+test("a long value does not block the thread or fill the stack", async () => {
+  const start = performance.now();
+  const time = `"start_time":"2026-10-30T10:00:01.${"0".repeat(100_000)}1Z"`;
+  assert.deepEqual(await validate(stepEvent(time)), []);
+  const extension = (namespace: string) =>
+    `${META}\n{"type":"extension","extension":{"namespace":"${namespace}","data":{}}}`;
+  for (const namespace of [
+    `a:${"b".repeat(15e6)}`,
+    `a:${"%41".repeat(5e6)}`,
+    `a${".b".repeat(7e6)}`,
+  ]) {
+    assert.deepEqual(await validate(extension(namespace)), []);
+    assert.equal((await validate(extension(`${namespace} `))).length, 1);
+  }
+  assert.ok(performance.now() - start < 5000);
+});
+
+test("an extension namespace is a reverse DNS name or a URI", async () => {
+  const isValid = async (namespace: string) => {
+    const extension = { type: "extension", extension: { namespace, data: {} } };
+    return (await validate(`${META}\n${JSON.stringify(extension)}`)).length === 0;
+  };
+  for (const name of [
+    "a.b",
+    "com.example.my_ext-1",
+    "urn:x",
+    "https://[::1]/a?b#c",
+    "a:%4F#",
+    "a:#b",
+  ]) {
+    assert.equal(await isValid(name), name !== "a:#b", name);
+  }
+  for (const name of [
+    "a",
+    "a.",
+    ".a",
+    "1.a",
+    "a:",
+    "1:a",
+    "a:%4",
+    "a:b c",
+    "a:b#c#d",
+    "a:b#[",
+    "a:é",
+  ]) {
+    assert.equal(await isValid(name), false, name);
+  }
+});
+
 test("integers are compared by their original digits", async () => {
   const metrics = (json: string) => summarize(stepEvent(`"metrics":{${json}}`));
   assert.deepEqual(await metrics('"input_tokens":9223372036854775807'), []);

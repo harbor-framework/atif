@@ -5,7 +5,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { findDrift, generateFiles, writeFiles } from "../scripts/generate.mjs";
 import { NUMBER_FIELDS } from "../src/generated/number-fields.ts";
-import { atifRecordSchema, commonDefsSchema } from "../src/generated/schemas.ts";
+import {
+  atifRecordSchema,
+  canonicalActionsSchema,
+  commonDefsSchema,
+} from "../src/generated/schemas.ts";
 import { examples } from "./generated/examples.ts";
 
 const files = generateFiles();
@@ -47,12 +51,17 @@ test("the number fields have the widths of atif.proto", () => {
   assert.equal(NUMBER_FIELDS.Action?.arguments, undefined);
 });
 
-test("the schemas lose their annotations, but keep the properties with the same names", () => {
-  assert.equal(atifRecordSchema.title, undefined);
-  assert.equal(atifRecordSchema.$comment, undefined);
-  const defs = commonDefsSchema.$defs as Record<string, { properties: object }>;
-  assert.ok("description" in (defs.ToolDefinition?.properties ?? {}));
-  assert.ok("title" in (defs.Citation?.properties ?? {}));
+test("the generated schemas are equal to the official files", () => {
+  const read = (name: string) =>
+    JSON.parse(
+      fs.readFileSync(
+        path.resolve(import.meta.dirname, `../../../spec/v2.0/schema/${name}.schema.json`),
+        "utf8",
+      ),
+    );
+  assert.deepEqual(atifRecordSchema, read("atif-record"));
+  assert.deepEqual(canonicalActionsSchema, read("canonical-actions"));
+  assert.deepEqual(commonDefsSchema, read("common-defs"));
 });
 
 test("each example line is there, and the typecheck proves that it is an AtifRecord", () => {

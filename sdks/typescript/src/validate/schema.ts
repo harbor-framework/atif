@@ -2,58 +2,87 @@ import {
   atifRecordSchema,
   canonicalActionsSchema,
   commonDefsSchema,
-  type JsonSchema,
 } from "../generated/schemas.ts";
 import { isObject, type JsonObject } from "../json.ts";
 import { parseTimestamp } from "./timestamp.ts";
 
-/** A keyword of the schema that a value does not match. */
-export interface SchemaError {
-  /** The definition of the schema that has the keyword, for example "StepEvent". */
-  definition: string;
-  keyword: string;
-  schema: JsonSchema;
-  value: unknown;
-  path: string;
-  /** The key that is missing (required), unknown (additionalProperties) or wrong (propertyNames). */
-  key?: string;
+/** These keywords have no effect on the check. */
+type Annotation = "$schema" | "$id" | "$comment" | "title" | "description";
+
+/**
+ * The keywords that the checker supports. The generated schemas have this type, so the typecheck
+ * fails when the specification uses another keyword.
+ */
+export interface JsonSchema extends Partial<Record<Annotation, string>> {
+  $ref?: string;
+  $defs?: { [name: string]: JsonSchema };
+  type?: string;
+  enum?: string[];
+  const?: string;
+  /** The number of characters. Only for 1, the length of the string gives the same result. */
+  minLength?: 1;
+  pattern?: string;
+  format?: "date-time";
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  items?: JsonSchema;
+  minProperties?: number;
+  required?: string[];
+  dependentRequired?: { [key: string]: string[] };
+  properties?: { [key: string]: JsonSchema };
+  propertyNames?: JsonSchema;
+  additionalProperties?: boolean | JsonSchema;
+  allOf?: JsonSchema[];
+  anyOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  not?: JsonSchema;
+  if?: JsonSchema;
+  then?: JsonSchema;
+  else?: JsonSchema;
+  /** No effect. */
+  examples?: string[];
+}
+
+/** A value of a record, with the way up to the record. Only a finding needs the text of the path. */
+export interface Place {
+  /** Not there for the record. */
+  readonly parent?: Place;
+  /** The field or the index in the parent. */
+  readonly key: string | number;
+  readonly value: unknown;
+  /** The definition of the schema around the value, for example "StepEvent". */
+  readonly definition: string;
 }
 
 /** Follows the check through a record. */
 export interface SchemaVisitor {
-  onError(error: SchemaError): void;
+  /**
+   * Called for each keyword that a value does not match. `key` is the key that is missing (required),
+   * unknown (additionalProperties) or wrong (propertyNames).
+   */
+  onError(place: Place, keyword: string, schema: JsonSchema, key: string): void;
   /** Called before the check of an object against a definition. False stops the check of the object. */
-  onObject(definition: string, value: JsonObject, path: string): boolean;
-  /** Called for each integer. The field of an item is the field of its array. */
-  onInteger(field: string, value: number | bigint, path: string): void;
+  onObject(place: Place, value: JsonObject): boolean;
+  onInteger(place: Place, value: number | bigint): void;
 }
 
-interface Place {
-  definition: string;
-  field: string;
-  path: string;
-}
+type Fail = (keyword: string, key?: string) => void;
 
-const definitions = new Map<string, JsonSchema>(
-  [atifRecordSchema, canonicalActionsSchema, commonDefsSchema].flatMap(({ $defs }) =>
-    Object.entries($defs as Record<string, JsonSchema>),
+const definitions = new Map(
+  [atifRecordSchema, canonicalActionsSchema, commonDefsSchema].flatMap(({ $defs = {} }) =>
+    Object.entries($defs),
   ),
 );
-const patterns = new Map<string, RegExp>();
 
 /**
- * Checks a record against the official JSON Schemas. It supports only the keywords that they use.
- * It needs no code generation, so it runs under a strict content security policy.
+ * Checks a record against the official JSON Schemas. It needs no code generation, so it runs under a
+ * strict content security policy.
  *
  * A failed oneOf, anyOf or not gives one error, and no errors for its branches.
  */
 export function checkSchema(record: unknown, visitor?: SchemaVisitor): boolean {
-  return check(
-    atifRecordSchema,
-    record,
-    { definition: "AtifRecord", field: "", path: "" },
-    visitor,
-  );
+  return check(atifRecordSchema, { key: "", value: record, definition: "AtifRecord" }, visitor);
 }
 
 export function getDefinition(name: string): JsonSchema {
@@ -62,119 +91,91 @@ export function getDefinition(name: string): JsonSchema {
   return definition;
 }
 
-export function joinPath(path: string, key: string): string {
-  return path === "" ? key : `${path}.${key}`;
+/** Returns the place of a field or an item. The value is undefined when it is not there. */
+export function getChild(parent: Place, key: string | number): Place {
+  const value = (parent.value as JsonObject)[key];
+  return { parent, key, value, definition: parent.definition };
 }
 
-function check(
-  schema: JsonSchema,
-  value: unknown,
-  place: Place,
-  visitor: SchemaVisitor | undefined,
-): boolean {
+function check(schema: JsonSchema, place: Place, visitor: SchemaVisitor | undefined): boolean {
+  const { value } = place;
   let isValid = true;
-  const fail = (keyword: string, key?: string) => {
+  const fail: Fail = (keyword, key = "") => {
     isValid = false;
-    const { definition, path } = place;
-    visitor?.onError({
-      definition,
-      keyword,
-      schema,
-      value,
-      path,
-      ...(key !== undefined && { key }),
-    });
+    visitor?.onError(place, keyword, schema, key);
+  };
+  const apply = (sub: JsonSchema, subPlace = place) => {
+    if (!check(sub, subPlace, visitor)) isValid = false;
   };
   // The visitor sees only the parts that must match, and not the branches that can fail.
-  const matches = (sub: unknown) => check(sub as JsonSchema, value, place, undefined);
-  const apply = (sub: unknown, subValue = value, subPlace = place) => {
-    if (!check(sub as JsonSchema, subValue, subPlace, visitor)) isValid = false;
-  };
+  const matches = (sub: JsonSchema) => check(sub, place, undefined);
 
-  if (typeof schema.$ref === "string") {
+  if (schema.$ref !== undefined) {
     const definition = schema.$ref.slice(schema.$ref.lastIndexOf("/") + 1);
-    if (visitor && isObject(value) && !visitor.onObject(definition, value, place.path)) {
-      return false;
-    }
-    apply(getDefinition(definition), value, { ...place, definition });
+    const inner = { ...place, definition };
+    if (visitor && isObject(value) && !visitor.onObject(inner, value)) return false;
+    apply(getDefinition(definition), inner);
   }
-  if (schema.type !== undefined && !hasType(value, schema.type as string)) {
+  if (schema.type !== undefined && !hasType(value, schema.type)) {
     // The other keywords would only repeat this error.
     fail("type");
     return false;
   }
-  if (schema.enum !== undefined && !(schema.enum as unknown[]).includes(value)) fail("enum");
+  if (schema.enum !== undefined && !schema.enum.includes(value as string)) fail("enum");
   if (schema.const !== undefined && schema.const !== value) fail("const");
 
   if (typeof value === "string") {
-    checkString(schema, value, fail);
+    if (value.length < (schema.minLength ?? 0)) fail("minLength");
+    if (schema.pattern && !new RegExp(schema.pattern, "u").test(value)) fail("pattern");
+    if (schema.format && parseTimestamp(value) === undefined) fail("format");
   } else if (typeof value === "number" || typeof value === "bigint") {
-    if (schema.type === "integer") visitor?.onInteger(place.field, value, place.path);
-    if (schema.minimum !== undefined && value < (schema.minimum as number)) fail("minimum");
-    if (schema.maximum !== undefined && value > (schema.maximum as number)) fail("maximum");
+    if (schema.type === "integer") visitor?.onInteger(place, value);
+    if (schema.minimum !== undefined && value < schema.minimum) fail("minimum");
+    if (schema.maximum !== undefined && value > schema.maximum) fail("maximum");
   } else if (Array.isArray(value)) {
-    if (value.length < ((schema.minItems as number | undefined) ?? 0)) fail("minItems");
-    if (schema.items !== undefined) {
-      value.forEach((item, index) => {
-        apply(schema.items, item, { ...place, path: `${place.path}[${index}]` });
-      });
+    if (value.length < (schema.minItems ?? 0)) fail("minItems");
+    for (const index of schema.items ? value.keys() : []) {
+      apply(schema.items as JsonSchema, getChild(place, index));
     }
   } else if (isObject(value)) {
-    checkObject(schema, value, place, fail, apply);
+    checkObject(schema, place, value, fail, apply);
   }
 
-  for (const sub of (schema.allOf as unknown[] | undefined) ?? []) apply(sub);
-  if (schema.anyOf !== undefined && !(schema.anyOf as unknown[]).some(matches)) fail("anyOf");
-  if (schema.oneOf !== undefined && (schema.oneOf as unknown[]).filter(matches).length !== 1) {
-    fail("oneOf");
-  }
-  if (schema.not !== undefined && matches(schema.not)) fail("not");
-  if (schema.if !== undefined) {
+  schema.allOf?.forEach((sub) => {
+    apply(sub);
+  });
+  if (schema.anyOf && !schema.anyOf.some(matches)) fail("anyOf");
+  if (schema.oneOf && schema.oneOf.filter(matches).length !== 1) fail("oneOf");
+  if (schema.not && matches(schema.not)) fail("not");
+  if (schema.if) {
     const branch = matches(schema.if) ? schema.then : schema.else;
     if (branch !== undefined) apply(branch);
   }
   return isValid;
 }
 
-function checkString(schema: JsonSchema, value: string, fail: (keyword: string) => void): void {
-  const { minLength, pattern, format } = schema;
-  if (minLength !== undefined && !hasLength(value, minLength as number)) fail("minLength");
-  if (pattern !== undefined && !toRegExp(pattern as string).test(value)) fail("pattern");
-  if (format === "date-time" && parseTimestamp(value) === undefined) fail("format");
-}
-
 function checkObject(
   schema: JsonSchema,
-  value: JsonObject,
   place: Place,
-  fail: (keyword: string, key?: string) => void,
-  apply: (sub: unknown, subValue: unknown, subPlace: Place) => void,
+  value: JsonObject,
+  fail: Fail,
+  apply: (sub: JsonSchema, subPlace: Place) => void,
 ): void {
-  for (const key of (schema.required as string[] | undefined) ?? []) {
-    if (!Object.hasOwn(value, key)) fail("required", key);
-  }
-  const dependencies = (schema.dependentRequired ?? {}) as Record<string, string[]>;
-  for (const [trigger, required] of Object.entries(dependencies)) {
+  for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) fail("required", key);
+  for (const [trigger, required] of Object.entries(schema.dependentRequired ?? {})) {
     if (!Object.hasOwn(value, trigger)) continue;
     for (const key of required) if (!Object.hasOwn(value, key)) fail("dependentRequired", key);
   }
-  const { additionalProperties, propertyNames, minProperties } = schema;
-  const properties = schema.properties as JsonObject | undefined;
-  if (minProperties === undefined && !properties && !additionalProperties && !propertyNames) return;
-
+  const { properties = {}, additionalProperties = true, propertyNames, minProperties = 0 } = schema;
   const keys = Object.keys(value);
-  if (keys.length < ((minProperties as number | undefined) ?? 0)) fail("minProperties");
+  if (keys.length < minProperties) fail("minProperties");
   for (const key of keys) {
-    const names = propertyNames as JsonSchema | undefined;
-    if (names !== undefined && !check(names, key, place, undefined)) fail("propertyNames", key);
-    let sub: unknown = additionalProperties;
-    if (properties !== undefined && Object.hasOwn(properties, key)) {
-      sub = properties[key];
+    if (propertyNames && !check(propertyNames, { ...place, value: key }, undefined)) {
+      fail("propertyNames", key);
     }
-    if (sub === false) fail("additionalProperties", key);
-    else if (sub !== undefined && sub !== true) {
-      apply(sub, value[key], { ...place, field: key, path: joinPath(place.path, key) });
-    }
+    const sub = Object.hasOwn(properties, key) ? properties[key] : additionalProperties;
+    if (typeof sub === "object") apply(sub, getChild(place, key));
+    else if (sub === false) fail("additionalProperties", key);
   }
 }
 
@@ -191,18 +192,4 @@ function hasType(value: unknown, type: string): boolean {
     default:
       return typeof value === type;
   }
-}
-
-/** JSON Schema counts characters. A character outside the basic plane has a string length of 2. */
-function hasLength(value: string, minimum: number): boolean {
-  return value.length >= 2 * minimum || [...value].length >= minimum;
-}
-
-function toRegExp(pattern: string): RegExp {
-  let regExp = patterns.get(pattern);
-  if (regExp === undefined) {
-    regExp = new RegExp(pattern, "u");
-    patterns.set(pattern, regExp);
-  }
-  return regExp;
 }
