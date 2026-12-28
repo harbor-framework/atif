@@ -26,6 +26,30 @@ The source is a string, a `Uint8Array`, a `ReadableStream` of bytes (for example
 
 An integer above 2^53 - 1 in free-form JSON, for example in tool arguments, becomes a `BigInt`. In a typed field, such an integer is an error.
 
+## Write a document
+
+```ts
+import { EventWriter, writeRecords } from "atif";
+
+// A complete document. It closes the sink, a WritableStream of bytes.
+await writeRecords(records, sink, { gzip: true });
+
+// One event at a time, while the agent runs. The writer adds the meta record.
+const writer = new EventWriter(sink, { autoSeq: true });
+await writer.write({
+  type: "event",
+  trajectory_id: "run-1",
+  event: {
+    event_id: "1",
+    timestamp: new Date().toISOString(),
+    step: { source: "user", content: [{ text: "Hello" }] },
+  },
+});
+await writer.close();
+```
+
+In Node.js, `Writable.toWeb(createWriteStream(path))` makes a sink from a file. A value that JSON cannot hold, for example `NaN`, is an error that names the field.
+
 ## Development
 
 ```bash

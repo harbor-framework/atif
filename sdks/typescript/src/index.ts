@@ -11,3 +11,10 @@ export {
   type StreamFormat,
   type UnknownRecord,
 } from "./read.ts";
+export {
+  dumpRecord,
+  EventWriter,
+  type EventWriterOptions,
+  type WriteOptions,
+  writeRecords,
+} from "./write.ts";

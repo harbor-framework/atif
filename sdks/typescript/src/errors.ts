@@ -35,3 +35,8 @@ export class UnsupportedVersionError extends AtifError {
 export class LimitExceededError extends AtifError {
   override name = "LimitExceededError";
 }
+
+/** A record cannot be written as ATIF without a loss. */
+export class AtifEncodeError extends AtifError {
+  override name = "AtifEncodeError";
+}
