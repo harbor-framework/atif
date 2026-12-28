@@ -134,8 +134,8 @@ function check(schema: JsonSchema, place: Place, visitor: SchemaVisitor | undefi
     if (schema.maximum !== undefined && value > schema.maximum) fail("maximum");
   } else if (Array.isArray(value)) {
     if (value.length < (schema.minItems ?? 0)) fail("minItems");
-    for (const index of schema.items ? value.keys() : []) {
-      apply(schema.items as JsonSchema, getChild(place, index));
+    if (schema.items) {
+      for (const index of value.keys()) apply(schema.items, getChild(place, index));
     }
   } else if (isObject(value)) {
     checkObject(schema, place, value, fail, apply);
@@ -167,9 +167,6 @@ function checkObject(
     for (const key of required) if (!Object.hasOwn(value, key)) fail("dependentRequired", key);
   }
   const { properties = {}, additionalProperties = true, propertyNames, minProperties = 0 } = schema;
-  // Many branches have only "required".
-  if (!schema.properties && !schema.additionalProperties && !propertyNames && !minProperties)
-    return;
   const keys = Object.keys(value);
   if (keys.length < minProperties) fail("minProperties");
   for (const key of keys) {

@@ -67,17 +67,17 @@ async function checkLines(lines: AsyncGenerator<Line>, report: Report): Promise<
     report(framingError("The document is empty."));
     return;
   }
-  const { value, error, isSpread, next } = await parseStart(first.value, lines);
-  if (isV1(value)) throw new UnsupportedFormatError("ATIF v1.x documents are not supported");
-  if (isSpread) {
+  const start = await parseStart(first.value, lines);
+  if (isV1(start.value)) throw new UnsupportedFormatError("ATIF v1.x documents are not supported");
+  if (start.isSpread) {
     const message = "An ATIF v2 document must have one record on each line.";
-    report(error === undefined ? framingError(message) : jsonError(error));
+    report(start.error === undefined ? framingError(message) : jsonError(start.error));
     return;
   }
 
   const document = new DocumentRules(report);
-  document.check(first.value);
-  if (next !== undefined) document.check(next);
+  document.check(first.value, start);
+  if (start.next !== undefined) document.check(start.next);
   for await (const line of lines) document.check(line);
   document.finish();
 }
@@ -95,8 +95,7 @@ class DocumentRules {
     this.#report = report;
   }
 
-  check(line: Line): void {
-    const { value, error } = parseLine(line);
+  check(line: Line, { value, error } = parseLine(line)): void {
     const isFirst = this.#isFirst;
     this.#isFirst = false;
     if (error !== undefined) {
@@ -157,7 +156,7 @@ class DocumentRules {
       const message = "A meta record must be the first record, and there must be only one.";
       this.#add("invalid-meta-header", message, line, "type");
     }
-    if ((isFirst || (!this.#hasMeta && this.#type === undefined)) && isObject(meta)) {
+    if (!this.#hasMeta && this.#type === undefined && isObject(meta)) {
       const { schema_version: version, document_type: type } = meta;
       this.#isNewerMinor = isV2Version(version) && version !== "ATIF-v2.0";
       if (type === "events" || type === "trajectories") this.#setType(type);
