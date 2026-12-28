@@ -119,6 +119,8 @@ The option `maxFindings` of `validate` is the largest number of findings. The de
 
 The limits of the size count the bytes after decompression. Input above a limit is a `LimitExceededError`. Change these limits with the option `limits` of `iterRecords`, `detectFormat` and `validate`, for example `{ limits: { maxDocumentBytes: Infinity } }` for a stream that does not end.
 
+The reader keeps only the current line in memory. The validator also keeps the identifiers of the document, and for a file with very many small records this can be 20 times the size of the file. Set a lower `maxDocumentBytes` when you validate files that you do not trust.
+
 ## Large integers
 
 - In free-form JSON, for example in tool arguments, an integer outside ±(2^53 - 1) becomes a `BigInt`, so no digit is lost. `JSON.stringify` refuses a `BigInt`. An integer with more than 4300 digits is an error, as in the Python SDK. Use `dumpRecord`, `writeRecords` or `EventWriter`, which write its digits.
