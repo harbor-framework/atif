@@ -59,7 +59,8 @@ export function parseJson(
 
 /**
  * Makes each typed number field of a record a number. Protobuf encoders write int64 as a decimal
- * string. Free-form JSON does not change. An integer that a number cannot hold is an error.
+ * string. Free-form JSON does not change. An integer that a number cannot hold is an error in an
+ * integer field. In a field for all numbers, it becomes the nearest number.
  */
 export function normalizeNumbers(record: JsonObject, line: number): void {
   normalizeMessage(record, "AtifRecord", [], line);

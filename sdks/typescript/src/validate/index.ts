@@ -35,8 +35,9 @@ const BODY_TYPES: { [type in DocumentType]: string[] } = {
  * Finds all errors of an ATIF v2 document, and names each one with a rule of
  * conformance/rules.json. A document is valid when no finding has the severity "ERROR".
  *
- * The check is strict: it does not accept what the reader repairs. It throws only when it cannot
- * read the source: a limit, a damaged gzip stream, or a document that is not ATIF v2.
+ * The check is strict: it does not accept what the reader repairs. Only a byte order mark, a lone
+ * surrogate and an empty line give no finding. It throws only when it cannot read the source: a limit,
+ * a damaged gzip stream, or another format, for example ATIF v1.x.
  */
 export async function validate(source: Source, options: ValidateOptions = {}): Promise<Finding[]> {
   const { maxFindings = 100_000 } = options;

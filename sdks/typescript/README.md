@@ -112,7 +112,7 @@ for (const { line, rule_id, field_path, message } of errors) {
 console.log(errors.length === 0 ? "valid" : "not valid");
 ```
 
-Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs or skips. Only a byte order mark and a lone surrogate give no finding, as in the Python SDK. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above a limit. It does not generate code, so it runs in a page with a strict content security policy.
+Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs or skips. Only a byte order mark, a lone surrogate and an empty line give no finding, as in the Python SDK. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above a limit. It does not generate code, so it runs in a page with a strict content security policy.
 
 ## Limits
 
@@ -129,8 +129,9 @@ The reader keeps only the current line in memory. When line 1 is only the start 
 
 ## Large integers
 
-- In free-form JSON, for example in tool arguments, an integer outside ±(2^53 - 1) becomes a `BigInt`, so no digit is lost. `JSON.stringify` refuses a `BigInt`. An integer with more than 4300 digits is an error, as in the Python SDK. Use `dumpRecord`, `writeRecords` or `EventWriter`, which write its digits.
-- In a typed field, for example `input_tokens`, such an integer is an error of the reader. All other typed integers are a `number`, also when the document has them as a string (`"1200"`).
+- In free-form JSON, for example in tool arguments, an integer outside ±(2^53 - 1) becomes a `BigInt`, so no digit is lost. `JSON.stringify` refuses a `BigInt`. Use `dumpRecord`, `writeRecords` or `EventWriter`, which write its digits. An integer with more than 4300 digits is an error, as in the Python SDK.
+- In an integer field, for example `input_tokens`, such an integer is an error of the reader. All other values of an integer field are a `number`, also when the document has them as a string (`"1200"`).
+- In a field for all numbers, for example `cost_usd`, such an integer becomes the nearest `number`.
 
 ## What this package does not do
 
