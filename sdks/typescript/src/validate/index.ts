@@ -10,6 +10,7 @@ import {
   type Source,
   splitLines,
 } from "../lines.ts";
+import { EventsRules } from "./events.ts";
 import { checkRecord, isSchemaVersion, type Report } from "./record-rules.ts";
 import { TrajectoriesRules } from "./trajectories.ts";
 
@@ -98,7 +99,7 @@ class DocumentRules {
   #hasMeta = false;
   #isNewerMinor = false;
   #type: DocumentType | undefined;
-  #rules: TrajectoriesRules | undefined;
+  #rules: EventsRules | TrajectoriesRules | undefined;
 
   constructor(report: Report) {
     this.#report = report;
@@ -157,6 +158,7 @@ class DocumentRules {
 
   #setType(type: DocumentType | undefined): void {
     this.#type = type;
+    if (type === "events") this.#rules = new EventsRules(this.#report);
     if (type === "trajectories") this.#rules = new TrajectoriesRules(this.#report);
   }
 
