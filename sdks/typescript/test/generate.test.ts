@@ -12,7 +12,6 @@ import {
 } from "../src/generated/schemas.ts";
 import { dumpRecord, type TrajectoryEvent } from "../src/index.ts";
 import { validate } from "../src/validate/index.ts";
-import { examples } from "./generated/examples.ts";
 
 const files = generateFiles();
 
@@ -64,11 +63,6 @@ test("the generated schemas are equal to the official files", () => {
   assert.deepEqual(atifRecordSchema, read("atif-record"));
   assert.deepEqual(canonicalActionsSchema, read("canonical-actions"));
   assert.deepEqual(commonDefsSchema, read("common-defs"));
-});
-
-test("the typecheck proves that each valid record of the repository is an AtifRecord", () => {
-  assert.ok(Object.keys(examples).length > 60);
-  for (const records of Object.values(examples)) assert.equal(records[0]?.type, "meta");
 });
 
 test("the objects in an event can be partial, for the types and for the validator", async () => {

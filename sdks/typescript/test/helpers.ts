@@ -22,6 +22,9 @@ export interface ConformanceCase {
   input: Buffer;
   /** Only in suites that compare an output. */
   expected?: Buffer;
+  /** Some consolidation cases are not valid on purpose. */
+  allow_invalid_input?: boolean;
+  allow_invalid_output?: boolean;
 }
 
 export function loadCases(suite: string): ConformanceCase[] {
@@ -38,8 +41,14 @@ export function loadCases(suite: string): ConformanceCase[] {
       const input = read("input.");
       if (input === undefined) throw new Error(`${dir} has no input file`);
       const expected = read("expected.");
-      const { rules = [] } = JSON.parse(read("case.json")?.toString() ?? "{}");
-      return { id: `${suite}/${name}`, rules, input, ...(expected && { expected }) };
+      const metadata = JSON.parse(read("case.json")?.toString() ?? "{}");
+      return {
+        rules: [],
+        ...metadata,
+        id: `${suite}/${name}`,
+        input,
+        ...(expected && { expected }),
+      };
     });
 }
 

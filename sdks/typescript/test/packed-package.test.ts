@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { validate } from "../src/validate/index.ts";
-import { readAll } from "./helpers.ts";
+import { loadCases, readAll } from "./helpers.ts";
 
 const PACKAGE_DIR = path.resolve(import.meta.dirname, "..");
 const EXAMPLES_DIR = path.resolve(PACKAGE_DIR, "../../spec/v2.0/examples");
@@ -82,12 +82,14 @@ describe("a clean project with the packed package", () => {
     ]);
   });
 
-  test("has types that accept the examples", () => {
+  test("has types that accept the examples and the valid documents of the repository", () => {
     const files = [...examples.values()].map((code, index) => {
       const file = `types-${index}.ts`;
       fs.writeFileSync(inProject(file), code);
       return file;
     });
+    fs.writeFileSync(inProject("documents.ts"), renderDocuments());
+    files.push("documents.ts");
     const compilerOptions = {
       module: "NodeNext",
       target: "ES2022",
@@ -147,6 +149,24 @@ describe("a clean project with the packed package", () => {
     assert.deepEqual(runExample("Validate a file"), ["valid"]);
   });
 });
+
+/** Returns the valid documents as TypeScript literals. The types are for ATIF v2.0 only. */
+function renderDocuments(): string {
+  const suites = ["v2/events/valid", "v2/trajectories/valid", "v2/consolidation", "v2/hydration"];
+  const literals = [
+    ...fs.readdirSync(EXAMPLES_DIR).map((file) => fs.readFileSync(path.join(EXAMPLES_DIR, file))),
+    ...suites
+      .flatMap(loadCases)
+      .flatMap(({ input, expected, ...flags }) => [
+        ...(flags.allow_invalid_input ? [] : [input]),
+        ...(expected === undefined || flags.allow_invalid_output ? [] : [expected]),
+      ]),
+  ]
+    .filter((document) => document.includes('"ATIF-v2.0"'))
+    .map((document) => `[${document.toString().trim().split("\n").join(",\n")}],\n`);
+  return `import type { AtifRecord } from "atif";
+export const documents: AtifRecord[][] = [\n${literals.join("")}];\n`;
+}
 
 function run(command: string, args: string[], cwd: string): string {
   return execFileSync(command, args, { cwd, encoding: "utf8" });

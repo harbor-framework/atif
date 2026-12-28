@@ -152,6 +152,6 @@ npm test
 npm run build
 ```
 
-`npm run generate` writes `src/generated/` from `spec/v2.0/`, and `test/generated/` from the examples of the specification and `conformance/v2/`. Do not edit these files by hand.
+`npm run generate` writes `src/generated/` from `spec/v2.0/`. Do not edit these files by hand.
 
 `npm test` runs each TypeScript example of this file.
