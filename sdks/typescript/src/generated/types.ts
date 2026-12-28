@@ -67,7 +67,7 @@ export interface DocumentMeta {
 
 export interface DocumentManifest {
   sessions?: SessionRecord[];
-  trajectories?: TrajectoryRecord[];
+  trajectories?: ManifestTrajectoryRecord[];
 }
 
 export interface ExtensionPayload {
@@ -419,7 +419,7 @@ export interface FieldModification {
 
 export interface TruncationInfo {
   original_bytes?: number;                  // integer >= 0
-  strategy?: "head" | "tail" | "head_tail" | string; // extensible
+  strategy?: "head" | "tail" | "head_tail"; // extensible
   blob?: BlobReference;
   extensions?: Extensions;
 }
@@ -780,9 +780,13 @@ export interface CanonicalResourceDiscovery {
   types?: string[];
 }
 
-// ---------- Objects in an event, as in the JSON Schemas ----------
+// ---------- Partial objects, as in the JSON Schemas ----------
 
 export type AgentMetadataPatch = Partial<AgentMetadata>;
+
+export interface ManifestTrajectoryRecord extends Omit<TrajectoryRecord, "trajectory"> {
+  trajectory: Omit<Trajectory, "agent"> & { agent?: AgentMetadataPatch };
+}
 
 export interface StepEvent extends Omit<Step, "actions"> {
   actions?: ActionEvent[];

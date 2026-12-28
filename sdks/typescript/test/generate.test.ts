@@ -10,8 +10,17 @@ import {
   canonicalActionsSchema,
   commonDefsSchema,
 } from "../src/generated/schemas.ts";
-import { dumpRecord, type TrajectoryEvent } from "../src/index.ts";
+import {
+  type DocumentMeta,
+  dumpRecord,
+  type FieldModification,
+  type StepEvent,
+  type TrajectoryEvent,
+} from "../src/index.ts";
 import { validate } from "../src/validate/index.ts";
+
+const EVENTS_META =
+  '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}';
 
 const files = generateFiles();
 
@@ -40,7 +49,7 @@ test("the check finds edited, missing and stale files", (t) => {
 
 test("all 89 types of the spec are generated", () => {
   const types = files.get("src/generated/types.ts") ?? "";
-  const [fromSpec = ""] = types.split("// ---------- Objects in an event");
+  const [fromSpec = ""] = types.split("// ---------- Partial objects");
   assert.equal(fromSpec.match(/^export (interface|type) /gm)?.length, 89);
 });
 
@@ -65,6 +74,30 @@ test("the generated schemas are equal to the official files", () => {
   assert.deepEqual(commonDefsSchema, read("common-defs"));
 });
 
+test("the manifest can have a partial agent, for the types and for the validator", async () => {
+  const meta: DocumentMeta = {
+    schema_version: "ATIF-v2.0",
+    document_type: "trajectories",
+    manifest: {
+      trajectories: [{ type: "trajectory", trajectory_id: "t", trajectory: { agent: {} } }],
+    },
+  };
+  assert.deepEqual(await validate(dumpRecord({ type: "meta", meta })), []);
+});
+
+test("only an open vocabulary accepts each text, for the types and for the validator", async () => {
+  const open: FieldModification = { redactions: [{ strategy: "other", reason: "other" }] };
+  // @ts-expect-error The strategies of a truncation are a closed vocabulary.
+  const closed: FieldModification = { truncation: { strategy: "other" } };
+  const step: StepEvent = { source: "agent", modified_fields: { open, closed } };
+  const event = { event_id: "1", timestamp: "2026-10-30T10:00:00Z", step };
+  const line = dumpRecord({ type: "event", trajectory_id: "t", event });
+  assert.deepEqual(
+    (await validate(`${EVENTS_META}\n${line}`)).map(({ field_path }) => field_path),
+    ["event.step.modified_fields.closed.truncation.strategy"],
+  );
+});
+
 test("the objects in an event can be partial, for the types and for the validator", async () => {
   const canonical = { shell_command: { exit_code: 0 } };
   const payloads: Partial<TrajectoryEvent>[] = [
@@ -76,6 +109,5 @@ test("the objects in an event can be partial, for the types and for the validato
     const event = { event_id: `${index}`, timestamp: "2026-10-30T10:00:00Z", ...payload };
     return dumpRecord({ type: "event", trajectory_id: "t", event });
   });
-  const meta = '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}';
-  assert.deepEqual(await validate([meta, ...lines].join("\n")), []);
+  assert.deepEqual(await validate([EVENTS_META, ...lines].join("\n")), []);
 });
