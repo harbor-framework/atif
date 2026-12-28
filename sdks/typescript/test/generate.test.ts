@@ -10,6 +10,8 @@ import {
   canonicalActionsSchema,
   commonDefsSchema,
 } from "../src/generated/schemas.ts";
+import { dumpRecord, type TrajectoryEvent } from "../src/index.ts";
+import { validate } from "../src/validate/index.ts";
 import { examples } from "./generated/examples.ts";
 
 const files = generateFiles();
@@ -39,7 +41,7 @@ test("the check finds edited, missing and stale files", (t) => {
 
 test("all 89 types of the spec are generated", () => {
   const types = files.get("src/generated/types.ts") ?? "";
-  const [fromSpec = ""] = types.split("// ---------- Not in the TypeScript blocks");
+  const [fromSpec = ""] = types.split("// ---------- Objects in an event");
   assert.equal(fromSpec.match(/^export (interface|type) /gm)?.length, 89);
 });
 
@@ -64,9 +66,22 @@ test("the generated schemas are equal to the official files", () => {
   assert.deepEqual(commonDefsSchema, read("common-defs"));
 });
 
-test("each example line is there, and the typecheck proves that it is an AtifRecord", () => {
-  assert.deepEqual(
-    Object.values(examples).map((records) => records[0]?.type),
-    ["meta", "meta"],
-  );
+test("the typecheck proves that each valid record of the repository is an AtifRecord", () => {
+  assert.ok(Object.keys(examples).length > 60);
+  for (const records of Object.values(examples)) assert.equal(records[0]?.type, "meta");
+});
+
+test("the objects in an event can be partial, for the types and for the validator", async () => {
+  const canonical = { shell_command: { exit_code: 0 } };
+  const payloads: Partial<TrajectoryEvent>[] = [
+    { trajectory: { agent: { version: "2" } } },
+    { action: { action_id: "a", canonical } },
+    { step: { source: "agent", actions: [{ action_id: "b", canonical }] } },
+  ];
+  const lines = payloads.map((payload, index) => {
+    const event = { event_id: `${index}`, timestamp: "2026-10-30T10:00:00Z", ...payload };
+    return dumpRecord({ type: "event", trajectory_id: "t", event });
+  });
+  const meta = '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}';
+  assert.deepEqual(await validate([meta, ...lines].join("\n")), []);
 });
