@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import {
   AtifEncodeError,
   type AtifRecord,
+  type DocumentMeta,
   dumpRecord,
   type EventRecord,
   EventWriter,
@@ -51,6 +52,7 @@ async function write(
   const sink = createSink();
   await writeRecords(records, sink.stream, options);
   assert.ok(sink.isClosed);
+  assert.ok(!sink.stream.locked);
   return sink.bytes();
 }
 
@@ -90,6 +92,13 @@ describe("dumpRecord", () => {
     const line = `{"type":"event","trajectory_id":"t","event":{"event_id":"1","timestamp":"2026-10-30T14:00:01Z","action":{"action_id":"a","arguments":{"n":1234567890123456789,"m":[-98765432109876543210],"z":-0,"f":1.5e-7}}}}`;
     const { records } = await readAll(`${line}\n`);
     assert.equal(dumpRecord(records[0] as AtifRecord), line);
+  });
+
+  test("the reader gives the same large number again", async () => {
+    const numbers = [2 ** 59, -(2 ** 53), 2 ** 63, 123456789012345680000, 1e21, 1.5e300];
+    const line = dumpRecord(withArguments({ numbers }));
+    const { records } = await readAll(`${line}\n`);
+    assert.deepEqual(records, [withArguments({ numbers })]);
   });
 
   test("a toJSON method on BigInt changes nothing", (t) => {
@@ -144,6 +153,11 @@ describe("dumpRecord", () => {
 });
 
 describe("writeRecords", () => {
+  function* endless() {
+    yield META;
+    for (let id = 0; ; id++) yield event(String(Math.sin(id)));
+  }
+
   test("gunzip opens the gzip output", async () => {
     const records = [META, event("1"), event("é😀")];
     const text = execFileSync("gunzip", ["-c"], { input: await write(records, { gzip: true }) });
@@ -157,8 +171,17 @@ describe("writeRecords", () => {
         const sink = createSink();
         await assert.rejects(writeRecords(records, sink.stream, { gzip }), AtifEncodeError);
         assert.ok(!sink.isClosed);
+        assert.ok(!sink.stream.locked);
         assert.notEqual(sink.abortReason, undefined);
       }
+    }
+  });
+
+  test("a locked sink is an error at once", { timeout: 10_000 }, async () => {
+    for (const gzip of [false, true]) {
+      const { stream } = createSink();
+      stream.getWriter();
+      await assert.rejects(writeRecords(endless(), stream, { gzip }), TypeError);
     }
   });
 
@@ -171,15 +194,13 @@ describe("writeRecords", () => {
       const sink = createSink();
       await assert.rejects(writeRecords(broken, sink.stream, { gzip }), /no more records/);
       assert.ok(!sink.isClosed);
+      assert.ok(!sink.stream.locked);
 
       const full = createSink(() => {
         throw new Error("disk full");
       });
-      const endless = (function* () {
-        yield META;
-        for (let id = 0; ; id++) yield event(String(Math.sin(id)));
-      })();
-      await assert.rejects(writeRecords(endless, full.stream, { gzip }), /disk full/);
+      await assert.rejects(writeRecords(endless(), full.stream, { gzip }), /disk full/);
+      assert.ok(!full.stream.locked);
     }
   });
 });
@@ -198,6 +219,7 @@ describe("EventWriter", () => {
     await writer.write({ type: "extension", extension: { namespace: "a.b", data: {} } });
     await writer.close();
     assert.ok(sink.isClosed);
+    assert.ok(!sink.stream.locked);
     const { records } = await readAll(sink.bytes());
     assert.deepEqual(records[0], {
       type: "meta",
@@ -231,6 +253,32 @@ describe("EventWriter", () => {
     );
   });
 
+  test("autoSeq refuses a number that is not safe", async () => {
+    const sink = createSink();
+    const startSeq = Number.MAX_SAFE_INTEGER;
+    const writer = new EventWriter(sink.stream, { autoSeq: true, startSeq });
+    await writer.write(event("1"));
+    await assert.rejects(writer.write(event("2")), AtifEncodeError);
+    await writer.close();
+    assert.deepEqual((await readAll(sink.bytes())).records.slice(1), [
+      event("1", { seq: startSeq }),
+    ]);
+  });
+
+  test("the option meta cannot change the kind of the document", async () => {
+    const sink = createSink();
+    const meta: DocumentMeta = {
+      create_time: "2026-10-30T14:00:00Z",
+      schema_version: "ATIF-v2.0",
+      document_type: "trajectories",
+    };
+    await new EventWriter(sink.stream, { meta }).close();
+    assert.equal(
+      sink.bytes().toString(),
+      '{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T14:00:00Z"}}\n',
+    );
+  });
+
   test("it refuses records that an events document cannot have", async () => {
     const sink = createSink();
     const writer = new EventWriter(sink.stream);
@@ -260,6 +308,8 @@ describe("EventWriter", () => {
     });
     const writer = new EventWriter(sink.stream);
     await assert.rejects(writer.write(event("1")), /disk full/);
+    await assert.rejects(writer.close());
+    assert.ok(!sink.stream.locked);
   });
 });
 

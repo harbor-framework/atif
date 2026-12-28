@@ -1,5 +1,6 @@
 import { AtifEncodeError } from "./errors.ts";
 import type { AtifRecord, DocumentMeta, EventRecord, ExtensionRecord } from "./generated/types.ts";
+import { show } from "./json.ts";
 import type { UnknownRecord } from "./read.ts";
 
 export interface WriteOptions {
@@ -16,7 +17,7 @@ export interface EventWriterOptions {
   startSeq?: number;
 }
 
-const SCHEMA_VERSION = "ATIF-v2.0";
+const EVENTS_META: DocumentMeta = { schema_version: "ATIF-v2.0", document_type: "events" };
 
 const encoder = new TextEncoder();
 
@@ -44,6 +45,8 @@ export async function writeRecords(
   sink: WritableStream<Uint8Array>,
   options: WriteOptions = {},
 ): Promise<void> {
+  // With gzip, nothing would read the compressed data, and the function would wait for ever.
+  if (sink.locked) throw new TypeError("The sink is locked");
   if (options.gzip) {
     const compression = new CompressionStream("gzip");
     const results = await Promise.allSettled([
@@ -88,16 +91,15 @@ export async function writeRecords(
  */
 export class EventWriter {
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
-  readonly #autoSeq: boolean;
-  #lastSeq: number;
+  /** The number for the next event that has no seq. Undefined without autoSeq. */
+  #nextSeq: number | undefined;
 
   constructor(sink: WritableStream<Uint8Array>, options: EventWriterOptions = {}) {
     const { meta, autoSeq = false, startSeq = 1 } = options;
     if (!Number.isSafeInteger(startSeq) || startSeq < 1) {
       throw new RangeError(`startSeq must be an integer from 1, got ${startSeq}`);
     }
-    this.#autoSeq = autoSeq;
-    this.#lastSeq = startSeq - 1;
+    this.#nextSeq = autoSeq ? startSeq : undefined;
     const line = encodeLine(createMeta(meta));
     this.#writer = sink.getWriter();
     // When this fails, the stream has an error, and the next call reports it.
@@ -106,34 +108,37 @@ export class EventWriter {
 
   /** Calls without await keep their order. An invalid record is refused and changes nothing. */
   async write(record: EventRecord | ExtensionRecord): Promise<void> {
-    if (record.type !== "event" && record.type !== "extension") {
-      const { type } = record as { type: unknown };
-      throw new AtifEncodeError(`an events document cannot have a record of the type "${type}"`);
+    if (record.type === "extension") {
+      await this.#writer.write(encodeLine(record));
+      return;
     }
-    let lastSeq = this.#lastSeq;
-    let output = record;
-    if (record.type === "event") {
-      checkEnvelope(record);
-      if (this.#autoSeq) {
-        const seq = record.event.seq ?? lastSeq + 1;
-        output = { ...record, event: { ...record.event, seq } };
-        lastSeq = Math.max(lastSeq, seq);
-      }
+    if (record.type !== "event") {
+      const type = show((record as { type: unknown }).type);
+      throw new AtifEncodeError(`an events document cannot have a record of the type ${type}`);
     }
-    const line = encodeLine(output);
-    this.#lastSeq = lastSeq;
+    checkEnvelope(record);
+    const seq = record.event.seq ?? this.#nextSeq;
+    if (seq !== undefined && !Number.isSafeInteger(seq)) {
+      throw new AtifEncodeError(`event.seq must be a safe integer, got ${show(seq)}`);
+    }
+    const line = encodeLine({ ...record, event: { ...record.event, seq } });
+    if (this.#nextSeq !== undefined) this.#nextSeq = Math.max(this.#nextSeq, (seq as number) + 1);
     await this.#writer.write(line);
   }
 
   /** Closes the sink. */
   async close(): Promise<void> {
-    await this.#writer.close();
+    try {
+      await this.#writer.close();
+    } finally {
+      this.#writer.releaseLock();
+    }
   }
 }
 
 function createMeta(more: EventWriterOptions["meta"] = {}): AtifRecord {
-  const meta: DocumentMeta = { schema_version: SCHEMA_VERSION, document_type: "events", ...more };
-  return { type: "meta", meta };
+  // `more` can be a full DocumentMeta. The first EVENTS_META gives the order, the last one the values.
+  return { type: "meta", meta: { ...EVENTS_META, ...more, ...EVENTS_META } };
 }
 
 function encodeLine(record: AtifRecord | UnknownRecord): Uint8Array {
@@ -152,9 +157,6 @@ function checkEnvelope({ event, session_id, trajectory_id }: EventRecord): void 
     if (trajectory_id !== undefined) {
       throw new AtifEncodeError("a session event cannot have a trajectory_id");
     }
-  }
-  if (event.seq !== undefined && !Number.isSafeInteger(event.seq)) {
-    throw new AtifEncodeError(`event.seq must be an integer, got ${event.seq}`);
   }
 }
 
@@ -207,12 +209,16 @@ function cannotWrite(what: string, path: string[]): AtifEncodeError {
 }
 
 /**
- * Keeps the numbers that JSON.stringify refuses (BigInt) or changes (-0). It reads the value from
- * the holder, because many programs add a toJSON method to BigInt that changes it into a string.
+ * Keeps the numbers that JSON.stringify refuses (BigInt) or changes. It reads the value from the
+ * holder, because many programs add a toJSON method to BigInt that changes it into a string.
  */
 function replaceValue(this: unknown, key: string, value: unknown): unknown {
   const original = (this as Record<string, unknown>)[key];
   if (typeof original === "bigint") return JSON.rawJSON(String(original));
   if (Object.is(original, -0)) return JSON.rawJSON("-0");
+  if (Number.isInteger(original) && !Number.isSafeInteger(original)) {
+    // JSON.stringify writes digits that are not exact. An exponent says that the number is a double.
+    return JSON.rawJSON((original as number).toExponential());
+  }
   return value;
 }
