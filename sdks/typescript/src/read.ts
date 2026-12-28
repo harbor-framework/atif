@@ -65,7 +65,7 @@ export function iterRecords(
 ): AsyncGenerator<AtifRecord, void, undefined>;
 export function iterRecords(
   source: Source,
-  options: ReadOptions,
+  options?: ReadOptions,
 ): AsyncGenerator<AtifRecord | UnknownRecord, void, undefined>;
 export async function* iterRecords(
   source: Source,

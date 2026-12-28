@@ -14,6 +14,7 @@ import {
   iterRecords,
   LimitExceededError,
   type ReadOptions,
+  type Source,
   UnsupportedFormatError,
   UnsupportedVersionError,
 } from "../src/index.ts";
@@ -313,6 +314,9 @@ test("the type of the result has unknown records only when the options can prese
     iterRecords(META, { unknown: "skip" }),
     iterRecords(META, { unknown: "error" }),
   ];
+  const wrap = (source: Source, more?: ReadOptions) => iterRecords(source, more);
+  // @ts-expect-error The records can be unknown.
+  known.push(wrap(META));
   // @ts-expect-error The records can be unknown.
   known.push(iterRecords(META, { unknown: "preserve" }));
   // @ts-expect-error The variable can have the value "preserve".
