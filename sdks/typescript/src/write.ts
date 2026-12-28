@@ -217,8 +217,8 @@ function replaceValue(this: unknown, key: string, value: unknown): unknown {
   if (typeof original === "bigint") return JSON.rawJSON(String(original));
   if (Object.is(original, -0)) return JSON.rawJSON("-0");
   if (Number.isInteger(original) && !Number.isSafeInteger(original)) {
-    // JSON.stringify writes digits that are not exact. An exponent says that the number is a double.
-    return JSON.rawJSON((original as number).toExponential());
+    // JSON.stringify writes digits that are not exact. From 10^21, both write an exponent.
+    return JSON.rawJSON((original as number).toFixed(0));
   }
   return value;
 }

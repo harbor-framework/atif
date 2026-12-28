@@ -94,10 +94,15 @@ describe("dumpRecord", () => {
     assert.equal(dumpRecord(records[0] as AtifRecord), line);
   });
 
-  test("the reader gives the same large number again", async () => {
-    const numbers = [2 ** 59, -(2 ** 53), 2 ** 63, 123456789012345680000, 1e21, 1.5e300];
-    const line = dumpRecord(withArguments({ numbers }));
+  test("a large number has its exact digits below 10^21, and an exponent above", async () => {
+    // JSON.stringify writes 1000000000000000100 for the first number.
+    const integers = [10 ** 18 + 128, -(2 ** 53), 2 ** 63, 123456789012345680000];
+    const line = dumpRecord(withArguments({ numbers: [...integers, 1e21, -1.5e300] }));
+    const digits =
+      "1000000000000000128,-9007199254740992,9223372036854775808,123456789012345683968";
+    assert.ok(line.includes(`[${digits},1e+21,-1.5e+300]`), line);
     const { records } = await readAll(`${line}\n`);
+    const numbers = [...integers.map(BigInt), 1e21, -1.5e300];
     assert.deepEqual(records, [withArguments({ numbers })]);
   });
 
