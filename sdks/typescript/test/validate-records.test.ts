@@ -228,6 +228,39 @@ test("a finding names the place, and a wrong part gives one finding", async () =
   ]);
 });
 
+test("the identifiers of a finding come only from the objects that have them", () => {
+  const { meta } = JSON.parse(META);
+  const foreign = { trajectory_id: "x", step_id: 9, action_id: "x" };
+  const actions = [{ action_id: "a", foreign }];
+  const event = {
+    event_id: "e",
+    timestamp,
+    foreign,
+    step: { source: "agent", step_id: 3, foreign, actions },
+  };
+  const records = [
+    { type: "meta", meta, foreign },
+    { type: "event", trajectory_id: "t", foreign, event },
+  ];
+  assert.deepEqual(
+    records
+      .flatMap((record) => checkOne(record))
+      .map(({ rule_id, severity, message, line, ...ids }) => ids),
+    [
+      { field_path: "foreign" },
+      { trajectory_id: "t", field_path: "foreign" },
+      { trajectory_id: "t", field_path: "event.foreign" },
+      { trajectory_id: "t", step_id: 3, field_path: "event.step.foreign" },
+      {
+        trajectory_id: "t",
+        step_id: 3,
+        action_id: "a",
+        field_path: "event.step.actions[0].foreign",
+      },
+    ],
+  );
+});
+
 test("a key of the document cannot confuse the path of a finding", async () => {
   assert.deepEqual(await summarize(stepEvent('"actions[0]":5')), [
     "unknown-field event.step.actions[0]",

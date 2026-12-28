@@ -1,4 +1,4 @@
-import type { Finding, Report, Severity } from "../findings.ts";
+import type { Details, Report, Severity } from "../findings.ts";
 import { isV2Version } from "../format.ts";
 import { NUMBER_FIELDS } from "../generated/number-fields.ts";
 import { isObject, type JsonObject, show } from "../json.ts";
@@ -68,15 +68,7 @@ export function checkRecord(
   const add = (problem: Problem | undefined) => {
     if (problem === undefined) return;
     const [rule_id, message, place, severity = "ERROR"] = problem;
-    const field_path = getPath(place);
-    report({
-      rule_id,
-      severity,
-      message,
-      line,
-      ...findIds(place),
-      ...(field_path !== "" && { field_path }),
-    });
+    report({ rule_id, severity, message, line, ...locate(place) });
   };
   checkSchema(record, {
     onError: (place, keyword, schema, key) =>
@@ -380,32 +372,27 @@ function getWay(place: Place): Place[] {
   return way.reverse();
 }
 
-/** Returns the text of a path, for example "step.content[0].type". It cuts a long key. */
-function getPath(place: Place): string {
-  const keys = getWay(place).map(({ key }) => {
-    if (typeof key === "number") return `[${key}]`;
-    return key.length > MAX_KEY_LENGTH ? `.${key.slice(0, MAX_KEY_LENGTH)}…` : `.${key}`;
-  });
-  // The first key is the empty one of the record.
-  return keys.join("").slice(2);
-}
-
-/** Finds the identifiers of the trajectory, the step and the action around a place. */
-function findIds(place: Place): Pick<Finding, "trajectory_id" | "step_id" | "action_id"> {
-  const ids: Pick<Finding, "trajectory_id" | "step_id" | "action_id"> = {};
-  for (const { definition, value } of getWay(place)) {
-    if (!isObject(value)) continue;
+/** Returns the path of a place, for example "step.content[0].type", and the identifiers around it. */
+function locate(place: Place): Details {
+  const details: Details = {};
+  let path = "";
+  for (const { parent, key, value, definition } of getWay(place)) {
+    if (typeof key === "number") path += `[${key}]`;
+    else path += key.length > MAX_KEY_LENGTH ? `.${key.slice(0, MAX_KEY_LENGTH)}…` : `.${key}`;
+    // A field without a definition has the one of its object.
+    if (definition === parent?.definition || !isObject(value)) continue;
     const { trajectory_id, step_id, action_id } = value;
-    // The fields of an object can have its definition too, so the first place is the object.
     if (definition.endsWith("Record") && getId(trajectory_id) !== undefined) {
-      ids.trajectory_id ??= trajectory_id as string;
+      details.trajectory_id ??= trajectory_id as string;
     } else if (/^Step(Event)?$/.test(definition) && Number.isSafeInteger(step_id)) {
-      ids.step_id ??= step_id as number;
+      details.step_id ??= step_id as number;
     } else if (/^Action(Event)?$/.test(definition) && getId(action_id) !== undefined) {
-      ids.action_id ??= action_id as string;
+      details.action_id ??= action_id as string;
     }
   }
-  return ids;
+  // The path starts with the empty key of the record.
+  if (path.length > 1) details.field_path = path.slice(2);
+  return details;
 }
 
 function getTypeName(value: unknown): string {
