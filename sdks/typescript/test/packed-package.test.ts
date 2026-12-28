@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -71,6 +71,36 @@ describe("a clean project with the packed package", () => {
         "Validate a file",
       ],
     );
+  });
+
+  test("has no dependencies, and has only the build, the README and the license", () => {
+    const root = inProject("node_modules/atif");
+    assert.deepEqual(fs.readdirSync(root).sort(), ["LICENSE", "README.md", "dist", "package.json"]);
+    assert.deepEqual(fs.readdirSync(inProject("node_modules")).sort(), [
+      ".package-lock.json",
+      "atif",
+    ]);
+  });
+
+  test("has types that accept the examples", () => {
+    const files = [...examples.values()].map((code, index) => {
+      const file = `types-${index}.ts`;
+      fs.writeFileSync(inProject(file), code);
+      return file;
+    });
+    const compilerOptions = {
+      module: "NodeNext",
+      target: "ES2022",
+      strict: true,
+      noEmit: true,
+      typeRoots: [path.join(PACKAGE_DIR, "node_modules/@types")],
+      types: ["node"],
+    };
+    fs.writeFileSync(inProject("tsconfig.json"), JSON.stringify({ compilerOptions, files }));
+    const tsc = path.join(PACKAGE_DIR, "node_modules/.bin/tsc");
+    const { status, stdout } = spawnSync(tsc, { cwd: project, encoding: "utf8" });
+    assert.equal(stdout, "");
+    assert.equal(status, 0);
   });
 
   test("reads a file", () => {
