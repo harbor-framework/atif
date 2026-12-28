@@ -1,7 +1,6 @@
-import type { Finding } from "../findings.ts";
-import { isObject, type JsonObject } from "../json.ts";
+import type { Details, Report } from "../findings.ts";
+import { isObject, type JsonObject, show } from "../json.ts";
 import { checkCycles, type ParentLink } from "./lineage.ts";
-import type { Report } from "./record-rules.ts";
 import { StepState } from "./step-state.ts";
 import { getId, getInteger } from "./values.ts";
 
@@ -10,8 +9,6 @@ interface Scope {
   eventIds: Set<string>;
   steps: StepState;
 }
-
-type Details = Omit<Finding, "rule_id" | "severity" | "message">;
 
 /** The rules about the order, the identity and the branches of the events of a document. */
 export class EventsRules {
@@ -43,7 +40,7 @@ export class EventsRules {
   finish(): void {
     for (const [id, { steps }] of this.#trajectories) {
       for (const { actionId, index, line } of steps.findUnresolved()) {
-        this.#error("unresolved-action-ref", `The step has no action "${actionId}".`, {
+        this.#error("unresolved-action-ref", `The step has no action ${show(actionId)}.`, {
           line,
           trajectory_id: id,
           action_id: actionId,
@@ -60,7 +57,7 @@ export class EventsRules {
     // The record rules report a number out of the range.
     if (seq === undefined || seq < 1 || seq >= 2n ** 63n) return;
     if (seq < this.#lastSeq) {
-      const message = `The seq ${seq} is lower than ${this.#lastSeq}, an earlier seq.`;
+      const message = `The seq ${show(seq)} is lower than ${show(this.#lastSeq)}, an earlier seq.`;
       this.#error("schema-violation", message, { ...details, field_path: "event.seq" });
     } else {
       this.#lastSeq = seq;
@@ -72,7 +69,7 @@ export class EventsRules {
     const { branch, trajectory } = event;
     const targetId = isObject(branch) ? getId(branch.after_event_id) : undefined;
     if (targetId !== undefined && !scope.steps.has(targetId)) {
-      const message = `The trajectory has no earlier step, action or branch event "${targetId}".`;
+      const message = `The trajectory has no earlier step, action or branch event ${show(targetId)}.`;
       const field_path = "event.branch.after_event_id";
       this.#error("invalid-branch", message, { ...details, field_path });
     }
@@ -82,7 +79,7 @@ export class EventsRules {
     const parentId = isObject(trajectory) ? getId(trajectory.parent_trajectory_id) : undefined;
     if (parentId !== undefined) this.#parents.set(id, { parentId, line: details.line });
     for (const { actionId, index } of scope.steps.apply(event, details.line)) {
-      this.#error("duplicate-action-id", `Two steps declare the action "${actionId}".`, {
+      this.#error("duplicate-action-id", `Two steps declare the action ${show(actionId)}.`, {
         ...details,
         action_id: actionId,
         field_path: `event.step.actions[${index}].action_id`,
@@ -101,7 +98,7 @@ export class EventsRules {
     this.#report({
       rule_id: "duplicate-event-id",
       severity: "WARNING",
-      message: `The event "${eventId}" is there two times. Consolidation uses the first one.`,
+      message: `The event ${show(eventId)} is there two times. Consolidation uses the first one.`,
       ...details,
       field_path: "event.event_id",
     });

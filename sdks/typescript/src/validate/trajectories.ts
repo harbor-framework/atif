@@ -1,7 +1,6 @@
-import type { Finding } from "../findings.ts";
-import { isObject, type JsonObject } from "../json.ts";
+import type { Details, Report } from "../findings.ts";
+import { isObject, type JsonObject, show } from "../json.ts";
 import { checkCycles, type ParentLink } from "./lineage.ts";
-import type { Report } from "./record-rules.ts";
 import { isAfter, parseTimestamp } from "./timestamp.ts";
 import { findActionIds, getId, getInteger } from "./values.ts";
 
@@ -16,16 +15,13 @@ interface TrajectoryState {
   declaredCount: number | undefined;
   declaredFirst: number | undefined;
   stepCount: number;
-  firstStep: { id: number; line: number } | undefined;
-  lastStepId: number | undefined;
-  /** The last step before the first gap. */
-  lastContiguousId: number | undefined;
-  hasGap: boolean;
-  lastStartTime: string | undefined;
+  firstStep?: { id: number; line: number };
+  lastStepId?: number;
+  /** The last step before the first gap, if there is a gap. */
+  stepBeforeGap?: number;
+  lastStartTime?: string;
   actionIds: Set<string>;
 }
-
-type Details = Omit<Finding, "rule_id" | "severity" | "message">;
 
 /** The rules about the order, the identity and the lineage of the records of a document. */
 export class TrajectoriesRules {
@@ -67,10 +63,10 @@ export class TrajectoriesRules {
   #checkSession(id: string, line: number): void {
     const details = { line, field_path: "session_id" };
     if (this.#sessions.has(id)) {
-      this.#error("duplicate-record-id", `The session "${id}" is there two times.`, details);
+      this.#error("duplicate-record-id", `The session ${show(id)} is there two times.`, details);
     }
     if (this.#sessionsWithTrajectory.has(id)) {
-      const message = `The session "${id}" must come before its trajectories.`;
+      const message = `The session ${show(id)} must come before its trajectories.`;
       this.#error("session-after-trajectory", message, details);
     }
     this.#sessions.add(id);
@@ -83,7 +79,7 @@ export class TrajectoriesRules {
     line: number,
   ): void {
     if (this.#trajectories.has(id)) {
-      this.#error("duplicate-record-id", `The trajectory "${id}" is there two times.`, {
+      this.#error("duplicate-record-id", `The trajectory ${show(id)} is there two times.`, {
         line,
         trajectory_id: id,
         field_path: "trajectory_id",
@@ -126,11 +122,6 @@ export class TrajectoriesRules {
       declaredCount,
       declaredFirst: toNumber(trajectory.first_step_id),
       stepCount: 0,
-      firstStep: undefined,
-      lastStepId: undefined,
-      lastContiguousId: undefined,
-      hasGap: false,
-      lastStartTime: undefined,
       actionIds: new Set(),
     });
   }
@@ -143,16 +134,20 @@ export class TrajectoriesRules {
   ): void {
     const state = this.#trajectories.get(id);
     if (state === undefined) {
-      this.#error("step-before-trajectory", `The trajectory "${id}" must come before its steps.`, {
-        line,
-        trajectory_id: id,
-        field_path: "trajectory_id",
-      });
+      this.#error(
+        "step-before-trajectory",
+        `The trajectory ${show(id)} must come before its steps.`,
+        {
+          line,
+          trajectory_id: id,
+          field_path: "trajectory_id",
+        },
+      );
       return;
     }
     if (sessionId !== undefined && sessionId !== state.sessionId) {
-      const expected = state.sessionId === undefined ? "no session" : `"${state.sessionId}"`;
-      const message = `The step is in the session "${sessionId}", and its trajectory in ${expected}.`;
+      const expected = state.sessionId === undefined ? "no session" : show(state.sessionId);
+      const message = `The step is in the session ${show(sessionId)}, and its trajectory in ${expected}.`;
       this.#error("invalid-envelope-id", message, {
         line,
         trajectory_id: id,
@@ -179,7 +174,7 @@ export class TrajectoriesRules {
         ? state.lastStepId + 1
         : (state.declaredFirst ?? (state.isDelta ? stepId : 1));
     if (stepId !== expected) {
-      state.hasGap = true;
+      state.stepBeforeGap ??= state.lastStepId ?? stepId - 1;
       this.#error("non-contiguous-step-id", `Expected the step_id ${expected}, got ${stepId}.`, {
         ...details,
         field_path: "step.step_id",
@@ -187,7 +182,6 @@ export class TrajectoriesRules {
     }
     state.firstStep ??= { id: stepId, line: details.line };
     state.lastStepId = stepId;
-    if (!state.hasGap) state.lastContiguousId = stepId;
   }
 
   #checkStartTime(startTime: unknown, state: TrajectoryState, details: Details): void {
@@ -196,7 +190,7 @@ export class TrajectoriesRules {
       this.#report({
         rule_id: "chronology-inversion",
         severity: "WARNING",
-        message: `The start_time "${startTime}" is before "${state.lastStartTime}", the start_time of the step before it.`,
+        message: `The start_time ${show(startTime)} is before ${show(state.lastStartTime)}, the start_time of the step before it.`,
         ...details,
         field_path: "step.start_time",
       });
@@ -208,7 +202,7 @@ export class TrajectoriesRules {
     const inStep = new Set<string>();
     for (const [index, actionId] of findActionIds(step.actions)) {
       if (state.actionIds.has(actionId)) {
-        this.#error("duplicate-action-id", `The action "${actionId}" is there two times.`, {
+        this.#error("duplicate-action-id", `The action ${show(actionId)} is there two times.`, {
           ...details,
           action_id: actionId,
           field_path: `step.actions[${index}].action_id`,
@@ -219,7 +213,7 @@ export class TrajectoriesRules {
     }
     for (const [index, actionId] of findActionIds(step.content)) {
       if (inStep.has(actionId)) continue;
-      this.#error("unresolved-action-ref", `The step has no action "${actionId}".`, {
+      this.#error("unresolved-action-ref", `The step has no action ${show(actionId)}.`, {
         ...details,
         action_id: actionId,
         field_path: `step.content[${index}].action_id`,
@@ -237,7 +231,7 @@ export class TrajectoriesRules {
       const available = this.#findLastStep(parentId, inCycle, lastSteps);
       if (needed <= available) continue;
       const stepId = state.firstStep?.id ?? state.declaredFirst;
-      const message = `The trajectory needs the steps 1 to ${needed} of "${parentId}", which has the steps 1 to ${available}.`;
+      const message = `The trajectory needs the steps 1 to ${needed} of ${show(parentId)}, which has the steps 1 to ${available}.`;
       this.#error("non-contiguous-step-id", message, {
         line: state.firstStep?.line ?? state.line,
         trajectory_id: id,
@@ -259,13 +253,14 @@ export class TrajectoriesRules {
       next = parentId;
     }
     for (const { id, state, parentId } of chain.reverse()) {
+      const ownLast = state.stepBeforeGap ?? state.lastStepId;
       let last = 0;
       if (parentId !== undefined) {
         const needed = countInherited(state);
         const available = known.get(parentId) as number;
-        last = needed <= available ? (state.lastContiguousId ?? needed) : available;
+        last = needed <= available ? (ownLast ?? needed) : available;
       } else if (!state.isDelta && state.firstStep?.id === 1) {
-        last = state.lastContiguousId ?? 0;
+        last = ownLast ?? 0;
       }
       known.set(id, last);
     }

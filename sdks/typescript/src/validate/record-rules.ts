@@ -1,12 +1,10 @@
-import type { Finding, Severity } from "../findings.ts";
+import type { Finding, Report, Severity } from "../findings.ts";
 import { isV2Version } from "../format.ts";
 import { NUMBER_FIELDS } from "../generated/number-fields.ts";
 import { isObject, type JsonObject, show } from "../json.ts";
 import { checkSchema, getChild, getDefinition, type JsonSchema, type Place } from "./schema.ts";
 import { isAfter } from "./timestamp.ts";
 import { getId, getInteger } from "./values.ts";
-
-export type Report = (finding: Finding) => void;
 
 type Problem = [rule: string, message: string, place: Place, severity?: Severity];
 

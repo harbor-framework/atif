@@ -1,4 +1,4 @@
-import type { Report } from "./record-rules.ts";
+import type { Report } from "../findings.ts";
 
 /** A trajectory names its parent on this line. */
 export interface ParentLink {

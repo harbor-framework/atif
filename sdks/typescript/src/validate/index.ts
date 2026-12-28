@@ -1,5 +1,5 @@
 import { type AtifDecodeError, LimitExceededError, UnsupportedFormatError } from "../errors.ts";
-import type { Finding } from "../findings.ts";
+import type { Finding, Report } from "../findings.ts";
 import { isV1, isV2Version, parseLine, parseStart, RECORD_TYPES } from "../format.ts";
 import { isObject, type JsonObject, show } from "../json.ts";
 import {
@@ -11,7 +11,7 @@ import {
   splitLines,
 } from "../lines.ts";
 import { EventsRules } from "./events.ts";
-import { checkRecord, type Report } from "./record-rules.ts";
+import { checkRecord } from "./record-rules.ts";
 import { TrajectoriesRules } from "./trajectories.ts";
 
 export * from "../errors.ts";

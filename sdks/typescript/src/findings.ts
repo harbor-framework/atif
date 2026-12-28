@@ -14,3 +14,8 @@ export interface Finding {
   /** The place in the record, for example "step.content[0].type". */
   field_path?: string;
 }
+
+/** Where a finding is. */
+export type Details = Omit<Finding, "rule_id" | "severity" | "message">;
+
+export type Report = (finding: Finding) => void;
