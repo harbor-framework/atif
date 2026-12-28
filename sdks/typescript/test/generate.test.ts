@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { findDrift, generateFiles, writeFiles } from "../scripts/generate.mjs";
 import { NUMBER_FIELDS } from "../src/generated/number-fields.ts";
-import { atifRecordSchema, commonDefsSchema } from "../src/validate.ts";
+import { atifRecordSchema, commonDefsSchema } from "../src/validate/index.ts";
 import { examples } from "./generated/examples.ts";
 
 const files = generateFiles();

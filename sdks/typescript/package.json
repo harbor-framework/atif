@@ -30,8 +30,8 @@
       "default": "./dist/index.js"
     },
     "./validate": {
-      "types": "./dist/validate.d.ts",
-      "default": "./dist/validate.js"
+      "types": "./dist/validate/index.d.ts",
+      "default": "./dist/validate/index.js"
     }
   },
   "files": [
@@ -49,6 +49,8 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
     "@types/node": "22.20.8",
+    "ajv": "8.21.0",
+    "ajv-formats": "3.0.1",
     "typescript": "7.1.2"
   }
 }
