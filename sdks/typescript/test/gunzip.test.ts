@@ -102,6 +102,26 @@ test("it reads all optional header fields", () => {
   assert.ok(isComplete);
 });
 
+test("a long header in small chunks does not take a quadratic time", () => {
+  const start = performance.now();
+  const data = gzipSync("data");
+  const extra = new Uint8Array(65535).fill(1);
+  const name = new Uint8Array(100_000).fill(0x61);
+  const header = [0x1f, 0x8b, 8, 4 + 8, 0, 0, 0, 0, 0, 3, 0xff, 0xff];
+  const file = Buffer.concat([
+    Buffer.from(header),
+    extra,
+    name,
+    Buffer.alloc(1),
+    data.subarray(10),
+  ]);
+  const { bytes, error, isComplete } = decode(Array.from(file, (byte) => Uint8Array.of(byte)));
+  assert.equal(error, undefined);
+  assert.equal(bytes.toString(), "data");
+  assert.ok(isComplete);
+  assert.ok(performance.now() - start < 10_000);
+});
+
 test("one call gives a small part of the data, also when the input grows very much", () => {
   const decoder = new Gunzip();
   decoder.push(gzipSync(new Uint8Array(64 * 1024 * 1024)));

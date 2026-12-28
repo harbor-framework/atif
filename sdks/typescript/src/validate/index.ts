@@ -1,4 +1,4 @@
-import { AtifDecodeError, UnsupportedFormatError } from "../errors.ts";
+import { AtifDecodeError, LimitExceededError, UnsupportedFormatError } from "../errors.ts";
 import type { Finding } from "../findings.ts";
 import { isObject, type JsonObject, parseJson } from "../json.ts";
 import {
@@ -26,6 +26,8 @@ export type { ReadLimits, Source } from "../lines.ts";
 
 export interface ValidateOptions {
   limits?: ReadLimits;
+  /** More findings than this are a LimitExceededError. The default is 100,000. */
+  maxFindings?: number;
 }
 
 type DocumentType = "events" | "trajectories";
@@ -46,11 +48,22 @@ const RECORD_TYPES = new Set(["meta", ...BODY_TYPES.events, ...BODY_TYPES.trajec
  * read the source: a limit, a damaged gzip stream, or a document that is not ATIF v2.
  */
 export async function validate(source: Source, options: ValidateOptions = {}): Promise<Finding[]> {
+  const { maxFindings = 100_000 } = options;
+  if (!(maxFindings > 0)) {
+    throw new RangeError(`maxFindings must be more than 0, got ${maxFindings}`);
+  }
   const findings: Finding[] = [];
+  const report = (finding: Finding) => {
+    if (findings.length >= maxFindings) {
+      const place = finding.line === undefined ? "" : `line ${finding.line}: `;
+      throw new LimitExceededError(`${place}more than ${maxFindings} findings`);
+    }
+    findings.push(finding);
+  };
   const bytes = readBytes(source);
   try {
     const { chunks } = await decompress(bytes);
-    await checkLines(splitLines(chunks, options.limits), (finding) => findings.push(finding));
+    await checkLines(splitLines(chunks, options.limits), report);
   } finally {
     await bytes.return();
   }

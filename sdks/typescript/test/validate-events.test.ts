@@ -190,3 +190,38 @@ test("patches can make a cycle of parents", async () => {
   });
   assert.deepEqual(await check(patch("a", "b"), patch("b", "a")), ["1 lineage-cycle"]);
 });
+
+test("many branches on a long history do not take a quadratic time", () => {
+  const start = performance.now();
+  const size = 20_000;
+  const state = new StepState();
+  let line = 0;
+  const apply = (event_id: string, event: Fields) => {
+    line++;
+    assert.deepEqual(state.apply({ event_id, ...event }, line), []);
+  };
+  for (let index = 0; index < size; index++) {
+    apply(`main ${index}`, agent([`action ${index}`], [`missing ${index}`], { stop_reason: "x" }));
+  }
+  // Each branch declares the action again, and goes back to one of two long histories.
+  apply("other 0", { ...agent(["action 0"]), ...branch() });
+  for (let index = 1; index < size; index++) apply(`other ${index}`, agent([`action ${index}`]));
+  for (let index = 0; index < size; index++) {
+    const target = `${index % 2 === 0 ? "main" : "other"} ${size - 1}`;
+    apply(`branch ${index}`, { ...agent(["late"], ["late"]), ...branch(target) });
+  }
+  // A late result for an action of the first branch.
+  apply("root", { ...user, ...branch() });
+  for (let index = 0; index < size; index++) apply(`result ${index}`, result(`action ${index}`));
+  assert.equal(state.findUnresolved().length, size);
+  assert.ok(performance.now() - start < 20_000);
+});
+
+test("one event with very many actions or references does not overflow the stack", async () => {
+  const ids = Array.from({ length: 200_000 }, (_, index) => `a${index}`);
+  const state = new StepState();
+  assert.equal(state.apply({ event_id: "1", ...agent(ids) }, 1).length, 0);
+  assert.equal(state.apply({ event_id: "2", ...user }, 2).length, 0);
+  assert.equal(state.apply({ event_id: "3", ...agent(ids, ids) }, 3).length, ids.length);
+  assert.equal(state.findUnresolved().length, ids.length);
+});

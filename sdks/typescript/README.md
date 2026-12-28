@@ -106,7 +106,7 @@ for (const { line, rule_id, field_path, message } of errors) {
 console.log(errors.length === 0 ? "valid" : "not valid");
 ```
 
-Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above the limit. It does not generate code, so it runs in a page with a strict content security policy.
+Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.json), with the same names as in the Python SDK. The validator is strict: it does not accept what the reader repairs. It throws only when it cannot read the source, for example an ATIF v1.x document or a line above a limit. It does not generate code, so it runs in a page with a strict content security policy.
 
 ## Limits
 
@@ -115,11 +115,13 @@ Each finding names a rule of [`conformance/rules.json`](../../conformance/rules.
 | `maxLineBytes`     | 16 MiB  | The largest line, which the specification requires as a minimum |
 | `maxDocumentBytes` | 512 MiB | The largest document                                            |
 
-The limits count the bytes after decompression. Input above a limit is a `LimitExceededError`. Change them with the option `limits` of `iterRecords`, `detectFormat` and `validate`, for example `{ limits: { maxDocumentBytes: Infinity } }` for a stream that does not end.
+The option `maxFindings` of `validate` is the largest number of findings. The default is 100,000.
+
+The limits of the size count the bytes after decompression. Input above a limit is a `LimitExceededError`. Change these limits with the option `limits` of `iterRecords`, `detectFormat` and `validate`, for example `{ limits: { maxDocumentBytes: Infinity } }` for a stream that does not end.
 
 ## Large integers
 
-- In free-form JSON, for example in tool arguments, an integer outside ±(2^53 - 1) becomes a `BigInt`, so no digit is lost. `JSON.stringify` refuses a `BigInt`. Use `dumpRecord`, `writeRecords` or `EventWriter`, which write its digits.
+- In free-form JSON, for example in tool arguments, an integer outside ±(2^53 - 1) becomes a `BigInt`, so no digit is lost. `JSON.stringify` refuses a `BigInt`. An integer with more than 4300 digits is an error, as in the Python SDK. Use `dumpRecord`, `writeRecords` or `EventWriter`, which write its digits.
 - In a typed field, for example `input_tokens`, such an integer is an error of the reader. All other typed integers are a `number`, also when the document has them as a string (`"1200"`).
 
 ## What this package does not do
