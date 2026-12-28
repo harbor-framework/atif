@@ -3,7 +3,7 @@ import { isObject, parseJson } from "./json.ts";
 import { ByteBuffer, type Line } from "./lines.ts";
 
 /** What the start of a document shows. */
-export interface DocumentStart {
+interface DocumentStart {
   /** The value of line 1, or of the full document. */
   value?: unknown;
   /** Line 1 is damaged, and the full document is not one JSON value. */

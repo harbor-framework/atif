@@ -83,7 +83,10 @@ export function checkRecord(
       add(describeError(place, keyword, schema, key, isNewerMinor)),
     onInteger: (place, value) => add(checkInteger(place, value)),
     onObject: (place, value) => {
-      if (place.key === "multi" && getDepth(place) > MAX_CANONICAL_DEPTH) {
+      // A canonical action of the type "multi" has actions, which can be of this type too.
+      const depth =
+        place.key === "multi" ? getWay(place).filter((at) => at.key === "multi").length : 0;
+      if (depth > MAX_CANONICAL_DEPTH) {
         const limit = `${MAX_CANONICAL_DEPTH} levels`;
         add(["invalid-json", `Canonical actions are nested deeper than ${limit}.`, place]);
         return false;
@@ -403,11 +406,6 @@ function findIds(place: Place): Pick<Finding, "trajectory_id" | "step_id" | "act
     }
   }
   return ids;
-}
-
-/** The number of canonical actions of the type "multi" down to a place. */
-function getDepth(place: Place): number {
-  return getWay(place).filter(({ key }) => key === "multi").length;
 }
 
 function getTypeName(value: unknown): string {

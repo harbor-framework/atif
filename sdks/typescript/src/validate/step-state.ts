@@ -3,14 +3,14 @@ import { PersistentMap } from "./persistent-map.ts";
 import { findActionIds, getId } from "./values.ts";
 
 /** A content part that names an action. */
-export interface ActionReference {
+interface ActionReference {
   actionId: string;
   /** The place of the content part in event.step.content. */
   index: number;
   line: number;
 }
 
-export interface DuplicateAction {
+interface DuplicateAction {
   actionId: string;
   /** The place of the action in event.step.actions. */
   index: number;

@@ -56,7 +56,7 @@ export interface Place {
 }
 
 /** Follows the check through a record. */
-export interface SchemaVisitor {
+interface SchemaVisitor {
   /**
    * Called for each keyword that a value does not match. `key` is the key that is missing (required),
    * unknown (additionalProperties) or wrong (propertyNames).

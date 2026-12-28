@@ -1,4 +1,4 @@
-export interface Timestamp {
+interface Timestamp {
   /** Whole seconds from 1970-01-01T00:00:00Z. */
   seconds: number;
   /** The digits after the decimal point, without zeros at the end. */

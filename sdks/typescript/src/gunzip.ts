@@ -68,7 +68,8 @@ export class Gunzip {
   #memberSize = 0;
   #crc = -1;
 
-  #isComplete = false;
+  /** True when the input so far ends at the end of a member. If not, the input is cut. */
+  isComplete = false;
   readonly #steps = this.#readMembers();
 
   push(chunk: Uint8Array): void {
@@ -81,19 +82,14 @@ export class Gunzip {
     return this.#steps.next().value ?? undefined;
   }
 
-  /** True when the input so far ends at the end of a member. If not, the input is cut. */
-  get isComplete(): boolean {
-    return this.#isComplete;
-  }
-
   *#readMembers(): Steps {
     try {
       for (let isFirst = true; ; isFirst = false) {
-        this.#isComplete = !isFirst;
+        this.isComplete = !isFirst;
         let byte = yield* this.#readBits(8);
         // Some tools add NUL bytes after a member.
         while (byte === 0 && !isFirst) byte = yield* this.#readBits(8);
-        this.#isComplete = false;
+        this.isComplete = false;
         if (byte !== 0x1f || (yield* this.#readBits(8)) !== 0x8b) {
           throw new GzipError(isFirst ? "not a gzip stream" : "data after the gzip stream");
         }
