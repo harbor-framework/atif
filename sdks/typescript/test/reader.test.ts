@@ -585,6 +585,22 @@ describe("detectFormat", () => {
     }
   });
 
+  test("ATIF v1 without a schema_version", async () => {
+    const text = '{"agent":{"name":"a"},"steps":[]}';
+    assert.deepEqual(await detectFormat(text), {
+      kind: "v1_trajectory",
+      isHeaderless: false,
+      compression: "none",
+    });
+    await assert.rejects(readAll(text), UnsupportedFormatError);
+    await assert.rejects(validate(text), UnsupportedFormatError);
+  });
+
+  test("only a version of ATIF is an unsupported version", async () => {
+    await assert.rejects(detectFormat('{"schema_version":"ATIF-v3.0"}'), UnsupportedVersionError);
+    await assert.rejects(detectFormat('{"schema_version":"1.0"}'), UnsupportedFormatError);
+  });
+
   test("a document that is one JSON object with a version of ATIF v2 is not ATIF v1", async () => {
     const object = { schema_version: "ATIF-v2.0", steps: [] };
     for (const text of [JSON.stringify(object), JSON.stringify(object, null, 2)]) {

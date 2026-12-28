@@ -232,7 +232,9 @@ async function detectKind(
   if (type === "meta" || type === "event" || isV2Version(version)) {
     throw new UnsupportedFormatError("An ATIF v2 document must have one record on each line");
   }
-  if (typeof version === "string") throw new UnsupportedVersionError(version);
+  if (typeof version === "string" && version.startsWith("ATIF-v")) {
+    throw new UnsupportedVersionError(version);
+  }
   throw new UnsupportedFormatError("The input is not an ATIF document");
 }
 
