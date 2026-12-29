@@ -1,0 +1,12 @@
+{
+  // The core uses web standard APIs only: with no "node" types, an import of a node: module fails.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "noEmit": false,
+    "declaration": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"]
+}

@@ -1,0 +1,56 @@
+{
+  "name": "atif",
+  "version": "0.0.0",
+  "private": true,
+  "description": "TypeScript SDK for the Agent Trajectory Interchange Format (ATIF)",
+  "keywords": [
+    "atif",
+    "agent",
+    "trajectory",
+    "llm",
+    "evaluation",
+    "benchmarking",
+    "observability"
+  ],
+  "homepage": "https://github.com/harbor-framework/atif/tree/main/sdks/typescript#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harbor-framework/atif.git",
+    "directory": "sdks/typescript"
+  },
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./validate": {
+      "types": "./dist/validate/index.d.ts",
+      "default": "./dist/validate/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "generate": "node scripts/generate.mjs",
+    "lint": "biome ci --error-on-warnings .",
+    "format": "biome check --write .",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "22.20.8",
+    "ajv": "8.21.0",
+    "ajv-formats": "3.0.1",
+    "typescript": "7.1.2"
+  }
+}

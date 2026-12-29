@@ -1,0 +1,273 @@
+import { AtifDecodeError, UnsupportedFormatError, UnsupportedVersionError } from "./errors.ts";
+import type { Finding } from "./findings.ts";
+import { isV1, isV2Version, parseStart, RECORD_TYPES } from "./format.ts";
+import type { AtifRecord } from "./generated/types.ts";
+import { CutGzipError } from "./gunzip.ts";
+import {
+  isObject,
+  type JsonObject,
+  JsonSyntaxError,
+  normalizeNumbers,
+  parseJson,
+  show,
+} from "./json.ts";
+import {
+  type Compression,
+  decompress,
+  type Line,
+  type ReadLimits,
+  readBytes,
+  type Source,
+  splitLines,
+} from "./lines.ts";
+
+export type StreamFormat = "v2_events" | "v2_trajectories";
+
+export interface DetectedFormat {
+  kind: StreamFormat | "v1_trajectory";
+  /** Not there when the document does not give it. */
+  schemaVersion?: string;
+  /** True for an events document that has no meta record on line 1. */
+  isHeaderless: boolean;
+  compression: Compression;
+}
+
+export interface DetectOptions {
+  limits?: ReadLimits;
+}
+
+export interface ReadOptions extends DetectOptions {
+  /** The default is to find the format on the first line. */
+  format?: StreamFormat;
+  /** What to do with a record of an unknown type. The default is "skip". */
+  unknown?: "skip" | "preserve" | "error";
+  /**
+   * Receives a report of what the reader repairs or skips. An empty line and a number in a string
+   * give no report.
+   */
+  onFinding?: (finding: Finding) => void;
+}
+
+/** A record of a type that this SDK does not know. */
+export interface UnknownRecord {
+  type: string;
+  [key: string]: unknown;
+}
+
+type ParsedRecord = JsonObject & { type: string };
+
+/**
+ * Yields the records of an ATIF v2 document, each one as soon as its line is complete.
+ *
+ * The reader is lenient, as the specification asks, and it does not validate the records.
+ * An integer above 2^53 - 1 in free-form JSON (for example in tool arguments) becomes a BigInt.
+ */
+export function iterRecords(
+  source: Source,
+  options?: ReadOptions & { unknown?: "skip" | "error" },
+): AsyncGenerator<AtifRecord, void, undefined>;
+export function iterRecords(
+  source: Source,
+  options?: ReadOptions,
+): AsyncGenerator<AtifRecord | UnknownRecord, void, undefined>;
+export async function* iterRecords(
+  source: Source,
+  options: ReadOptions = {},
+): AsyncGenerator<AtifRecord | UnknownRecord, void, undefined> {
+  const { unknown = "skip", onFinding = () => {} } = options;
+  const inform = (rule_id: string, message: string, line: number) =>
+    onFinding({ rule_id, severity: "INFO", message, line });
+  const bytes = readBytes(source);
+  try {
+    const { chunks } = await decompress(bytes);
+    const lines = splitLines(chunks, options.limits, () =>
+      inform("reader-stripped-bom", "Removed the UTF-8 byte order mark.", 1),
+    );
+    let isFirstRecord = true;
+    let schemaVersion: string | undefined;
+
+    for await (const { record, format, line } of parseLines(lines, options.format, onFinding)) {
+      const { type } = record;
+      if (type === "meta") {
+        schemaVersion = checkMetaPlace(record, format, isFirstRecord, schemaVersion, line);
+        if (!isFirstRecord) {
+          inform("reader-repeated-meta", "Ignored a repeated meta record.", line);
+          continue;
+        }
+      } else if (!RECORD_TYPES.has(type)) {
+        if (unknown === "error") {
+          throw new AtifDecodeError(`unknown record type ${show(type)}`, line);
+        }
+        if (unknown === "skip") {
+          const message = `Skipped a record of the unknown type ${show(type)}.`;
+          inform("reader-skipped-unknown-record", message, line);
+          continue;
+        }
+      } else if (isFirstRecord && type === "event" && format === "v2_events") {
+        const message = "Accepted an events document that has no meta record on line 1.";
+        inform("reader-headerless-stream", message, line);
+      }
+      isFirstRecord = false;
+      yield record as unknown as AtifRecord | UnknownRecord;
+    }
+  } finally {
+    await bytes.return();
+  }
+}
+
+/**
+ * Finds the format of a document. It reads the source and does not give the bytes back: to read the
+ * records of a stream, call only iterRecords, which finds the format too.
+ */
+export async function detectFormat(
+  source: Source,
+  options: DetectOptions = {},
+): Promise<DetectedFormat> {
+  const bytes = readBytes(source);
+  try {
+    const { compression, chunks } = await decompress(bytes);
+    const lines = splitLines(chunks, options.limits);
+    const first = await lines.next();
+    if (first.done) throw new AtifDecodeError("the document is empty", 1);
+    return { ...(await detectKind(first.value, lines)), compression };
+  } finally {
+    await bytes.return();
+  }
+}
+
+/** Parses each line. In an events document, a cut end is a finding and not an error. */
+async function* parseLines(
+  lines: AsyncGenerator<Line>,
+  knownFormat: StreamFormat | undefined,
+  onFinding: (finding: Finding) => void,
+): AsyncGenerator<{ record: ParsedRecord; format: StreamFormat; line: number }> {
+  let format = knownFormat;
+  let failure: AtifDecodeError | undefined;
+  try {
+    for await (const line of lines) {
+      // The line with the error was not the last one, so the document is not only cut.
+      if (failure !== undefined) throw failure;
+      format ??= await detectStreamFormat(line, lines);
+      let record: ParsedRecord;
+      try {
+        record = parseRecord(line, onFinding);
+      } catch (error) {
+        const canBeCut = error instanceof JsonSyntaxError || !line.isTerminated;
+        if (format !== "v2_events" || !canBeCut || !(error instanceof AtifDecodeError)) throw error;
+        failure = error;
+        continue;
+      }
+      yield { record, format, line: line.number };
+    }
+  } catch (error) {
+    const isCut = error instanceof AtifDecodeError && error.cause instanceof CutGzipError;
+    if (format !== "v2_events" || !isCut) throw error;
+    failure ??= error;
+  }
+  if (format === undefined) throw new AtifDecodeError("the document is empty", 1);
+  if (failure !== undefined) {
+    onFinding({
+      rule_id: "reader-truncated-tail",
+      severity: "WARNING",
+      message: `Ignored the cut end of the events document: ${failure.message}`,
+      line: failure.line,
+    });
+  }
+}
+
+async function detectStreamFormat(first: Line, rest: AsyncGenerator<Line>): Promise<StreamFormat> {
+  const { kind } = await detectKind(first, rest);
+  if (kind === "v1_trajectory") {
+    throw new UnsupportedFormatError("ATIF v1.x documents are not supported");
+  }
+  return kind;
+}
+
+/** Returns the schema version of a meta record, or throws when the record is not allowed here. */
+function checkMetaPlace(
+  record: ParsedRecord,
+  format: StreamFormat,
+  isFirstRecord: boolean,
+  schemaVersion: string | undefined,
+  line: number,
+): string {
+  const meta = checkMeta(record, line);
+  const documentType = format === "v2_events" ? "events" : "trajectories";
+  if (meta.document_type !== documentType) {
+    const actual = show(meta.document_type);
+    throw new AtifDecodeError(`expected document_type "${documentType}", got ${actual}`, line);
+  }
+  if (!isFirstRecord && format === "v2_trajectories") {
+    throw new AtifDecodeError("a second meta record is not allowed", line);
+  }
+  if (schemaVersion !== undefined && schemaVersion !== meta.schema_version) {
+    throw new AtifDecodeError(
+      `schema_version ${meta.schema_version} differs from ${schemaVersion}`,
+      line,
+    );
+  }
+  return meta.schema_version;
+}
+
+/** The 4 steps of "Format detection" in spec/v2.0/references/v1-migration.md. */
+async function detectKind(
+  first: Line,
+  rest: AsyncGenerator<Line>,
+): Promise<Omit<DetectedFormat, "compression">> {
+  const { value, error, isSpread } = await parseStart(first, rest);
+  if (error !== undefined) throw error;
+  const start = isObject(value) ? value : {};
+  const { type, schema_version: version } = start;
+  if (type === "meta" && !isSpread) {
+    const { document_type: documentType, schema_version } = checkMeta(start, first.number);
+    if (documentType !== "events" && documentType !== "trajectories") {
+      throw new UnsupportedFormatError(
+        `Unsupported document_type ${show(documentType)}: expected "events" or "trajectories"`,
+      );
+    }
+    return { kind: `v2_${documentType}`, schemaVersion: schema_version, isHeaderless: false };
+  }
+  if (isV1(start)) {
+    const schemaVersion = typeof version === "string" ? { schemaVersion: version } : {};
+    return { kind: "v1_trajectory", ...schemaVersion, isHeaderless: false };
+  }
+  if (type === "event" && !isSpread) return { kind: "v2_events", isHeaderless: true };
+  if (type === "meta" || type === "event" || isV2Version(version)) {
+    throw new UnsupportedFormatError("An ATIF v2 document must have one record on each line");
+  }
+  if (typeof version === "string" && version.startsWith("ATIF-v")) {
+    throw new UnsupportedVersionError(version);
+  }
+  throw new UnsupportedFormatError("The input is not an ATIF document");
+}
+
+function parseRecord(line: Line, onFinding: (finding: Finding) => void): ParsedRecord {
+  const { value, hasReplacedSurrogate } = parseJson(line.bytes, line.number);
+  if (!isObject(value)) throw new AtifDecodeError("a record must be a JSON object", line.number);
+  if (typeof value.type !== "string" || value.type === "") {
+    throw new AtifDecodeError("a record must have a type", line.number);
+  }
+  // checkMetaPlace is too late: here, an error in a last line without a line ending is a cut end.
+  if (value.type === "meta") checkMeta(value, line.number);
+  if (RECORD_TYPES.has(value.type)) normalizeNumbers(value, line.number);
+  if (hasReplacedSurrogate) {
+    onFinding({
+      rule_id: "reader-replaced-surrogate",
+      severity: "WARNING",
+      message: "Replaced lone UTF-16 surrogates with U+FFFD.",
+      line: line.number,
+    });
+  }
+  return value as ParsedRecord;
+}
+
+function checkMeta(record: JsonObject, line: number): JsonObject & { schema_version: string } {
+  const { meta } = record;
+  if (!isObject(meta)) throw new AtifDecodeError("a meta record must have a meta object", line);
+  const { schema_version: version } = meta;
+  if (typeof version !== "string") {
+    throw new AtifDecodeError("meta.schema_version must be a string", line);
+  }
+  if (!isV2Version(version)) throw new UnsupportedVersionError(version);
+  return meta as JsonObject & { schema_version: string };
+}

@@ -14,9 +14,9 @@ Operational guide for AI coding agents working in `harbor-framework/atif`.
 | `conformance/` | Language-agnostic folder-per-case test suite (`rules.json`, `v1/`, `v2/events/`, `v2/trajectories/`, `v2/consolidation/`). |
 | `scripts/` | Spec & schema verification and docs sync scripts (`validate-spec.mjs`, `validate-sql.py`, `sync-mintlify.mjs`). |
 | `docs-mintlify/` | Mintlify documentation site matching `docs.harborframework.com` (`luma` theme). `spec/`, `schema/`, `snippets/atif-explainer.jsx`, `skill.md`, and `docs.json` are generated from `spec/` and `assets/atif-v2-explainer.html` by `scripts/sync-mintlify.mjs`; authored pages live at `index.mdx`, `explainer.mdx`, and `guides/*.mdx`. |
-| `sdks/` | Official SDK packages (`sdks/python/` minimal skeleton) and multi-language roadmap (`sdks/README.md`). |
+| `sdks/` | Official SDK packages (`sdks/python/`, `sdks/typescript/`) and multi-language roadmap (`sdks/README.md`). |
 | `rfcs/` | Specification proposal workflow (`README.md`) and `TEMPLATE.md`. |
-| `.github/workflows/` | CI pipelines: `spec-ci.yml`, `docsite-ci.yml`, `python-sdk-ci.yml`. |
+| `.github/workflows/` | CI pipelines: `spec-ci.yml`, `docsite-ci.yml`, `python-sdk-ci.yml`, `typescript-sdk-ci.yml`. |
 
 ## Critical Invariants
 
@@ -69,4 +69,12 @@ node scripts/sync-mintlify.mjs --check
 
 ```bash
 (cd sdks/python && uv sync --dev --extra pydantic && uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync ty check && uv run --no-sync pytest)
+```
+
+### TypeScript SDK (`sdks/typescript/`)
+
+`src/generated/` is generated from `spec/v2.0/`. Regenerate it with `npm run generate` after an edit there.
+
+```bash
+(cd sdks/typescript && npm ci && npm run generate -- --check && npm run lint && npm run typecheck && npm test && npm run build)
 ```

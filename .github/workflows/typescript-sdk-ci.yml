@@ -1,0 +1,53 @@
+name: TypeScript SDK CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sdks/typescript/**"
+      - "conformance/**"
+      - "spec/v2.0/**"
+      - ".github/workflows/typescript-sdk-ci.yml"
+  pull_request:
+    paths:
+      - "sdks/typescript/**"
+      - "conformance/**"
+      - "spec/v2.0/**"
+      - ".github/workflows/typescript-sdk-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: typescript-sdk-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Generate, Lint, Typecheck, Test, & Build (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24", "26"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+          cache-dependency-path: sdks/typescript/package-lock.json
+
+      - name: Install dependencies and run checks
+        working-directory: sdks/typescript
+        run: |
+          npm ci
+          npm run generate -- --check
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
