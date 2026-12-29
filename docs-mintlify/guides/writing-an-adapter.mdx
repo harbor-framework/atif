@@ -22,7 +22,7 @@ Each harness lives in **one colocated class** implementing whichever `@runtime_c
 
 ## Built-in Adapters
 
-Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Five zero-dependency adapters ship under `sdks/python/src/atif/adapters/`:
+Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Six zero-dependency adapters ship under `sdks/python/src/atif/adapters/`:
 
 | Format | Harness | Capabilities | Default local store locations |
 | :--- | :--- | :--- | :--- |
@@ -30,6 +30,7 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `claude-code` | Claude Code | `import`, `store` | `~/.claude`, `~/.config/claude` |
 | `codex` | Codex CLI | `import`, `store` | `~/.codex` |
 | `cursor-cli` | Cursor | `import`, `store` | `~/.cursor` |
+| `mini-swe-agent` | mini-swe-agent | `import`, `store` | `~/.config/mini-swe-agent`, `~/Library/Application Support/mini-swe-agent` |
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
 
 <Note>

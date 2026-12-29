@@ -123,6 +123,7 @@ def test_cli_agents_version_and_no_schema(
         and "claude-code" in text
         and "codex" in text
         and "cursor-cli" in text
+        and "mini-swe-agent" in text
     )
 
     assert main(["adapters", "--json"]) == 0
@@ -132,6 +133,7 @@ def test_cli_agents_version_and_no_schema(
         "claude-code",
         "codex",
         "cursor-cli",
+        "mini-swe-agent",
         "otel",
     }
 

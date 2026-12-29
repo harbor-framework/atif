@@ -14,7 +14,7 @@ ATIF is designed as a language-agnostic specification backed by machine-readable
 | **Warehouse SQL DDL** | `spec/v2.0/schema/warehouse.sql` | **Available** | Normalized 6-table BigQuery / DuckDB DDL validated via `sqlglot`. |
 | **Conformance Suite** | `conformance/` | **Available** | Language-agnostic valid/invalid fixtures for v1.x and v2.0 plus deterministic consolidation golden pairs. |
 | **Python SDK (`atif`)** | `sdks/python/` | **Available (`2.0.0` on PyPI)** | Zero-dependency core (`atif`) plus `atif[pydantic]` extra with v1/v2 models, rule-engine validation, consolidation, hydration, and lossless v1/v2 migration. |
-| **Harness Adapters (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (`2.0.0` on PyPI)** | Zero-dependency adapters for Antigravity (`antigravity-cli`), Claude Code, Codex, Cursor, and OpenTelemetry (OTLP), plus `atif.adapters` entry-point plugins. |
+| **Harness Adapters (`atif.adapters`)** | `sdks/python/src/atif/adapters/` | **Available (`2.0.0` on PyPI)** | Zero-dependency adapters for Antigravity (`antigravity-cli`), Claude Code, Codex, Cursor, mini-swe-agent, and OpenTelemetry (OTLP), plus `atif.adapters` entry-point plugins. |
 | **`atif` CLI** | `sdks/python/src/atif/cli/` | **Available (`2.0.0` on PyPI)** | `agents`, `sessions`, `convert`, `sync`, `validate`, `inspect`, and `diff`. |
 | **Go SDK** | `sdks/go/` *(planned)* | **Planned** | Streaming NDJSON ingest, consolidation, and `atif.proto` bindings for high-throughput backends. |
 | **TypeScript SDK** | `sdks/typescript/` *(planned)* | **Planned** | Browser/Node types, Ajv schema validation, and viewer utilities. |
