@@ -63,6 +63,7 @@ def _reset_adapter_registry() -> Generator[None, None, None]:
         ("claude-code", "claude_code/minimal.jsonl"),
         ("codex", "codex/minimal.jsonl"),
         ("cursor-cli", "cursor_cli/minimal.jsonl"),
+        ("hermes", "hermes/minimal.jsonl"),
     ],
 )
 def test_fixture_roundtrip_and_strict_validation(
@@ -182,12 +183,12 @@ def test_unknown_adapter_and_undetectable_input_raise() -> None:
 def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
-    assert {"antigravity-cli", "claude-code", "codex", "cursor-cli", "otel"} <= set(
+    assert {"antigravity-cli", "claude-code", "codex", "cursor-cli", "hermes", "otel"} <= set(
         ep_groups[adapters.ENTRY_POINT_GROUP]
     )
     assert "atif.session_stores" not in ep_groups
 
-    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli", "otel"):
+    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli", "hermes", "otel"):
         adapter = adapters.get_adapter(name)
         assert isinstance(adapter, adapters.Importer)
         assert adapter.format == name

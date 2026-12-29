@@ -68,6 +68,7 @@ _EXCLUDED_CODEX_KEYS = frozenset(
         "resourceLogs",
         "resource_logs",
         "schema_version",
+        "cost_status",  # Hermes session exports
     }
 )
 _NON_CODEX_MODEL_MARKERS = ("claude", "anthropic", "gemini")
