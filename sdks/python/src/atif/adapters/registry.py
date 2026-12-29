@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from importlib import metadata
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, TextIO, cast
 
 from atif.adapters.discovery import OpenedStore, existing_locations, open_store_session
 from atif.adapters.formats import (
@@ -64,7 +64,12 @@ from atif.adapters.protocol import (
     get_adapter_info,
 )
 from atif.adapters.streams import write_event_stream
-from atif.errors import AmbiguousAdapterError, AtifDecodeError, UnsupportedFormatError
+from atif.errors import (
+    AmbiguousAdapterError,
+    AtifDecodeError,
+    LimitExceededError,
+    UnsupportedFormatError,
+)
 from atif.findings import Finding
 
 if TYPE_CHECKING:
@@ -213,14 +218,14 @@ def _read_detect_sample_from_path(path: Path) -> bytes:
         return _read_detect_sample_from_binary(fh, filename=str(path), restore_pos=False)
 
 
-def _detect_atif_header(sample: bytes) -> FormatSpec | None:
-    """Detect explicit (non-headerless) ATIF v1.x / v2.0 documents from ``sample`` bytes."""
+def _detect_atif_header(source: bytes | Path | BinaryIO | TextIO) -> FormatSpec | None:
+    """Detect explicit (non-headerless) ATIF v1.x / v2.0 documents from a sample or a file."""
     import atif
 
-    if not sample.strip():
+    if isinstance(source, bytes) and not source.strip():
         return None
     try:
-        detected = atif.detect_format(io.BytesIO(sample))
+        detected = atif.detect_format(io.BytesIO(source) if isinstance(source, bytes) else source)
     except (AtifDecodeError, UnsupportedFormatError, ValueError):
         return None
     if detected.headerless:
@@ -235,6 +240,29 @@ def _detect_atif_header(sample: bytes) -> FormatSpec | None:
             ver = detected.schema_version[len("ATIF-v") :]
         return FormatSpec("atif", ver)
     return None
+
+
+def _detect_atif_past_sample(
+    source: Path | BinaryIO | TextIO, filename: str | None
+) -> FormatSpec | None:
+    """Detect ATIF in a non-JSONL file whose detection sample was cut at ``_DETECT_MAX_BYTES``.
+
+    ``atif.detect_format`` reads the file itself, bounded by ``ReadLimits``.
+    """
+    if filename and filename.lower().endswith(".jsonl"):
+        return None
+    try:
+        size = (
+            source.stat().st_size if isinstance(source, Path) else os.fstat(source.fileno()).st_size
+        )
+    except (OSError, AttributeError, io.UnsupportedOperation):
+        return None
+    if size <= _DETECT_MAX_BYTES:
+        return None
+    try:
+        return _detect_atif_header(source)
+    except LimitExceededError:
+        return None
 
 
 class AdapterRegistry:
@@ -823,7 +851,11 @@ class AdapterRegistry:
     ) -> FormatSpec | None:
         """Detect ATIF or registered harness format from a file path or seekable stream."""
         sample, eff_name = self._sample_from_source(source, filename=filename)
-        return self.detect_source_bytes(sample, filename=eff_name)
+        detected = self.detect_source_bytes(sample, filename=eff_name)
+        if detected is None:
+            file = Path(source).expanduser() if isinstance(source, (str, os.PathLike)) else source
+            detected = _detect_atif_past_sample(file, eff_name)
+        return detected
 
     def _sample_from_source(
         self, source: StreamSource, *, filename: str | None

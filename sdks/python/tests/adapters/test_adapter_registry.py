@@ -33,7 +33,7 @@ import atif
 from atif import adapters
 from atif.adapters._common import EPOCH_ISO, make_atif_event
 from atif.adapters.claude_code.translator import ClaudeCodeTranslator
-from atif.errors import AmbiguousAdapterError, UnsupportedFormatError
+from atif.errors import AmbiguousAdapterError, LimitExceededError, UnsupportedFormatError
 from atif.findings import Severity
 from atif.normalization import (
     ActionNormalizer,
@@ -487,6 +487,75 @@ def test_detect_adapter_preserves_records_over_64kib(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert adapters.detect_adapter(cc_jsonl) == "claude-code"
+
+
+def test_detect_source_reads_v1_json_past_the_sample_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-JSONL files over ``_DETECT_MAX_BYTES`` are detected by ``atif.detect_format``."""
+    from atif.adapters import registry
+
+    monkeypatch.setattr(registry, "_DETECT_PREFIX_BYTES", 256)
+    monkeypatch.setattr(registry, "_DETECT_MAX_BYTES", 1024)
+    detect_calls: list[str] = []
+    real_detect_format = atif.detect_format
+
+    def _spy_detect_format(source: Any, **kwargs: Any) -> Any:
+        detect_calls.append("sample" if isinstance(source, io.BytesIO) else "file")
+        return real_detect_format(source, **kwargs)
+
+    monkeypatch.setattr(atif, "detect_format", _spy_detect_format)
+
+    def _v1(n_steps: int) -> str:
+        steps = [{"step_id": i + 1, "source": "user", "message": "hi"} for i in range(n_steps)]
+        doc = {
+            "schema_version": "ATIF-v1.8",
+            "session_id": "s",
+            "agent": {"name": "a", "version": "1"},
+        }
+        return json.dumps({**doc, "steps": steps}, indent=2)
+
+    big = tmp_path / "big.json"
+    big.write_text(_v1(30), encoding="utf-8")
+    assert big.stat().st_size > 1024
+    assert str(adapters.detect_source(big)) == "atif@1.8"
+    assert len(adapters.load(big).trajectories[0].steps) == 30
+    detect_calls.clear()
+    with big.open("rb") as fh:
+        monkeypatch.setattr(fh, "seekable", lambda: False)
+        with pytest.raises(UnsupportedFormatError, match="Could not auto-detect"):
+            adapters.load(fh)
+    assert detect_calls == ["sample"]
+
+    # At or under the cap the whole file is the sample, so detection never reopens it.
+    detect_calls.clear()
+    small = tmp_path / "small.json"
+    small.write_text(_v1(2), encoding="utf-8")
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"hello": "x" * 600}), encoding="utf-8")
+    assert 256 < other.stat().st_size <= 1024
+    assert str(adapters.detect_source(small)) == "atif@1.8"
+    assert adapters.detect_source(other) is None
+    assert detect_calls == ["sample", "sample"]
+
+    # Large non-ATIF JSON still fails cleanly; large JSONL keeps the prefix-only sample.
+    other.write_text(json.dumps({"hello": "x" * 2000}), encoding="utf-8")
+    assert adapters.detect_source(other) is None
+    with pytest.raises(UnsupportedFormatError, match="Could not auto-detect"):
+        adapters.load(other)
+    big_jsonl = tmp_path / "big.jsonl"
+    big_jsonl.write_text(_v1(30), encoding="utf-8")
+    detect_calls.clear()
+    assert adapters.detect_source(big_jsonl) is None
+    assert detect_calls == ["sample"]
+
+    def _over_read_limits(source: Any, **kwargs: Any) -> Any:
+        if isinstance(source, io.BytesIO):
+            return real_detect_format(source, **kwargs)
+        raise LimitExceededError("Document exceeds max_document_bytes")
+
+    monkeypatch.setattr(atif, "detect_format", _over_read_limits)
+    assert adapters.detect_source(other) is None
 
 
 def test_unified_diff_preserves_line_boundaries_without_trailing_newline() -> None:
