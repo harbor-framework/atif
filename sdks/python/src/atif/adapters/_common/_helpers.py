@@ -172,7 +172,10 @@ def safe_float(val: Any, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
     if isinstance(val, (int, float)):
-        f = float(val)
+        try:
+            f = float(val)
+        except OverflowError:
+            return default
         return f if math.isfinite(f) else default
     if isinstance(val, str):
         s = val.strip()
@@ -245,7 +248,8 @@ def parse_json_or_jsonl(
             pass
 
     parsed_lines: list[dict[str, Any]] = []
-    for ln in text.splitlines():
+    # Split on ``\n`` only. ``str.splitlines()`` also breaks on U+2028 inside JSON strings.
+    for ln in text.split("\n"):
         s = ln.strip()
         if not s:
             continue

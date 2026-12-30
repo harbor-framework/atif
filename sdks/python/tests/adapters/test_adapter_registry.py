@@ -63,6 +63,7 @@ def _reset_adapter_registry() -> Generator[None, None, None]:
         ("claude-code", "claude_code/minimal.jsonl"),
         ("codex", "codex/minimal.jsonl"),
         ("cursor-cli", "cursor_cli/minimal.jsonl"),
+        ("opencode", "opencode/minimal.jsonl"),
     ],
 )
 def test_fixture_roundtrip_and_strict_validation(
@@ -182,12 +183,12 @@ def test_unknown_adapter_and_undetectable_input_raise() -> None:
 def test_entry_points_registered_in_package_metadata() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     ep_groups = pyproject["project"]["entry-points"]
-    assert {"antigravity-cli", "claude-code", "codex", "cursor-cli", "otel"} <= set(
+    assert {"antigravity-cli", "claude-code", "codex", "cursor-cli", "opencode", "otel"} <= set(
         ep_groups[adapters.ENTRY_POINT_GROUP]
     )
     assert "atif.session_stores" not in ep_groups
 
-    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli", "otel"):
+    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli", "opencode", "otel"):
         adapter = adapters.get_adapter(name)
         assert isinstance(adapter, adapters.Importer)
         assert adapter.format == name
@@ -197,7 +198,7 @@ def test_entry_points_registered_in_package_metadata() -> None:
 
     from atif.adapters.protocol import adapter_default_locations
 
-    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli"):
+    for name in ("antigravity-cli", "claude-code", "codex", "cursor-cli", "opencode"):
         store = adapters.get_session_store(name)
         assert isinstance(store, adapters.SessionStore)
         assert store is adapters.get_adapter(name)
@@ -212,14 +213,17 @@ def test_entry_points_registered_in_package_metadata() -> None:
     assert listed["antigravity-cli"].format == "antigravity-cli"
     assert listed["claude-code"].format == "claude-code"
     assert listed["codex"].format == "codex"
+    assert listed["opencode"].format == "opencode"
     assert set(listed["antigravity-cli"].capabilities) == {"import", "store"}
     assert set(listed["claude-code"].capabilities) == {"import", "store"}
+    assert set(listed["opencode"].capabilities) == {"import", "store"}
     assert set(listed["otel"].capabilities) == {"import"}
     assert {
         "AntigravityCliAdapter",
         "ClaudeCodeAdapter",
         "CodexAdapter",
         "CursorAdapter",
+        "OpenCodeAdapter",
         "OtelAdapter",
     } <= set(adapters.__all__)
     assert {
@@ -227,6 +231,7 @@ def test_entry_points_registered_in_package_metadata() -> None:
         "ClaudeCodeAdapter",
         "CodexAdapter",
         "CursorAdapter",
+        "OpenCodeAdapter",
     } <= set(dir(adapters))
     assert "ClaudeCodeTranslator" not in adapters.__all__
     assert "list_mappers" not in adapters.__all__
@@ -812,6 +817,7 @@ def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
     monkeypatch.setattr(adapters.ClaudeCodeAdapter, "default_locations", ())
     monkeypatch.setattr(adapters.CodexAdapter, "default_locations", ())
     monkeypatch.setattr(adapters.CursorAdapter, "default_locations", ())
+    monkeypatch.setattr(adapters.OpenCodeAdapter, "default_locations", ())
     adapters.reset_registry_cache()
 
     listed = {a.format: a for a in adapters.list_adapters()}

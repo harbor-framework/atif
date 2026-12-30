@@ -83,7 +83,7 @@ def _is_excluded_codex_obj(obj: Mapping[str, Any]) -> bool:
         or isinstance(obj.get("events"), list)
     ):
         return True
-    if obj.get("sessionId") and isinstance(obj.get("type"), str):
+    if (obj.get("sessionId") or obj.get("sessionID")) and isinstance(obj.get("type"), str):
         return True
     step_idx = obj.get("step_index")
     return isinstance(step_idx, int) and not isinstance(step_idx, bool)

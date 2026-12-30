@@ -503,6 +503,7 @@ function buildDocsJson(versions, latest) {
           'guides/sdks-and-tooling',
           'guides/writing-an-adapter',
           'guides/opentelemetry',
+          'guides/opencode',
           'guides/ecosystem',
           'guides/governance',
           'ai-agents',

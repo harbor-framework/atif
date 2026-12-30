@@ -123,6 +123,7 @@ def test_cli_agents_version_and_no_schema(
         and "claude-code" in text
         and "codex" in text
         and "cursor-cli" in text
+        and "opencode" in text
     )
 
     assert main(["adapters", "--json"]) == 0
@@ -132,6 +133,7 @@ def test_cli_agents_version_and_no_schema(
         "claude-code",
         "codex",
         "cursor-cli",
+        "opencode",
         "otel",
     }
 
@@ -1208,3 +1210,122 @@ def test_cli_review_regressions(
         assert mode == 0o644
     finally:
         os.umask(old_umask)
+
+
+def test_session_ref_backing_files_blocks_overwrite(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify SessionRef.backing_files / source_files() blocks overwriting in engine and CLI."""
+    from atif.adapters.registry import _DEFAULT_REGISTRY
+    from atif.cli import _check_ref_sources, _CliUsageError
+
+    session_file = tmp_path / "ses_1.json"
+    session_file.write_text('{"id": "ses_1"}\n', encoding="utf-8")
+    backing_file = tmp_path / "part_1.json"
+    backing_file.write_text("keep-backing", encoding="utf-8")
+    db_file = tmp_path / "sessions.db"
+    db_file.write_text("keep-db", encoding="utf-8")
+
+    folder_ref = SessionRef(
+        agent="backing-test",
+        session_id="s-folder",
+        path=session_file,
+        backing_files=(backing_file,),
+    )
+    db_ref = SessionRef(
+        agent="backing-test",
+        session_id="s-db",
+        path=None,
+        backing_files=(db_file,),
+    )
+    assert folder_ref.source_files() == (session_file, backing_file)
+    assert db_ref.source_files() == (db_file,)
+
+    events = _sample_claude_events()
+
+    class _BackingSession:
+        def discover(self) -> list[SessionRef]:
+            return [folder_ref, db_ref]
+
+        def iter_events(
+            self, ref: SessionRef, *, options: ConvertOptions | None = None
+        ) -> Iterator[dict[str, Any]]:
+            del ref, options
+            return iter(events)
+
+        def close(self) -> None:
+            return None
+
+    class _BackingStore:
+        format = "backing-test"
+        emits_format = adapters.ATIF_V2_EVENTS_FORMAT
+
+        def open(self, location: Any = None) -> AbstractContextManager[_BackingSession]:
+            del location
+
+            @contextmanager
+            def _ctx() -> Generator[_BackingSession, None, None]:
+                yield _BackingSession()
+
+            return _ctx()
+
+        def import_stream(
+            self, source: BinaryIO, destination: BinaryIO, *, options: ConvertOptions | None = None
+        ) -> adapters.ConvertResult:
+            del source
+            return adapters.write_event_stream(destination, events, options=options)
+
+    store = _BackingStore()
+    with adapters.open_store(store) as opened:
+        # Both ref.path (Importer fast path) and ref.path=None must guard backing_files.
+        with pytest.raises(ValueError, match="Refusing to overwrite source file"):
+            opened.convert(folder_ref, backing_file)
+        with pytest.raises(ValueError, match="Refusing to overwrite source file"):
+            opened.convert(folder_ref, session_file)
+        with pytest.raises(ValueError, match="Refusing to overwrite source file"):
+            opened.convert(db_ref, db_file)
+
+    with pytest.raises(_CliUsageError, match="refusing to overwrite input file"):
+        _check_ref_sources(folder_ref, backing_file)
+    with pytest.raises(_CliUsageError, match="refusing to overwrite input file"):
+        _check_ref_sources(db_ref, None, db_file)
+
+    _DEFAULT_REGISTRY.register(store)
+    try:
+        assert (
+            main(
+                [
+                    "convert",
+                    "--from",
+                    "backing-test",
+                    "--session",
+                    "s-folder",
+                    "-o",
+                    str(backing_file),
+                ]
+            )
+            == 2
+        )
+        assert "refusing to overwrite input file" in capsys.readouterr().err
+        assert (
+            main(
+                [
+                    "convert",
+                    "--from",
+                    "backing-test",
+                    "--session",
+                    "s-db",
+                    "-o",
+                    str(tmp_path / "ok.atif.jsonl"),
+                    "--events-out",
+                    str(db_file),
+                ]
+            )
+            == 2
+        )
+        assert "refusing to overwrite input file" in capsys.readouterr().err
+    finally:
+        _DEFAULT_REGISTRY._local.clear()
+
+    assert backing_file.read_text(encoding="utf-8") == "keep-backing"
+    assert db_file.read_text(encoding="utf-8") == "keep-db"

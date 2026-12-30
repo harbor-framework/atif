@@ -68,7 +68,7 @@ def parse_non_negative_float(val: Any) -> float | None:
         return None
     try:
         parsed = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(parsed) or parsed < 0.0:
         return None

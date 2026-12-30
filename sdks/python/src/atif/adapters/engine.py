@@ -889,6 +889,12 @@ def run_convert_file(
         source_spec = detected
         importer = None if detected.is_atif else registry.get_importer(str(detected))
 
+    if importer is not None and callable(
+        get_sources := getattr(importer, "source_files_for_path", None)
+    ):
+        for backing in get_sources(src_path):
+            _check_not_same_path(backing, dst_path)
+
     is_gz = _is_gzip_path(dst_path)
 
     # Fast path A: PathImporter direct write when target matches adapter's emits_format.
@@ -1427,6 +1433,8 @@ def run_open_store(
         normalizer: ActionNormalizer | None = None,
     ) -> ConvertResult:
         opts = options or ConvertOptions()
+        for src in ref.source_files():
+            _check_not_same_path(src, Path(destination).expanduser())
         if ref.path is not None and (
             from_format is not None or isinstance(st, (Importer, PathImporter))
         ):

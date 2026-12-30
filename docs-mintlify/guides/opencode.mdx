@@ -1,0 +1,85 @@
+---
+title: "OpenCode Adapter"
+sidebarTitle: "OpenCode"
+description: "Convert OpenCode v2.x, v1.x, and pre-1.2 sessions (SQLite databases, JSON-folder trees, exports, and run --format json logs) into ATIF v2.0."
+---
+
+The built-in `opencode` adapter (`atif[adapters]` / `atif[cli]`, on `main` / next release) converts OpenCode sessions into [ATIF v2.0](/spec/v2.0) trajectories and event logs with zero third-party runtime dependencies (stdlib `sqlite3` and `json` only).
+
+It implements `Importer`, `EventIteratorAdapter`, `Detectable`, and `SessionStore`, emitting `agent.name = "opencode"`.
+
+## Supported Sources, Provenance & Upstream Schemas
+
+OpenCode evolved from JSON-folder storage (`v0.6.0`) to SQLite (`v1.2.0`) and introduced a typed message schema in `v2.0.0`. Every converted trajectory records two orthogonal provenance fields in `trajectory.extensions["ai.opencode"]` (`schema_version` and `source`) reflecting the artifact actually read:
+
+| OpenCode Era | `schema_version` | `source` | Artifact & Notes | Upstream Schema (`anomalyco/opencode`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `v0.6.0–<1.2.0` | `"v1"` | `"json_store"` | `storage/{session,message,part}` JSON tree *(skipped in default discovery when a SQLite DB exists in the same data dir; readable via `--in <storage/>`)* | [`v1.1.65` `storage.ts`](https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/storage/storage.ts), [`session/index.ts`](https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/session/index.ts), [`message-v2.ts`](https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/session/message-v2.ts) |
+| `v1.2.0–<2.0.0` | `"v1"` | `"sqlite_store"` | SQLite `session` / `message` / `part` (`opencode.db` / `opencode-*.db`; use `atif sync --from opencode --in <db>`) | [`v1.2.0` `session.sql.ts`](https://github.com/anomalyco/opencode/blob/v1.2.0/packages/opencode/src/session/session.sql.ts), [`v1.19.6` `schema.ts`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/schema.ts), [`message-v2.ts`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/message-v2.ts) |
+| `v2.0.0+` | `"v2"` | `"sqlite_store"` | SQLite `session_v2` / `session_message` / `session_part` / `blob` (`kv['migration.v1-v2']` filters migrated V1 rows) | [`v2.6.7` `sql.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/sql.ts), [`session.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session.ts), [`session-message.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session-message.ts) |
+| `v0.11.3–<2.0.0` | `"v1"` | `"session_export"` | `{info, messages}` JSON (`opencode export`) | [`v1.19.6` `export.ts`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/export.ts) *(added [`v0.11.3`](https://github.com/anomalyco/opencode/blob/v0.11.3/packages/opencode/src/cli/cmd/export.ts))*, [`message-v2.ts`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/message-v2.ts) |
+| `v2.0.0+` | `"v2"` | `"session_export"` | `{info, messages}` JSON (CLI `opencode session export`, Desktop & Web `Export > JSON`) | [`v2.6.7` `session-transfer.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session-transfer.ts), [`transfer.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/transfer.ts), [`session_ops.rs`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/desktop/crates/opencode-kit/src/session_ops.rs) |
+| `v0.11.3–<2.0.0` | `"v1"` *(or `"unknown"`)* | `"run_log"` | `opencode run --format json` NDJSON *(no user turn)* | [`v1.19.6` `run.ts`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/run.ts) *(added [`v0.11.3`](https://github.com/anomalyco/opencode/blob/v0.11.3/packages/opencode/src/cli/cmd/run.ts))* |
+| `v2.0.0+` | `"v2"` *(or `"unknown"`)* | `"run_log"` | `opencode run --format json` NDJSON *(no user turn)* | [`v2.6.7` `run.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/cli/src/commands/handlers/run.ts), [`session-event.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session-event.ts) |
+
+- **Why `"unknown"` can appear on `run_log`:** Stores and exports always emit `"v1"` or `"v2"`. Tool-less, error-less, retry-less `run_log` streams (without `background_wait`) emit `"unknown"` because `step_start`, `reasoning`, `text`, and `step_finish` are wire-identical between OpenCode V1 and V2.
+- **CLI version (`agent.version`):** V1 exports, V1 SQLite/folder sessions, and V2 SQLite sessions (`session_v2.version`) populate `agent.version`. V2 exports and `run_log` streams omit it unless `--agent-version` is passed.
+- **`run --format json` logs:** Captured logs contain `step_start`, `reasoning`, `text`, `tool_use`, `step_finish`, and `error`, with no user turn, model, working directory, or CLI version. Pass `--model` (`ConvertOptions.model`) and `--agent-version` to fill model/version; `environments[].cwd` remains absent.
+- **Token accounting:** Automatically distinguishes pre-`1.3.16` inclusive output token counts (reasoning counted inside `output`) from `1.3.16+` disjoint buckets.
+- **Out of scope:** Pre-`0.6.0` slug-folder storage ([`v0.5.29` `session/index.ts`](https://github.com/anomalyco/opencode/blob/v0.5.29/packages/opencode/src/session/index.ts)) and preview Rust `cli-rs` builds.
+
+## Store Discovery & Safety
+
+- **Data directory precedence:** `$XDG_DATA_HOME/opencode` (when absolute) **replaces** `~/.local/share/opencode`.
+- **`$OPENCODE_DB`:** Overrides the SQLite path. Relative values resolve against the OpenCode data directory (not the current working directory). `OPENCODE_DB=:memory:` disables SQLite discovery. When `$OPENCODE_DB` is set, default discovery skips `storage/`.
+- **Channel databases & migration safety:** Default discovery checks `opencode.db` and `opencode-*.db` channel databases. When a SQLite database exists in a data directory, leftover pre-1.2 `storage/` folders in that directory are skipped automatically so deleted migrated sessions are not resurrected (pass `--in <storage/>` explicitly to read them).
+- **Read-only SQLite:** Databases open with `?mode=ro`, `PRAGMA query_only = ON`, and atomic `BEGIN`/`ROLLBACK` read snapshots. On read-only filesystems where WAL sidecars cannot be created, the store falls back to `mode=ro&immutable=1` and emits a `RuntimeWarning` if a non-empty `-wal` file is present. In writable directories, SQLite may create empty `-wal`/`-shm` sidecars; database contents are never modified.
+- **Overwrite protection:** `atif convert`, `atif sync`, `adapters.convert()`, and `open_store().convert()` refuse to overwrite source databases (`opencode.db`, `-wal`, `-shm`, `-journal`) or any pre-1.2 folder session, message, part, project, or share JSON file.
+
+## CLI Usage
+
+```bash
+# Inspect adapter metadata and default-store sessions
+atif agents opencode
+atif sessions --from opencode
+
+# Convert from the default store (--from opencode scopes --latest to OpenCode)
+atif convert --from opencode --latest -o latest.atif.jsonl
+atif convert --from opencode --session ses_... -o session.atif.jsonl
+atif sync --from opencode --out ./atif-out
+
+# Database or pre-1.2 storage/ tree outside the default location
+atif sync --from opencode --in /path/to/opencode.db --out ./atif-out
+atif sync --from opencode --in ~/.local/share/opencode/storage --out ./atif-out
+OPENCODE_DB=/path/to/opencode.db atif convert --from opencode --session ses_... -o session.atif.jsonl
+
+# Portable exports, run logs, and individual in-tree pre-1.2 session files
+opencode session export ses_... > session.json   # V2 (V1: opencode export ses_...)
+atif convert session.json -o session.atif.jsonl
+atif convert run.jsonl -o run.atif.jsonl
+atif convert ~/.local/share/opencode/storage/session/<project>/<session>.json -o session.atif.jsonl
+
+# Validate strict ATIF v2.0 output
+atif validate --strict session.atif.jsonl
+```
+
+## Python Usage
+
+```python
+from atif import adapters
+
+# Discover and load sessions from the local OpenCode store
+with adapters.open_store("opencode") as store:
+    for ref in store.discover():
+        doc = store.load(ref)
+
+# Convert a portable export or run --format json log directly
+adapters.convert("session.json", "session.atif.jsonl", from_format="opencode")
+```
+
+## Known Limitations
+
+- Current `opencode run --format json` logs omit the user turn. They also omit model, working directory, and CLI version unless model or version is supplied separately (`--model` / `--agent-version`). There is no convert flag for working directory. Successful runs convert agent activity only; a failed run can still emit a system error step.
+- Pre-`0.6.0` slug-folder storage (`project/<slug>/storage/session/...`) and Rust `cli-rs` preview builds are out of scope. A later top-level `user` run-json event is not mapped today: a `ses_` event with that shape is skipped during parse ([`anomalyco/opencode#29997`](https://github.com/anomalyco/opencode/issues/29997)).
+- Residual session-level costs not attached to a message (such as V2 title generation) are recorded in `trajectory.extensions["ai.opencode"]["unattributed_cost_usd"]` rather than fabricating a synthetic step.
+- See [Write an Adapter](/guides/writing-an-adapter) for the unified adapter protocol and all built-in harnesses.

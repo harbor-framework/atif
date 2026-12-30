@@ -17,12 +17,12 @@ Each harness lives in **one colocated class** implementing whichever `@runtime_c
 - **`Importer`**: reads a **finite** native binary stream and writes ATIF v2.0 NDJSON (`import_stream(source: BinaryIO, destination: BinaryIO, *, options=None) -> ConvertResult`), avoiding temporary files for stdin, pipes, and bounded HTTP payloads. Declares optional PEP 440 `supported_versions` (e.g. `">=0.177.1,<0.180.0"`) and `emits_format` (`"atif-e@2.0"` by default, auto-consolidated by core when callers ask for `"atif@2.0"`). For unbounded live telemetry such as split, out-of-order OTLP `/v1/traces` + `/v1/logs` HTTP batches, use `atif.adapters.otel` (`OtlpBuffer` or staged helpers) rather than `convert_stream()`.
 - **`Exporter`**: exports an ATIF v2.0 stream into concrete native wire version(s) declared in `export_versions` (`export_stream(source: BinaryIO, destination: BinaryIO, *, target_version=None, options=None) -> ConvertResult`).
 - **`PathImporter` / `PathExporter`** *(optional)*: `Path -> Path` fast paths for Rust/PyO3 native file I/O or companion-file harnesses.
-- **`SessionStore` / `SimpleSessionStore`** *(optional)*: discovers local sessions for `open_store()`, `discover_sessions()`, `atif sessions`, `--latest` / `--session ID`, and `atif sync`. File-per-session harnesses can mix in `FilesystemSessionMixin` or implement a lightweight `discover(root=None) -> Iterator[SessionRef]` method; database-backed harnesses implement `open(location) -> ContextManager[StoreSession]`.
+- **`SessionStore` / `SimpleSessionStore`** *(optional)*: discovers local sessions for `open_store()`, `discover_sessions()`, `atif sessions`, `--latest` / `--session ID`, and `atif sync`. File-per-session harnesses can mix in `FilesystemSessionMixin` or implement a lightweight `discover(root=None) -> Iterator[SessionRef]` method; database-backed harnesses implement `open(location) -> ContextManager[StoreSession]`. A database-backed store can list its storage files in `SessionRef.backing_files` so conversion never overwrites them.
 - **`Detectable`** *(optional)*: implements `detect(sample: bytes, *, filename=None) -> bool` for content sniffing when `from_format` is omitted.
 
 ## Built-in Adapters
 
-Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Five zero-dependency adapters ship under `sdks/python/src/atif/adapters/`:
+Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to include the `atif` CLI and Pydantic models, or `atif[all]` for all optional extras. Six zero-dependency adapters ship under `sdks/python/src/atif/adapters/`:
 
 | Format | Harness | Capabilities | Default local store locations |
 | :--- | :--- | :--- | :--- |
@@ -30,7 +30,12 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `claude-code` | Claude Code | `import`, `store` | `~/.claude`, `~/.config/claude` |
 | `codex` | Codex CLI | `import`, `store` | `~/.codex` |
 | `cursor-cli` | Cursor | `import`, `store` | `~/.cursor` |
+| `opencode` | OpenCode (v2.x, v1.x, and pre-1.2 `storage/`) | `import`, `store` | `~/.local/share/opencode` (`opencode.db` / `opencode-*.db` from 1.2; pre-1.2 `storage/`; honors `$XDG_DATA_HOME/opencode` and `$OPENCODE_DB`) |
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
+
+<Note>
+  **OpenCode (`opencode`):** Convert portable `opencode session export` (v2), `opencode export` (v1), and `opencode run --format json` files with `atif convert`, or sync SQLite databases and pre-1.2 `storage/` trees with `atif sync --from opencode --in <db|storage/>`. Current `run --format json` logs omit the user turn, and they omit model, working directory, and CLI version unless `--model` or `--agent-version` supplies the model or version. Successful runs convert agent activity only. See the [OpenCode Adapter guide](/guides/opencode) for the version compatibility matrix, store precedence (`$XDG_DATA_HOME`, `$OPENCODE_DB`, `opencode-*.db`), and read-only SQLite behavior.
+</Note>
 
 <Note>
   **Live OTLP HTTP receivers & durable staging:** `OtelAdapter` targets finite exported OTLP files and payloads. For live HTTP ingestion of split, out-of-order `/v1/traces` and `/v1/logs` batches, import from `atif.adapters.otel`: `OtlpBuffer`, `OtlpLimits`, and `OtlpLimitError` (for example, to map oversized requests to HTTP `413`), or the staged `extract_otel_span_records`, `extract_otel_log_records`, and `reconstruct_otlp_requests_from_staged` helpers for durable cross-request correlation.

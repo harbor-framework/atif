@@ -247,6 +247,12 @@ class SessionRef:
     size: int | None = None
     path: Path | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
+    #: Shared storage files (such as a SQLite database) that must never be overwritten.
+    backing_files: tuple[Path, ...] = ()
+
+    def source_files(self) -> tuple[Path, ...]:
+        """Return every file this session is read from."""
+        return (self.path, *self.backing_files) if self.path is not None else self.backing_files
 
 
 @runtime_checkable

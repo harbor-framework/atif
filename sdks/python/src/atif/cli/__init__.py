@@ -136,6 +136,13 @@ def _check_not_same_file(dest: Path, src: Path | None) -> None:
         raise _CliUsageError(f"refusing to overwrite input file {src}; choose a different path")
 
 
+def _check_ref_sources(ref: adapters.SessionRef, *dests: Path | None) -> None:
+    for dest in dests:
+        if dest is not None:
+            for src in ref.source_files():
+                _check_not_same_file(dest, src)
+
+
 def _write_document(doc: Any, dest: Path | None) -> None:
     if dest is None:
         _write_stdout_bytes(atif.dumps(doc))
@@ -434,10 +441,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 raise _CliUsageError(
                     f"session {args.session!r} not found for adapter {from_spec.format!r}"
                 )
-            if out_file is not None:
-                _check_not_same_file(out_file, ref.path)
-            if events_out is not None:
-                _check_not_same_file(events_out, ref.path)
+            _check_ref_sources(ref, out_file, events_out)
             if to_spec.is_atif_v1:
                 v1_findings: list[Finding] = []
                 if ref.path is not None:
@@ -550,10 +554,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         resolved_fmt = args.from_format or ref.agent
         if args.from_format is None:
             print(f"detected adapter: {ref.agent} ({ref.session_id})", file=sys.stderr)
-        if out_file is not None:
-            _check_not_same_file(out_file, ref.path)
-        if events_out is not None:
-            _check_not_same_file(events_out, ref.path)
+        _check_ref_sources(ref, out_file, events_out)
         with adapters.open_store(ref.agent) as opened:
             if to_spec.is_atif_v1:
                 v1_findings = []
@@ -733,6 +734,18 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         resolved_from = str(detected)
         print(f"detected format: {resolved_from} ({src_path.name})", file=sys.stderr)
 
+    if (out_file is not None or events_out is not None) and not parse_format_spec(
+        resolved_from, canonicalize_atif=True
+    ).is_atif:
+        with suppress(LookupError, UnsupportedFormatError):
+            importer = adapters.get_importer(resolved_from)
+            if callable(get_sources := getattr(importer, "source_files_for_path", None)):
+                for backing in get_sources(src_path):
+                    if out_file is not None:
+                        _check_not_same_file(out_file, backing)
+                    if events_out is not None:
+                        _check_not_same_file(events_out, backing)
+
     if to_spec.is_atif_v1:
         v1_findings = []
         doc = adapters.load(
@@ -893,10 +906,10 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
     def _convert_one(ref: adapters.SessionRef, dest: Path, ev_out: Path | None) -> None:
         nonlocal converted, failed
-        if ref.path is not None and dest.resolve() == ref.path.resolve():
-            raise ValueError(f"refusing to overwrite input file {ref.path}")
-        if ev_out is not None and ref.path is not None and ev_out.resolve() == ref.path.resolve():
-            raise ValueError(f"refusing to overwrite input file {ref.path}")
+        for src in ref.source_files():
+            for target in (dest, ev_out):
+                if target is not None and target.resolve() == src.resolve():
+                    raise ValueError(f"refusing to overwrite input file {src}")
 
         if to_spec.is_atif_v1:
             v1_findings: list[Finding] = []

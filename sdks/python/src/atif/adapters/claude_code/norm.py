@@ -159,6 +159,8 @@ def looks_like_claude_code(
             return False
         if "session" in top_meta and "items" in top_meta:
             return False
+        if isinstance(top_meta.get("info"), Mapping) and isinstance(top_meta.get("messages"), list):
+            return False
     if any(_is_openai_chat_entry(obj) for obj in entries[:64]):
         return False
     if entries and top_meta and "claude" in str(top_meta.get("model") or "").lower():

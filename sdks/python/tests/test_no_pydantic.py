@@ -776,7 +776,7 @@ def test_mixed_writer_validation_and_lazy_no_import_when_pydantic_installed(tmp_
     assert proc.returncode == 0, proc.stderr
 
 
-def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
+def test_adapters_zero_dep_and_convert_requires_pydantic(tmp_path: Path) -> None:
     """``atif.adapters`` emits ATIF-E events without importing ``pydantic``."""
     import atif.adapters
 
@@ -785,6 +785,7 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         "claude-code",
         "codex",
         "cursor-cli",
+        "opencode",
         "otel",
     }
 
@@ -819,20 +820,50 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
     cx_events = list(atif.adapters.iter_events_bytes(cx_line))
     assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in cx_events)
 
+    oc_line = (
+        '{"info":{"id":"ses_nopyd_1","projectID":"proj_1","time":{"created":1730282400000}},'
+        '"messages":[{"id":"msg_1","type":"user","time":{"created":1730282400000},"text":"hi"}]}\n'
+    )
+    assert atif.adapters.detect_adapter_bytes(oc_line) == "opencode"
+    oc_events = list(atif.adapters.iter_events_bytes(oc_line))
+    assert any(ev.get("type") == "event" and "step" in ev.get("event", {}) for ev in oc_events)
+
     proc = _run_python(
         "import io, sys, atif.adapters\n"
         f"evs = list(atif.adapters.iter_events_bytes({cc_line!r}))\n"
         "assert evs\n"
         f"agy_evs = list(atif.adapters.iter_events_bytes({agy_line!r}))\n"
         "assert agy_evs\n"
+        f"oc_evs = list(atif.adapters.iter_events_bytes({oc_line!r}))\n"
+        "assert oc_evs\n"
         "out = io.BytesIO()\n"
         f"res = atif.adapters.convert_stream(io.BytesIO({cc_line.encode()!r}), out, "
         "from_format='claude-code', to_format='atif-e@2.0')\n"
         "assert res.records_written >= 1 and out.getvalue()\n"
+        "oc_out = io.BytesIO()\n"
+        f"oc_res = atif.adapters.convert_stream(io.BytesIO({oc_line.encode()!r}), oc_out, "
+        "from_format='opencode', to_format='atif-e@2.0')\n"
+        "assert oc_res.records_written >= 1 and oc_out.getvalue()\n"
         "assert 'pydantic' not in sys.modules\n"
         "assert 'pydantic_core' not in sys.modules\n"
     )
     assert proc.returncode == 0, proc.stderr
+
+    oc_db = tmp_path / "opencode.db"
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(oc_db)) as conn:
+        fixture = Path(__file__).parent / "adapters/fixtures/opencode/captures/v2_media_db.sql"
+        conn.executescript(fixture.read_text(encoding="utf-8"))
+    with atif.adapters.open_store("opencode", location=oc_db) as store:
+        refs = store.discover()
+        assert len(refs) == 1
+        assert any("step" in r.get("event", {}) for r in store.iter_events(refs[0]))
+        if not HAS_PYDANTIC:
+            with pytest.raises(MissingExtraError) as store_exc:
+                store.load(refs[0])
+            _assert_missing_pydantic(store_exc.value)
 
     if not HAS_PYDANTIC:
         with pytest.raises(MissingExtraError) as exc_info:
