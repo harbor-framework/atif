@@ -64,7 +64,16 @@ class CodexAdapter(FilesystemSessionMixin):
         return looks_like_codex(sample)
 
     def session_parent(self, path: Path) -> str | None:
-        """Codex stores spawned threads beside the main rollout, with lineage in the header."""
+        """Return the parent Codex thread ID for a spawned subagent rollout.
+
+        Codex stores spawned threads beside the main rollout with lineage in the header.
+        Note that :func:`~atif.adapters.discovery.walk_session_files` sets
+        ``SessionRef.session_id`` to ``path.stem`` (for example,
+        ``rollout-2026-12-18T12-00-00-<uuid>``), whereas this method returns the bare
+        Codex ``parent_thread_id`` UUID (matching the translated ATIF ``session_id``
+        from ``resolve_codex_ids``, not ``SessionRef.session_id``). Do not assume
+        ``parent_session_id`` directly keys into ``{r.session_id: r}``.
+        """
         try:
             with path.open("rb") as stream:
                 header = json.loads(stream.readline(_MAX_HEADER_BYTES))

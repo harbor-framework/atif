@@ -204,7 +204,9 @@ class _FilesystemStoreSession:
                     )
                 )
         for index, ref in enumerate(out):
-            if ref.path is not None and (parent := self._adapter.session_parent(ref.path)):
+            if ref.path is not None and (
+                parent := (self._adapter.session_parent(ref.path) or "").strip()
+            ):
                 out[index] = replace(ref, parent_session_id=parent)
         out.sort(key=lambda r: (r.modified_at or 0.0, str(r.path or r.session_id)), reverse=True)
         return out
@@ -290,8 +292,8 @@ class FilesystemSessionMixin:
 
     Mix into a single adapter class (alongside ``Importer`` / ``Exporter``) and declare
     ``default_locations`` (plus optional ``subdirs``, ``skip_dirs``, ``suffixes``,
-    ``exclude_suffixes``, ``max_depth``) so all capabilities live in one class and one
-    ``atif.adapters`` entry point.
+    ``exclude_suffixes``, ``max_depth``, and ``session_parent()``) so all capabilities
+    live in one class and one ``atif.adapters`` entry point.
     """
 
     default_locations: ClassVar[tuple[str, ...]] = ()

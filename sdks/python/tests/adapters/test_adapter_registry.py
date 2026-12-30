@@ -662,6 +662,8 @@ def test_discovery_marks_codex_subagent_sessions(tmp_path: Path) -> None:
 
     refs = adapters.discover_sessions("codex", roots=(tmp_path,))
     assert {ref.path: ref.parent_session_id for ref in refs} == {main: None, child: "main"}
+    untyped_refs = adapters.discover_sessions(location=tmp_path)
+    assert {ref.path: ref.parent_session_id for ref in untyped_refs} == {main: None, child: "main"}
 
 
 @pytest.mark.parametrize(
@@ -669,6 +671,11 @@ def test_discovery_marks_codex_subagent_sessions(tmp_path: Path) -> None:
     [
         b'{"type":"session_meta","payload":',
         b'{"type":"session_meta","payload":{"source":null}}',
+        b'{"type":"session_meta","payload":{"source":{"subagent":"review"}}}',
+        (
+            b'{"type":"session_meta","payload":{"source":{"subagent":'
+            b'{"thread_spawn":{"parent_thread_id":"   "}}}}}'
+        ),
         b'{"type":"thread.started","thread_id":"other"}',
     ],
 )
@@ -680,6 +687,32 @@ def test_codex_discovery_tolerates_incomplete_or_unrelated_headers(
     [ref] = adapters.discover_sessions("codex", location=tmp_path)
     assert ref.path == log
     assert ref.parent_session_id is None
+
+
+@pytest.mark.parametrize(
+    ("raw_parent", "expected_parent"),
+    [("   ", None), ("  parent-1  ", "parent-1")],
+)
+def test_discovery_strips_plugin_session_parent(
+    tmp_path: Path, raw_parent: str, expected_parent: str | None
+) -> None:
+    log = tmp_path / "session.jsonl"
+    log.write_text('{"ok": true}\n', encoding="utf-8")
+
+    class _ParentMixinAdapter(adapters.FilesystemSessionMixin):
+        format: ClassVar[str] = "strip-parent"
+        info: ClassVar[adapters.AdapterInfo] = adapters.AdapterInfo(
+            format="strip-parent", label="Strip Parent", version="0.1.0"
+        )
+
+        def session_parent(self, path: Path) -> str | None:
+            del path
+            return raw_parent
+
+    with _ParentMixinAdapter().open(tmp_path) as session:
+        [ref] = session.discover()
+    assert ref.path == log
+    assert ref.parent_session_id == expected_parent
 
 
 def test_discovery_skips_claude_subagents_and_supports_plugin_stores(
