@@ -2930,6 +2930,17 @@ def _downgrade_step_in_scope(
             on_finding=on_finding,
         )
 
+    # upgrade_v1 already reads extra.end_time and otherwise uses the start time.
+    # Preserve distinct native end times without changing archival v1 extras.
+    if (
+        not has_v1_origin
+        and v2_step.end_time is not None
+        and (timestamp is None or ts_key(v2_step.end_time) != ts_key(timestamp))
+    ):
+        if step_extra is None:
+            step_extra = {}
+        step_extra.setdefault("end_time", v2_step.end_time)
+
     # Check v2-only step fields.
     if any(
         getattr(v2_step, f) not in (None, [])

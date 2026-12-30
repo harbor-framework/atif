@@ -1716,6 +1716,49 @@ def test_v1_replace_compaction_populates_summary_from_observation_content() -> N
     )
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "stored"),
+    [
+        ("12:00:00Z", "12:00:33Z", True),
+        ("12:00:00Z", "12:00:00.000000001Z", True),
+        (None, "12:00:33Z", True),
+        ("12:00:00Z", "13:00:00+01:00", False),
+        ("12:00:00Z", None, False),
+    ],
+)
+def test_native_v2_step_end_time_on_downgrade(
+    start: str | None, end: str | None, stored: bool
+) -> None:
+    """Only store an end time when upgrading the v1 timestamp alone would lose it."""
+    step = Step(
+        step_id=1,
+        source="agent",
+        start_time=f"2026-12-01T{start}" if start else None,
+        end_time=f"2026-12-01T{end}" if end else None,
+        content=[ContentPart(type="text", text="Done")],
+    )
+    doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        sessions=[SessionRecord(session_id="s", session=Session())],
+        trajectories=[
+            TrajectoryWithSteps(
+                session_id="s",
+                trajectory_id="t",
+                trajectory=Trajectory(agent=AgentMetadata(name="scripted", version="1")),
+                steps=[step],
+            )
+        ],
+    )
+    assert not has_errors(atif.validate_document(doc))
+    findings: list[Finding] = []
+    (v1,) = atif.downgrade_to_v1(doc, on_finding=findings.append)
+    assert findings == []
+    assert v1.steps[0].timestamp == step.start_time
+    assert v1.steps[0].extra == ({"end_time": step.end_time} if stored else None)
+    restored = atif.upgrade_v1(v1).trajectories[0].steps[0]
+    assert restored.end_time == (step.end_time if stored else step.start_time)
+
+
 def test_downgrade_timestamp_uses_current_start_time_utc_z_not_stale_original() -> None:
     """Downgrade emits UTC ``Z`` from ``Step.start_time``; ``original_timestamp`` is archival."""
     v1_traj = _minimal_v1(
@@ -1744,6 +1787,7 @@ def test_downgrade_timestamp_uses_current_start_time_utc_z_not_stale_original() 
     doc.trajectories[0].steps[0] = step.model_copy(update={"start_time": "2026-10-30T11:00:00Z"})
     edited = atif.downgrade_to_v1(doc)
     assert edited[0].steps[0].timestamp == "2026-10-30T11:00:00Z"
+    assert edited[0].steps[0].extra is None
 
 
 def test_v16_session_id_only_subagent_ref_upgrades_and_roundtrips() -> None:
