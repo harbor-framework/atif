@@ -203,6 +203,11 @@ class _FilesystemStoreSession:
                         seen_files=seen,
                     )
                 )
+        for index, ref in enumerate(out):
+            if ref.path is not None and (
+                parent := (self._adapter.session_parent(ref.path) or "").strip()
+            ):
+                out[index] = replace(ref, parent_session_id=parent)
         out.sort(key=lambda r: (r.modified_at or 0.0, str(r.path or r.session_id)), reverse=True)
         return out
 
@@ -287,8 +292,8 @@ class FilesystemSessionMixin:
 
     Mix into a single adapter class (alongside ``Importer`` / ``Exporter``) and declare
     ``default_locations`` (plus optional ``subdirs``, ``skip_dirs``, ``suffixes``,
-    ``exclude_suffixes``, ``max_depth``) so all capabilities live in one class and one
-    ``atif.adapters`` entry point.
+    ``exclude_suffixes``, ``max_depth``, and ``session_parent()``) so all capabilities
+    live in one class and one ``atif.adapters`` entry point.
     """
 
     default_locations: ClassVar[tuple[str, ...]] = ()
@@ -297,6 +302,10 @@ class FilesystemSessionMixin:
     suffixes: ClassVar[tuple[str, ...]] = (".jsonl",)
     exclude_suffixes: ClassVar[tuple[str, ...]] = (".atif.jsonl", ".atif-e.jsonl")
     max_depth: ClassVar[int] = 5
+
+    def session_parent(self, path: Path) -> str | None:
+        """Return the parent session ID for a child log, if the adapter records it."""
+        return None
 
     def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
         """Open a :class:`StoreSession` over ``location`` or :attr:`default_locations`."""
