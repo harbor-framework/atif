@@ -80,6 +80,7 @@ _BUILTIN_ADAPTERS: dict[str, tuple[str, str]] = {
     "codex": ("atif.adapters.codex", "CodexAdapter"),
     "cursor-cli": ("atif.adapters.cursor", "CursorAdapter"),
     "otel": ("atif.adapters.otel", "OtelAdapter"),
+    "openhands": ("atif.adapters.openhands", "OpenHandsAdapter"),
 }
 
 

@@ -8,7 +8,7 @@ Official pure-Python SDK for the **Agent Trajectory Interchange Format (ATIF)** 
 - **Pure-fold consolidation & standalone hydration:** Non-destructive, repeatable `StreamConsolidator` / `consolidate()` (Delta Mode & Self-Contained Mode) and idempotent Phase 3 `hydrate()` / `hydrate_trajectory()`.
 - **Lossless bidirectional `v1.x ↔ v2.0` migration:** Resolver-backed `upgrade_v1()` (forward `continued_trajectory_ref` chains, embedded & external subagents, sandboxed `media_root` SHA-256 digests, promote-by-copy `com.harborframework.v1` round-trip metadata) and multi-root `downgrade_to_v1()` guaranteed to produce valid `atif.v1.Trajectory` models.
 - **Action-scoped canonical normalization:** Opt-in `ActionNormalizer` protocol, `ActionNormalizerChain`, `NoopActionNormalizer`, `fold_tool_name`, and pure `normalize_*_actions()` helpers (built-in cross-harness mapping tables arrive in Wave 2; see [`ROADMAP.md`](https://github.com/harbor-framework/atif/blob/f6b5fe4fba9131b2c21c37833a4c99830bbe0584/sdks/python/ROADMAP.md)).
-- **Harness adapters (`atif.adapters`):** Zero-dependency adapters that turn native agent logs into ATIF v2.0 events for Antigravity (`antigravity-cli`, covering CLI, App, and IDE), Claude Code (`claude-code`), Codex CLI (`codex`), Cursor (`cursor-cli`), and OpenTelemetry OTLP traces and GenAI logs (`otel`). Third-party packages add adapters through the `atif.adapters` entry-point group.
+- **Harness adapters (`atif.adapters`):** Zero-dependency adapters that turn native agent logs into ATIF v2.0 events for Antigravity (`antigravity-cli`, covering CLI, App, and IDE), Claude Code (`claude-code`), Codex CLI (`codex`), classic OpenHands (`openhands`), Cursor (`cursor-cli`), and OpenTelemetry OTLP traces and GenAI logs (`otel`). Third-party packages add adapters through the `atif.adapters` entry-point group.
 - **`atif` command line tool:** `agents`, `sessions`, `convert`, `sync`, `validate`, `inspect`, and `diff`.
 - **Lazy import isolation:** Top-level `atif` uses PEP 562 lazy attribute lookup so `import atif.v1` never loads `atif.v2`, and loading ATIF v2 documents never loads `atif.v1`. Model classes live strictly under `atif.v1` and `atif.v2` (never re-exported at top level).
 - **Versioning policy:** The SDK follows SemVer independently of spec minor releases; `atif.SCHEMA_VERSION` (`"ATIF-v2.0"`) declares the supported specification version.
@@ -215,6 +215,20 @@ atif convert session.atif.jsonl --to atif@1 -o trajectory.json     # ATIF v2 -> 
 atif validate --strict session.atif.jsonl                          # files, dirs, or '-'; --json for CI
 atif inspect session.atif.jsonl
 ```
+
+For a classic OpenHands `openhands.trajectory.json` event array:
+
+```bash
+atif convert openhands.trajectory.json --from openhands --to atif-e@2.0 -o run.atif-e.jsonl
+```
+
+The importer links observations by native event cause and matches provider
+arguments by call ID, not by position in a multi-call response. It preserves
+explicit success and exit-code information in a namespaced extension. Naive
+timestamps are treated as UTC with a finding; ambiguous or conflicting links
+are reported rather than guessed. Discovery searches an explicitly supplied
+directory for files with that name. This adapter does not read the modern
+OpenHands SDK journal or promise lossless conversion of arbitrary extras.
 
 To add a harness, see the [Write an Adapter](https://atif.harborframework.com/guides/writing-an-adapter) guide.
 
