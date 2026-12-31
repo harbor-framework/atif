@@ -29,6 +29,20 @@ from atif.findings import Finding, Severity
 _NAMESPACE = "io.github.pasariga.openhands"
 _MAX_BYTES = 64 * 1024 * 1024
 _FILENAME = "openhands.trajectory.json"
+_NATIVE_TOOL_ACTIONS = frozenset(
+    {"run", "run_ipython", "read", "write", "edit", "browse", "browse_interactive", "call_tool_mcp"}
+)
+
+
+def _compatible_observation(action: str, observation: str) -> bool:
+    # Classic browser/MCP actions use shared observation kinds. Runtime errors
+    # and user rejections can terminate any action with the same native cause.
+    return (
+        observation == action
+        or observation in {"error", "user_rejected"}
+        or (action == "browse_interactive" and observation in {"browse", "download"})
+        or (action == "call_tool_mcp" and observation == "mcp")
+    )
 
 
 def _session_id(raw: bytes) -> str:
@@ -126,7 +140,9 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
                     result_meta.get("tool_call_id") != start_ext["provider_call_id"]
                     or result_meta.get("function_name") != start_ext["function_name"]
                 )
-                or observation != start_ext["native_action"]
+                or not _compatible_observation(start_ext["native_action"], observation)
+                or observation == "error"
+                and row.get("success") is True
                 or datetime.fromisoformat(ts) < datetime.fromisoformat(start_ts)
             ):
                 warn(
@@ -144,6 +160,7 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
                 **start_ext,
                 "result_native_event_id": eid,
                 "cause": cause,
+                "observation": observation,
                 "success": success if isinstance(success, bool) else None,
             }
             extras = row.get("extras")
@@ -162,7 +179,9 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
                 "output": [{"text": str(row.get("content") or "")}],
                 "extensions": {_NAMESPACE: result_ext},
             }
-            if isinstance(success, bool):
+            if observation == "error":
+                patch["errored"] = True
+            elif isinstance(success, bool):
                 patch["errored"] = not success
             emit(f"result:{eid}", ts, action=patch)
             continue
@@ -180,6 +199,8 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
             "observation": observation,
         }
         if observation:
+            # Native observation source labels do not mean assistant authorship.
+            role = "system"
             ext["unlinked_cause"] = cause
             ext["success"] = row.get("success")
             warn(
@@ -191,18 +212,41 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
         if observation and row.get("content"):
             content.append({"text": str(row["content"])})
         meta = row.get("tool_call_metadata")
+        native_only = (
+            meta is None
+            and role == "agent"
+            and isinstance(row.get("action"), str)
+            and row["action"] in _NATIVE_TOOL_ACTIONS
+            and isinstance(row.get("args"), dict)
+        )
+        if native_only:
+            meta = {"function_name": row["action"], "tool_call_id": None}
+            warn(
+                "openhands-native-arguments",
+                "Tool action has no provider metadata; using its native name and arguments.",
+                eid,
+            )
+        elif (
+            meta is None
+            and role == "agent"
+            and row.get("action") not in {"system", "message", "finish", "recall"}
+        ):
+            if isinstance(row.get("args"), dict):
+                ext["native_arguments"] = row["args"]
+            warn(
+                "openhands-unsupported-native-action",
+                "Native action without provider metadata was retained as a step only.",
+                eid,
+            )
         action_id = None
         action_args: dict[str, Any] = {}
         action_name = None
         start_ext: dict[str, Any] = {}
         if row.get("action") and isinstance(meta, dict):
-            if (
-                role != "agent"
-                or not isinstance(meta.get("function_name"), str)
-                or not meta["function_name"].strip()
-            ):
+            function_name = meta.get("function_name")
+            if role != "agent" or not isinstance(function_name, str) or not function_name.strip():
                 raise ValueError("tool actions require an agent source and nonempty function name")
-            action_name = meta["function_name"]
+            action_name = function_name
             provider_id = meta.get("tool_call_id")
             if provider_id is not None and (not isinstance(provider_id, str) or not provider_id):
                 raise ValueError("tool_call_id must be a nonempty string when provided")
@@ -215,7 +259,7 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
                 for call in calls if isinstance(calls, list) else []:
                     if isinstance(call, dict) and provider_id and call.get("id") == provider_id:
                         matches.append(call)
-            args: Any = None
+            args: Any = row.get("args") if native_only else None
             if (
                 len(matches) == 1
                 and isinstance(matches[0].get("function"), dict)
@@ -227,7 +271,7 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
                         args = json.loads(args)
                     except ValueError:
                         args = None
-            argument_source = "provider"
+            argument_source = "native" if native_only else "provider"
             if not isinstance(args, dict):
                 args = row.get("args")
                 argument_source = "native"

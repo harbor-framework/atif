@@ -226,7 +226,10 @@ The importer links observations by native event cause and matches provider
 arguments by call ID, not by position in a multi-call response. It preserves
 explicit success and exit-code information in a namespaced extension. Naive
 timestamps are treated as UTC with a finding; ambiguous or conflicting links
-are reported rather than guessed. Discovery searches an explicitly supplied
+are reported as system steps rather than guessed or attributed to the agent.
+Known native tool actions without provider metadata use their recorded name
+and arguments with a finding. Browser/MCP aliases and error/rejection
+observations are linked by native cause. Discovery searches an explicitly supplied
 directory for files with that name. This adapter does not read the modern
 OpenHands SDK journal or promise lossless conversion of arbitrary extras.
 

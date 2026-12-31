@@ -149,7 +149,8 @@ def test_conflicting_observation_and_bad_shapes():
     result, raw = convert(rows)
     assert "openhands-conflicting-observation" in {f.rule_id for f in result.findings}
     doc = load_bytes(raw, from_format="atif-e@2.0")
-    assert not validate_document(doc)
+    # The deliberately early orphan is retained in source order.
+    assert {f.rule_id for f in validate_document(doc)} == {"chronology-inversion"}
     assert doc.trajectories[0].steps[0].actions[0].end_time is None
     for bad in [
         [event(0)],
@@ -189,3 +190,75 @@ def test_discovery_ids_and_atomic_path(tmp_path):
         adapter.import_path(broken, dest)
     assert dest.read_text() == "keep"
     assert not adapter.detect(b"[1, 2]", filename="openhands.trajectory.json")
+
+
+def test_native_observation_aliases_and_no_provider_metadata():
+    rows = [
+        event(
+            0,
+            action="browse_interactive",
+            args={"url": "https://example.org"},
+            tool_call_metadata={
+                "function_name": "browse",
+                "tool_call_id": "call",
+                "model_response": {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "call",
+                                        "function": {
+                                            "name": "browse",
+                                            "arguments": '{"url":"https://example.org"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            },
+        ),
+        event(1, observation="browse", cause=0, content="page", success=True),
+        event(2, action="run", args={"command": "echo test"}),
+        event(3, observation="error", cause=2, content="failed", success=False),
+        event(4, observation="run", cause=999, content="unlinked output"),
+    ]
+    result, raw = convert(rows)
+    doc = load_bytes(raw, from_format="atif-e@2.0")
+    assert not validate_document(doc)
+    steps = doc.trajectories[0].steps
+    actions = {a.action_id: a for s in steps for a in (s.actions or [])}
+    assert actions["native-0"].output[0].text == "page"
+    assert actions["native-2"].arguments == {"command": "echo test"}
+    assert actions["native-2"].output[0].text == "failed"
+    assert actions["native-2"].errored is True
+    unlinked = next(
+        s for s in steps if any(getattr(c, "text", None) == "unlinked output" for c in s.content)
+    )
+    assert unlinked.source == "system"
+    assert "openhands-native-arguments" in {f.rule_id for f in result.findings}
+
+
+def test_mcp_rejection_and_unknown_native_actions():
+    rows = [
+        event(0, action="call_tool_mcp", args={"tool": "example"}),
+        event(1, observation="mcp", cause=0, content="result"),
+        event(2, action="run", args={"command": "unused"}),
+        event(3, observation="user_rejected", cause=2, content="rejected"),
+        event(4, action="change_agent_state", args={"state": "paused"}),
+        event(5, action="unknown_native", args={"value": 1}),
+        event(6, action="run", args={"command": "failed"}),
+        event(7, observation="error", cause=6, content="error"),
+    ]
+    result, raw = convert(rows)
+    doc = load_bytes(raw, from_format="atif-e@2.0")
+    assert not validate_document(doc)
+    actions = {a.action_id: a for s in doc.trajectories[0].steps for a in (s.actions or [])}
+    assert set(actions) == {"native-0", "native-2", "native-6"}
+    assert actions["native-0"].output[0].text == "result"
+    assert actions["native-2"].output[0].text == "rejected"
+    assert actions["native-2"].errored is None
+    assert actions["native-6"].errored is True
+    assert "openhands-unsupported-native-action" in {f.rule_id for f in result.findings}
