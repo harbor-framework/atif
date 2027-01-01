@@ -100,6 +100,7 @@ class ClaudeCodeTranslator:
         self._skipped_parent_map: dict[str, str | None] = {}
         self._action_canonical_types: dict[str, str] = {}
         self._action_tool_names: dict[str, str] = {}
+        self._boundary_trigger: str | None = None
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -198,6 +199,8 @@ class ClaudeCodeTranslator:
             return [self._emit_trajectory(native_uuid, ts, patch)] if patch is not None else []
         if etype == "system":
             step_obj = build_system_payload(entry, ts, end_event_id=resolved_parent)
+            if step_obj is not None and "compaction" in step_obj:
+                self._boundary_trigger = step_obj["compaction"]["trigger"]
             payloads = [("step", step_obj, None)] if step_obj is not None else []
             return self._fanout(native_uuid, branch_parent, resolved_parent, ts, payloads)
         if etype == "tool_result":
@@ -222,7 +225,10 @@ class ClaudeCodeTranslator:
                 action_canonical_types=self._action_canonical_types,
                 action_tool_names=self._action_tool_names,
                 session_id=self.session_id,
+                boundary_trigger=self._boundary_trigger,
             )
+            if any(kind == "step" and "compaction" in body for kind, body, _ in payloads):
+                self._boundary_trigger = None
             return self._fanout(native_uuid, branch_parent, resolved_parent, ts, payloads)
         if etype == "assistant":
             step_payload = build_assistant_step_payload(

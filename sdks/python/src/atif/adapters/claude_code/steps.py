@@ -235,6 +235,7 @@ def build_user_payloads(
     action_canonical_types: Mapping[str, str],
     action_tool_names: Mapping[str, str] | None = None,
     session_id: str = "",
+    boundary_trigger: str | None = None,
 ) -> list[tuple[str, dict[str, Any], str | None]]:
     """Builds ordered `(kind, body, response_id)` payloads from a Claude Code `user` record."""
     content = msg_obj.get("content")
@@ -286,15 +287,16 @@ def build_user_payloads(
         parse_optional_bool(msg_obj.get("isCompactSummary"))
     )
     is_cmd = any(combined_text.startswith(pfx) for pfx in COMMAND_PREFIXES)
+    # A summary step sets no time, so a fold keeps the time of the boundary record.
+    times = {} if is_compact else {"start_time": ts, "end_time": ts}
     step_obj: dict[str, Any] = {
         "source": "system" if (is_compact or is_cmd) else "user",
-        "start_time": ts,
-        "end_time": ts,
+        **times,
         "content": user_parts,
     }
     if is_compact:
         step_obj["compaction"] = {
-            "trigger": "limit",
+            "trigger": boundary_trigger or "limit",
             "boundary": "replace",
             "summary": combined_text,
         }

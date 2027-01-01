@@ -264,20 +264,17 @@ def build_compact_boundary_step(
     pre_tokens = safe_optional_int(meta_dict.get("preTokens"))
     if pre_tokens is not None and pre_tokens >= 0:
         comp["tokens_before"] = pre_tokens
+    post_tokens = safe_optional_int(meta_dict.get("postTokens"))
+    if post_tokens is not None and post_tokens >= 0:
+        comp["tokens_after"] = post_tokens
     if end_event_id:
         comp["event_id_end"] = end_event_id
-    summary_txt = str(entry.get("content") or "").strip()
-    if summary_txt:
-        comp["summary"] = summary_txt
-    step_obj: dict[str, Any] = {
+    return {
         "source": "system",
         "start_time": ts,
         "end_time": ts,
         "compaction": comp,
     }
-    if summary_txt:
-        step_obj["content"] = [{"text": summary_txt}]
-    return step_obj
 
 
 def build_summary_trajectory_patch(entry: Mapping[str, Any]) -> dict[str, Any] | None:
