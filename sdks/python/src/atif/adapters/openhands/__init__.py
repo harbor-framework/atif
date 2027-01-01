@@ -183,6 +183,11 @@ def _translate(raw: bytes, opts: ConvertOptions) -> tuple[list[dict[str, Any]], 
                 patch["errored"] = True
             elif isinstance(success, bool):
                 patch["errored"] = not success
+            elif observation == "browse" and isinstance(extras, dict):
+                # Classic browser results serialize their error flag in extras.
+                error = extras.get("error")
+                if isinstance(error, bool):
+                    patch["errored"] = error
             emit(f"result:{eid}", ts, action=patch)
             continue
 

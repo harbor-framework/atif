@@ -262,3 +262,56 @@ def test_mcp_rejection_and_unknown_native_actions():
     assert actions["native-2"].errored is None
     assert actions["native-6"].errored is True
     assert "openhands-unsupported-native-action" in {f.rule_id for f in result.findings}
+
+
+@pytest.mark.parametrize(
+    ("native_action", "args"),
+    [
+        ("browse", {"url": "https://example.org"}),
+        ("browse_interactive", {"browser_actions": 'click("1")'}),
+    ],
+)
+@pytest.mark.parametrize(
+    ("result_fields", "expected"),
+    [
+        ({"extras": {"error": True}}, True),
+        ({"extras": {"error": False}}, False),
+        ({"extras": {}}, None),
+        ({}, None),
+        ({"extras": {"error": "false"}}, None),
+        ({"extras": {"error": 1}}, None),
+        ({"extras": {"error": 0}}, None),
+        ({"extras": {"error": None}}, None),
+        ({"success": True, "extras": {"error": True}}, False),
+        ({"success": False, "extras": {"error": False}}, True),
+        ({"success": None, "extras": {"error": True}}, True),
+    ],
+)
+def test_browser_observation_error(native_action, args, result_fields, expected):
+    _, raw = convert(
+        [
+            event(0, action=native_action, args=args),
+            event(1, observation="browse", cause=0, content="page", **result_fields),
+        ]
+    )
+    doc = load_bytes(raw, from_format="atif-e@2.0")
+    assert not validate_document(doc)
+    action = doc.trajectories[0].steps[0].actions[0]
+    assert action.errored is expected
+    assert action.output[0].text == "page"
+    assert action.extensions is not None
+    assert action.extensions["io.github.pasariga.openhands"]["success"] is result_fields.get(
+        "success"
+    )
+
+
+def test_non_browser_extras_error_is_not_inferred():
+    _, raw = convert(
+        [
+            event(0, action="run", args={"command": "echo test"}),
+            event(1, observation="run", cause=0, content="result", extras={"error": True}),
+        ]
+    )
+    doc = load_bytes(raw, from_format="atif-e@2.0")
+    assert not validate_document(doc)
+    assert doc.trajectories[0].steps[0].actions[0].errored is None
