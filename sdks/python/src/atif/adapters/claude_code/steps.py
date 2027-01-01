@@ -287,8 +287,8 @@ def build_user_payloads(
         parse_optional_bool(msg_obj.get("isCompactSummary"))
     )
     is_cmd = any(combined_text.startswith(pfx) for pfx in COMMAND_PREFIXES)
-    # A summary step after a boundary record takes the boundary's trigger and sets no time.
-    times = {} if (is_compact and boundary_trigger) else {"start_time": ts, "end_time": ts}
+    # A summary step sets no time, so a fold keeps the time of the boundary record.
+    times = {} if is_compact else {"start_time": ts, "end_time": ts}
     step_obj: dict[str, Any] = {
         "source": "system" if (is_compact or is_cmd) else "user",
         **times,
