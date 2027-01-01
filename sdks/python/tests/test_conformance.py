@@ -1,4 +1,6 @@
-"""Folder-per-case conformance runner for validation, hydration, consolidation, and migration."""
+"""
+Folder-per-case conformance runner for validation, hydration, consolidation, migration and adapters.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ from typing import Any, Literal
 import pytest
 
 import atif
+from atif import adapters
 from atif.findings import Finding, Severity, has_errors
 from atif.migration import _AUDIO_MEDIA_TYPE_ALIASES, _normalize_timestamp_to_utc
 from atif.v2.documents import AtifEventsDocument, AtifTrajectoriesDocument
@@ -99,6 +102,14 @@ class _MigrationCase:
     roundtrip: bool
     trajectory_id: str | None
     parent_trajectory_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _AdapterCase:
+    case_id: str
+    agent: str
+    input_path: Path
+    expected_path: Path
 
 
 def _read_case_rules(case_dir: Path) -> tuple[str, ...]:
@@ -256,6 +267,19 @@ def _load_migration_cases() -> list[_MigrationCase]:
     return cases
 
 
+def _load_adapter_cases() -> list[_AdapterCase]:
+    suite_dir = CONFORMANCE_DIR / "v2" / "adapters"
+    return [
+        _AdapterCase(
+            case_id=f"v2/adapters/{entry.parent.name}/{entry.name}",
+            agent=entry.parent.name,
+            input_path=entry / "input.jsonl",
+            expected_path=entry / "expected.atif.jsonl",
+        )
+        for entry in sorted(suite_dir.glob("*/*/"))
+    ]
+
+
 _V1_OPAQUE_KEYS: frozenset[str] = frozenset({"extra", "arguments", "tool_definitions"})
 
 
@@ -341,6 +365,7 @@ _VALIDATION_CASES = _load_validation_cases()
 _CONSOLIDATION_CASES = _load_consolidation_cases()
 _HYDRATION_CASES = _load_hydration_cases()
 _MIGRATION_CASES = _load_migration_cases()
+_ADAPTER_CASES = _load_adapter_cases()
 
 
 @pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
@@ -354,6 +379,7 @@ def test_conformance_covers_all_validation_kinds_and_rules() -> None:
     assert _CONSOLIDATION_CASES
     assert _HYDRATION_CASES
     assert _MIGRATION_CASES
+    assert _ADAPTER_CASES
 
     covered_migration_rules: set[str] = set()
     for mcase in _MIGRATION_CASES:
@@ -663,6 +689,19 @@ def test_conformance_migration_lossy_downgrade() -> None:
     ), findings
     for traj in downgraded:
         atif.v1.Trajectory.model_validate(traj.model_dump(mode="python"))
+
+
+@pytest.mark.skipif(not RULES_PATH.is_file(), reason="conformance/ absent outside repo checkout")
+@pytest.mark.parametrize("case", _ADAPTER_CASES, ids=lambda c: c.case_id)
+def test_conformance_adapter_vector(case: _AdapterCase) -> None:
+    """Every v2/adapters harness log converts to its golden trajectories."""
+    converted = adapters.load(case.input_path, from_format=case.agent)
+    assert_trajectories_semantically_equal(
+        parse_ndjson(atif.dumps(converted)),
+        parse_ndjson(case.expected_path.read_text(encoding="utf-8")),
+        label=case.case_id,
+        ignore_create_time=True,
+    )
 
 
 @pytest.mark.skipif(not EXAMPLES_DIR.is_dir(), reason="spec/v2.0/examples absent outside checkout")

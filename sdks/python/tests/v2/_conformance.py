@@ -568,6 +568,9 @@ def _strip_meta_for_comparison(
     meta.pop("manifest", None)
     if ignore_create_time:
         meta.pop("create_time", None)
+    extensions = dict(meta.get("extensions", {}))
+    extensions.pop("com.harborframework.adapter", None)
+    meta["extensions"] = extensions
     out["meta"] = meta
     return out
 

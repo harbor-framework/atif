@@ -54,6 +54,7 @@ Conformance discovery uses a strict **folder-per-case** layout (`<suite>/<case>/
 | `conformance/v2/hydration/` | `tests/test_conformance.py` | Standalone Phase 3 hydration goldens & idempotence |
 | `conformance/v2/consolidation/` | `tests/test_conformance.py` | Three-phase stream consolidation goldens (Delta & Self-Contained) |
 | `conformance/v2/migration/` | `tests/test_conformance.py` | Bidirectional `v1.x ↔ v2.0` migration goldens, `refs/` chains, & round-trip equivalence |
+| `conformance/v2/adapters/<agent>/` | `tests/test_conformance.py` | Harness log → trajectories adapter goldens |
 
 ## 4. Remaining Downstream Integration
 
