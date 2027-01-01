@@ -1,0 +1,3 @@
+{
+  "description": "A user rewind produces two trajectories: the main conversation, and the discarded turns as a child linked to the step they branched from."
+}

@@ -98,6 +98,7 @@ This directory contains the language-agnostic conformance test suite for the **A
   4. `truncated-final-line`: Unterminated, unparseable final line ignored in crash-tolerant `events` ingestion (`reader-truncated-tail`)
   5. `unknown-record-and-meta-field`: Unrecognized record `type: "future_checkpoint"` skipped (`reader-skipped-unknown-record`) while preserving unknown `DocumentMeta` fields (`allow_unknown_meta_fields: true`)
 - **`v2/adapters/<agent>/<case>/`** (`input.jsonl` → `expected.atif.jsonl`): Harness logs and the trajectories their adapter must produce.
+  1. `antigravity-cli/rewind-reuses-step-index`: A user rewind produces two trajectories: the main conversation, and the discarded turns as a child linked to the step they branched from
 
 ## Semantic Conformance Comparator Contract
 
