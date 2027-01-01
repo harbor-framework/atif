@@ -217,10 +217,11 @@ def load_step_transcript(text: str) -> list[dict[str, Any]] | None:
 
     Replaces an earlier non-terminal (or identical) snapshot sharing
     ``(step_index, type, source)`` while preserving distinct terminal records
-    that share a step index, then sorts stably by ``(step_index, line_number)``.
+    that share a step index, then sorts stably by ``(rewinds, step_index, line_number)``.
     """
-    entries: list[tuple[int, int, dict[str, Any]] | None] = []
+    entries: list[tuple[int, int, int, dict[str, Any]] | None] = []
     last_by_key: dict[tuple[int, str, str], int] = {}
+    rewinds = 0
     for line_num, raw_line in enumerate(text.splitlines()):
         stripped = raw_line.strip()
         if not stripped:
@@ -242,18 +243,26 @@ def load_step_transcript(text: str) -> list[dict[str, Any]] | None:
         if prev_pos is not None:
             prev_entry = entries[prev_pos]
             if prev_entry is not None:
-                prev_rec = prev_entry[2]
+                prev_rec = prev_entry[3]
                 prev_status = str(prev_rec.get("status") or "").upper()
                 if prev_rec == record or prev_status not in TERMINAL_STEP_STATUSES:
                     entries[prev_pos] = None
-        entries.append((step_index, line_num, record))
+                elif rec_type == "USER_INPUT":
+                    # NOTE: agy doesn't log a rewind: it reuses the old one's step_index directly.
+                    # If a previous key exists but not a duplicate or pending status, we treat it
+                    # as a rewind
+                    rewinds += 1
+                    for old_key in list(last_by_key):
+                        if old_key[0] >= step_index:
+                            del last_by_key[old_key]
+        entries.append((rewinds, step_index, line_num, record))
         last_by_key[key] = len(entries) - 1
 
     records = [entry for entry in entries if entry is not None]
-    if not any(str(rec.get("type") or "").upper() in CORE_STEP_TYPES for _, _, rec in records):
+    if not any(str(rec.get("type") or "").upper() in CORE_STEP_TYPES for *_, rec in records):
         return None
-    records.sort(key=lambda item: (item[0], item[1]))
-    return [rec for _, _, rec in records]
+    records.sort(key=lambda item: item[:3])
+    return [rec for *_, rec in records]
 
 
 def _merge_message_update(message: dict[str, Any], update: Mapping[str, Any]) -> None:
