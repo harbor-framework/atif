@@ -14,8 +14,8 @@ This directory contains the language-agnostic conformance test suite for the **A
   - Case directory names match `^[a-z0-9][a-z0-9._-]*$` and are sorted deterministically in ASCII order.
   - Canonical case IDs are the directory path relative to `conformance/` (for example, `v1/valid/minimal-v1.0`, `v2/consolidation/basic-session`, `v2/hydration/basic-structural-and-metrics`, `v2/migration/v1.0-minimal`, or `v2/reader/truncated-final-line`).
   - Required fixture files per case directory:
-    - `input.<ext>` — `input.json` for `v1/{valid,invalid}/` and `v2/migration/`, `input.atif-e.jsonl` for `v2/events/{valid,invalid}/` and `v2/consolidation/`, and `input.atif.jsonl` for `v2/trajectories/{valid,invalid}/` and `v2/hydration/`.
-    - `expected.atif.jsonl` — golden consolidated output for `v2/consolidation/<case>/`, golden hydrated output for `v2/hydration/<case>/`, and golden upgraded output for `v2/migration/<case>/`.
+    - `input.<ext>` — `input.json` for `v1/{valid,invalid}/` and `v2/migration/`, `input.atif-e.jsonl` for `v2/events/{valid,invalid}/` and `v2/consolidation/`, `input.atif.jsonl` for `v2/trajectories/{valid,invalid}/` and `v2/hydration/`, and `input.jsonl` for `v2/adapters/<agent>/<case>/`.
+    - `expected.atif.jsonl` — golden consolidated output for `v2/adapters/<agent>/<case>/` and `v2/consolidation/<case>/`, golden hydrated output for `v2/hydration/<case>/`, and golden upgraded output for `v2/migration/<case>/`.
     - Matching `input.atif-e.jsonl` + `expected.atif-e.jsonl` **or** `input.atif.jsonl` + `expected.atif.jsonl` — golden lenient-reader input and re-emitted output pair for `v2/reader/<case>/`.
   - Optional metadata files per case directory (note: `case.json` with non-empty `rules` is required on invalid validation cases):
     - `case.json` — JSON object with allowed keys:
@@ -97,10 +97,12 @@ This directory contains the language-agnostic conformance test suite for the **A
   3. `repeated-meta`: Repeated compatible `type: "meta"` records from concatenated shards (`reader-repeated-meta`)
   4. `truncated-final-line`: Unterminated, unparseable final line ignored in crash-tolerant `events` ingestion (`reader-truncated-tail`)
   5. `unknown-record-and-meta-field`: Unrecognized record `type: "future_checkpoint"` skipped (`reader-skipped-unknown-record`) while preserving unknown `DocumentMeta` fields (`allow_unknown_meta_fields: true`)
+- **`v2/adapters/<agent>/<case>/`** (`input.jsonl` → `expected.atif.jsonl`): Harness logs and the trajectories their adapter must produce.
+  1. `antigravity-cli/rewind-reuses-step-index`: A user rewind produces two trajectories: the main conversation, and the discarded turns as a child linked to the step they branched from
 
 ## Semantic Conformance Comparator Contract
 
-Golden `trajectories` pair runners (`v2/consolidation/`, `v2/hydration/`, `v2/migration/`) compare parsed NDJSON documents semantically rather than by brittle raw bytes or global line order:
+Golden `trajectories` pair runners (`v2/adapters/`, `v2/consolidation/`, `v2/hydration/`, `v2/migration/`) compare parsed NDJSON documents semantically rather than by brittle raw bytes or global line order:
 
 1. **Wire-ordering invariants**: Verify line 1 is `type: "meta"`, `session` precedes all `trajectory` records for the same `session_id`, every `trajectory` precedes its `step` records, every Delta child (`parent_steps_excluded: true`) follows its `parent_trajectory_id` in the same file, and `step_id` values per trajectory are strictly contiguous and ascending.
 2. **Identity-keyed record matching**: Match `session` records by `session_id`, `trajectory` records by `trajectory_id`, `step` records by `(trajectory_id, step_id)`, and `extension` records in input order per `extension.namespace` (allowing valid wire-order variations such as interleaved steps or reordered independent trajectories). Object key order is ignored.
@@ -111,6 +113,7 @@ Golden `trajectories` pair runners (`v2/consolidation/`, `v2/hydration/`, `v2/mi
 7. **Parsed UTC-instant timestamps**: RFC 3339 `Timestamp` fields (`start_time`, `end_time`, `timestamp`, `decision_time`, `expire_time`, and `create_time` unless ignored on dynamic consolidation) compare by parsed UTC instant (supporting fractional-second normalization, offsets, `Z`, and UTC leap seconds).
 8. **Optional empty arrays**: Absent optional array fields compare equal to `[]` so `protojson`-based SDKs match canonical emitters that serialize `ancestor_trajectory_ids: []` on root trajectories. This relaxation MUST NOT apply inside opaque `JsonObject` / `Extensions` subtrees keyed by: `annotations`, `arguments`, `data`, `extensions`, `headers`, `input_schema`, `output_schema`, `parameters`, `requested_schema`.
 9. **Converter-extensible `com.harborframework.v1` keys** (`v2/migration/`): All normative ATIF v2 fields and the 10 specification-defined keys in `extensions["com.harborframework.v1"]` (`schema_version`, `omitted_session_id`, `omitted_trajectory_id`, `llm_call_count`, `message_was_string`, `continued_trajectory_ref`, `subagent_trajectory_ref`, `extra`, `tool_call_extra`, `observation_extra`) must match strictly; converter-private round-trip keys outside that set may vary or be omitted, with lossless round-tripping proven by `roundtrip: true` `downgrade_to_v1()` equivalence.
+10. **Adapter provenance** (`v2/adapters/`): `meta.extensions["com.harborframework.adapter"]`, which records the adapter's name and SDK version, is ignored.
 
 Lenient-reader pairs (`v2/reader/`) compare parsed JSON records line-by-line preserving exact line sequence, key presence, and exact timestamp strings (`bool != int`).
 
@@ -226,3 +229,5 @@ From the repository root:
 ```
 
 Implementations of the Three-Phase Stream Consolidation Algorithm should additionally iterate over every case directory under `conformance/v2/consolidation/<case>/`, consolidate `input.atif-e.jsonl` using `self_contained` from `case.json` (`false` when omitted), assert emitted diagnostic rule slugs match `case.json` `rules` (`[]` when omitted), and assert semantic equivalence against `expected.atif.jsonl` (ignoring `meta.create_time`). Hydration implementations should iterate over every case directory under `conformance/v2/hydration/<case>/`, hydrate `input.atif.jsonl` using `recompute` from `case.json` (`false` when omitted), assert semantic equivalence against `expected.atif.jsonl`, and verify idempotence. Migration implementations should iterate over every case directory under `conformance/v2/migration/<case>/` (skipping `README.md`), build a sandboxed filename resolver when `refs/` is present, upgrade `input.json` with any `trajectory_id` / `parent_trajectory_id` overrides from `case.json`, assert emitted findings match `case.json` `rules` (`[]` when omitted), assert semantic equivalence against `expected.atif.jsonl` (ignoring `meta.create_time` and allowing converter-extensible keys inside `extensions["com.harborframework.v1"]`), and when `roundtrip: true` run `downgrade_to_v1()` and assert canonical v1.x round-trip equivalence (see [`v2/migration/README.md`](./v2/migration/README.md)). Lenient-reader implementations should iterate over `conformance/v2/reader/<case>/`, load `input.*`, assert emitted finding rule slugs match `case.json` `rules` (`[]` when omitted), and assert canonical re-emission matches `expected.*`.
+
+Adapter implementations should iterate over `conformance/v2/adapters/<agent>/<case>/` for each agent they support, convert `input.jsonl`, and assert semantic equivalence against `expected.atif.jsonl`.

@@ -213,6 +213,12 @@ def _extract_step_metrics(record: Mapping[str, Any]) -> dict[str, int] | None:
     )
 
 
+def _to_branch(after_event_id: str | None) -> dict[str, str]:
+    if after_event_id is None:
+        return {"reason": "rewind"}
+    return {"reason": "rewind", "after_event_id": after_event_id}
+
+
 class _EventStreamBuilder:
     """Common deterministic event builder shared by step-transcript and legacy translators."""
 
@@ -321,6 +327,7 @@ def _translate_step_transcript(
 ) -> list[dict[str, Any]]:
     builder = _EventStreamBuilder(session_id=session_id, trajectory_id=trajectory_id)
     pending_calls: deque[_PendingCall] = deque()
+    user_inputs = []
     terminal_status = "completed"
 
     for rec in records:
@@ -334,6 +341,12 @@ def _translate_step_transcript(
         media_parts = _extract_media_parts(rec.get("media"))
 
         if rec_type == "USER_INPUT":
+            after_event_id = builder.events[-1]["event"]["event_id"] if builder.events else None
+            branch = None
+            while user_inputs and user_inputs[-1]["step_index"] >= step_index:
+                after_event_id = user_inputs.pop()["after_event_id"]
+                branch = _to_branch(after_event_id)
+            user_inputs.append({"step_index": step_index, "after_event_id": after_event_id})
             builder.ensure_header(ts)
             pending_calls.clear()
             text = unwrap_user_request(raw_content)
@@ -341,7 +354,9 @@ def _translate_step_transcript(
             if text or not media_parts:
                 content_parts.append({"type": "text", "text": text})
             content_parts.extend(media_parts)
-            builder.emit("agy-user", ts, step={"source": "user", "content": content_parts})
+            builder.emit(
+                "agy-user", ts, branch=branch, step={"source": "user", "content": content_parts}
+            )
             terminal_status = "completed"
             continue
 

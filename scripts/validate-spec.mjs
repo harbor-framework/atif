@@ -2340,6 +2340,14 @@ const CONFORMANCE_SUITES = [
     allowedRuleSlugs: CONFORMANCE_V1_EXTRA_RULE_SLUGS,
   },
   {
+    relDir: 'v2/adapters/antigravity-cli',
+    kind: 'v2_adapter',
+    expectValid: true,
+    inputFile: 'input.jsonl',
+    expectedFile: 'expected.atif.jsonl',
+    allowedRuleCategories: new Set(),
+  },
+  {
     relDir: 'v2/events/valid',
     kind: 'v2_events',
     expectValid: true,
@@ -2733,7 +2741,7 @@ function validateConformance(v2) {
         path.join(conformanceDir, 'v2'),
         'conformance/v2/',
         [],
-        ['events', 'trajectories', 'consolidation', 'hydration', 'migration', 'reader']
+        ['adapters', 'events', 'trajectories', 'consolidation', 'hydration', 'migration', 'reader']
       )
     : null;
   const v2EventsDirs = v2Dirs?.has('events')
@@ -2752,6 +2760,14 @@ function validateConformance(v2) {
         ['valid', 'invalid']
       )
     : null;
+  const v2AdapterDirs = v2Dirs?.has('adapters')
+    ? checkFixedDirectory(
+        path.join(conformanceDir, 'v2', 'adapters'),
+        'conformance/v2/adapters/',
+        [],
+        ['antigravity-cli']
+      )
+    : null;
 
   const verifiedSuiteRelDirs = new Set();
   if (v1Dirs?.has('valid')) verifiedSuiteRelDirs.add('v1/valid');
@@ -2764,6 +2780,7 @@ function validateConformance(v2) {
   if (v2Dirs?.has('hydration')) verifiedSuiteRelDirs.add('v2/hydration');
   if (v2Dirs?.has('migration')) verifiedSuiteRelDirs.add('v2/migration');
   if (v2Dirs?.has('reader')) verifiedSuiteRelDirs.add('v2/reader');
+  if (v2AdapterDirs?.has('antigravity-cli')) verifiedSuiteRelDirs.add('v2/adapters/antigravity-cli');
 
   for (const suite of CONFORMANCE_SUITES) {
     if (!verifiedSuiteRelDirs.has(suite.relDir)) {
@@ -2958,6 +2975,22 @@ function validateConformance(v2) {
             suite.expectValid
               ? `Expected valid v1 fixture but failed: ${errs.join(' | ')}`
               : 'Expected invalid v1 fixture to fail, but it passed!'
+          );
+        } else {
+          recordPass();
+        }
+      } else if (suite.kind === 'v2_adapter') {
+        const expectedPath = path.join(caseDir, suite.expectedFile);
+        const expErrs = validateV2Document(
+          fs.readFileSync(expectedPath, 'utf8'),
+          v2.validateRecord,
+          v2.ajv,
+          'trajectories'
+        );
+        if (expErrs.length > 0) {
+          recordFail(
+            label,
+            `Invalid adapter expected (${caseId}/${suite.expectedFile}): ${expErrs.join(' | ')}`
           );
         } else {
           recordPass();

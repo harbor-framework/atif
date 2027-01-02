@@ -259,6 +259,9 @@ def test_valid_variations_pass_semantic_comparator() -> None:
 
     # Timestamp formatting differences (.000Z / +00:00 / offset) and 1e-12 float ULP diff.
     reordered[0]["meta"]["create_time"] = "2026-10-30T19:00:00Z"
+    reordered[0]["meta"]["extensions"] = {
+        "com.harborframework.adapter": {"name": "a", "version": "1"}
+    }
     t1["trajectory"]["start_time"] = "2026-10-30T13:00:01-05:00"
     t1["trajectory"]["end_time"] = "2026-10-30T18:00:04.000+00:00"
     t1["trajectory"]["final_metrics"]["total_cost_usd"] = 0.1 + 0.2
