@@ -2099,3 +2099,156 @@ def test_orphan_subset_tokens_unpromoted_validates_strictly_and_roundtrips() -> 
         _normalize_v1(restored[0].to_json_dict()),
         _normalize_v1(v1_traj.to_json_dict()),
     )
+
+
+def test_media_root_fallback_without_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sandboxed ``media_root`` works when ``os.open`` lacks ``dir_fd`` (e.g. Windows)."""
+    import subprocess
+
+    import atif.migration as migration_mod
+
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+
+    media_root = tmp_path / "media"
+    img_dir = media_root / "images"
+    img_dir.mkdir(parents=True)
+    # Include CRLF and 0x1A (Windows text-mode EOF) to verify binary reads.
+    payload = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    (img_dir / "shot.png").write_bytes(payload)
+    (media_root / "not_a_dir").write_bytes(b"file")
+    expected_digest = f"urn:sha256:{hashlib.sha256(payload).hexdigest()}"
+
+    v1_ok = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="images/shot.png"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="images/missing.png"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="images"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="not_a_dir/shot.png"),
+                    ),
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(
+                            media_type="image/jpeg", path="https://example.com/a.jpg"
+                        ),
+                    ),
+                ],
+            )
+        ]
+    )
+    doc = atif.upgrade_v1(v1_ok, media_root=media_root)
+    assert not has_errors(atif.validate_document(doc))
+    parts = doc.trajectories[0].steps[0].content
+    assert parts[0].source is not None
+    assert parts[0].source.digest == expected_digest
+    assert parts[0].source.size_bytes == len(payload)
+    for idx in (1, 2, 3, 4):
+        src = parts[idx].source
+        assert src is not None and src.digest is None and src.size_bytes is None
+
+    # Missing media_root returns None digests cleanly; non-directory media_root raises.
+    doc_missing_root = atif.upgrade_v1(v1_ok, media_root=tmp_path / "does-not-exist")
+    missing_src = doc_missing_root.trajectories[0].steps[0].content[0].source
+    assert missing_src is not None and missing_src.digest is None
+
+    file_root = tmp_path / "not_a_dir_root"
+    file_root.write_bytes(b"data")
+    with pytest.raises(MigrationError, match="Failed to open media_root"):
+        atif.upgrade_v1(v1_ok, media_root=file_root)
+
+    # Size cap enforcement.
+    (media_root / "big.png").write_bytes(b"x" * 64)
+    monkeypatch.setattr(migration_mod, "MAX_MEDIA_BYTES", 16)
+    v1_big = _minimal_v1(
+        steps=[
+            V1Step(
+                step_id=1,
+                source="user",
+                message=[
+                    V1ContentPart(
+                        type="image",
+                        source=V1ImageSource(media_type="image/png", path="big.png"),
+                    )
+                ],
+            )
+        ]
+    )
+    with pytest.raises(MigrationError, match="exceeds MAX_MEDIA_BYTES"):
+        atif.upgrade_v1(v1_big, media_root=media_root)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.png").write_bytes(b"SECRET")
+
+    # Symlink rejection (when symlinks can be created in the test environment).
+    can_symlink = True
+    try:
+        (media_root / "escape.png").symlink_to(outside / "secret.png")
+        (media_root / "link_dir").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        can_symlink = False
+
+    if can_symlink:
+        for bad_path, pattern in (
+            ("escape.png", "Symlink leaf"),
+            ("link_dir/secret.png", "Symlink component"),
+        ):
+            v1_bad = _minimal_v1(
+                steps=[
+                    V1Step(
+                        step_id=1,
+                        source="user",
+                        message=[
+                            V1ContentPart(
+                                type="image",
+                                source=V1ImageSource(media_type="image/png", path=bad_path),
+                            )
+                        ],
+                    )
+                ]
+            )
+            with pytest.raises(MigrationError, match=pattern):
+                atif.upgrade_v1(v1_bad, media_root=media_root)
+
+    # Windows NTFS directory junction rejection.
+    if os.name == "nt":
+        junc = media_root / "junc_dir"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+        v1_junc = _minimal_v1(
+            steps=[
+                V1Step(
+                    step_id=1,
+                    source="user",
+                    message=[
+                        V1ContentPart(
+                            type="image",
+                            source=V1ImageSource(
+                                media_type="image/png", path="junc_dir/secret.png"
+                            ),
+                        )
+                    ],
+                )
+            ]
+        )
+        with pytest.raises(MigrationError, match="Symlink component"):
+            atif.upgrade_v1(v1_junc, media_root=media_root)
