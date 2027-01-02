@@ -340,6 +340,140 @@ def _ensure_v1_valid_timestamp(
         return None
 
 
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset(
+    tag
+    for tag in (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0),
+    )
+    if tag
+)
+
+
+def _is_symlink_or_junction(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _hash_media_fd(
+    file_fd: int,
+    *,
+    media_path: str,
+    byte_cap: int,
+) -> tuple[str | None, int | None]:
+    st = os.fstat(file_fd)
+    if not stat.S_ISREG(st.st_mode):
+        return None, None
+    if st.st_size > byte_cap:
+        raise MigrationError(
+            f"Media file {media_path!r} ({st.st_size} bytes) exceeds MAX_MEDIA_BYTES ({byte_cap})."
+        )
+
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    while True:
+        read_size = min(_HASH_CHUNK_BYTES, byte_cap - total_bytes + 1)
+        chunk = os.read(file_fd, read_size)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > byte_cap:
+            raise MigrationError(f"Media file {media_path!r} exceeds MAX_MEDIA_BYTES ({byte_cap}).")
+        hasher.update(chunk)
+    return f"urn:sha256:{hasher.hexdigest()}", total_bytes
+
+
+def _open_sandboxed_media_fallback(
+    media_root: Path,
+    rel_parts: list[str],
+    *,
+    media_path: str,
+) -> int | None:
+    """Open a regular file beneath ``media_root`` on platforms without ``dir_fd`` (e.g. Windows)."""
+    try:
+        root_st = os.stat(media_root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise MigrationError(f"Failed to open media_root {str(media_root)!r}: {exc}") from exc
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise MigrationError(f"Failed to open media_root {str(media_root)!r}: not a directory.")
+
+    resolved_root = media_root.resolve()
+    cur = media_root
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        try:
+            lst = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            raise MigrationError(f"Failed to traverse media path {media_path!r}: {exc}") from exc
+        if _is_symlink_or_junction(lst):
+            raise MigrationError(
+                f"Symlink component {part!r} in media path {media_path!r} "
+                "is rejected under sandboxed media_root."
+            )
+        if not stat.S_ISDIR(lst.st_mode):
+            return None
+
+    leaf = rel_parts[-1]
+    leaf_path = cur / leaf
+    try:
+        lst = os.lstat(leaf_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise MigrationError(f"Failed to read media path {media_path!r}: {exc}") from exc
+    if _is_symlink_or_junction(lst):
+        raise MigrationError(
+            f"Symlink leaf {leaf!r} in media path {media_path!r} "
+            "is rejected under sandboxed media_root."
+        )
+    if not stat.S_ISREG(lst.st_mode):
+        return None
+
+    try:
+        resolved_leaf = leaf_path.resolve(strict=True)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise MigrationError(f"Failed to resolve media path {media_path!r}: {exc}") from exc
+    if not resolved_leaf.is_relative_to(resolved_root):
+        raise MigrationError(f"Media path {media_path!r} resolves outside sandboxed media_root.")
+
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        file_fd = os.open(leaf_path, leaf_flags)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise MigrationError(
+                f"Symlink leaf {leaf!r} in media path {media_path!r} "
+                "is rejected under sandboxed media_root."
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            return None
+        raise MigrationError(f"Failed to read media path {media_path!r}: {exc}") from exc
+
+    try:
+        fstat_res = os.fstat(file_fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            os.close(file_fd)
+            return None
+        if not os.path.samestat(lst, fstat_res):
+            raise MigrationError(f"Media path {media_path!r} changed concurrently while opening.")
+    except BaseException:
+        os.close(file_fd)
+        raise
+    return file_fd
+
+
 def _resolve_sandboxed_media(
     media_path: str,
     media_root: Path,
@@ -350,8 +484,9 @@ def _resolve_sandboxed_media(
 
     Leaves remote/inline URIs (``https://``, ``http://``, ``gs://``, ``s3://``, ``data:``)
     untouched. Rejects ``file:`` URIs, NUL bytes, absolute paths, Windows drive letters,
-    ``..`` traversal segments, symlinks (via TOCTOU-free ``dir_fd`` + ``O_NOFOLLOW``
-    traversal), and files exceeding ``MAX_MEDIA_BYTES`` with :class:`MigrationError`. Opens
+    ``..`` traversal segments, symlinks/junctions (via TOCTOU-free ``dir_fd`` + ``O_NOFOLLOW``
+    traversal on POSIX and component-wise ``lstat`` + containment verification where ``dir_fd``
+    is unavailable), and files exceeding ``MAX_MEDIA_BYTES`` with :class:`MigrationError`. Opens
     leaf paths with ``O_NONBLOCK`` before checking ``stat.S_ISREG`` so FIFOs never block.
     Returns ``(None, None)`` when a safe relative path does not exist or is not a regular file.
     """
@@ -386,9 +521,23 @@ def _resolve_sandboxed_media(
             f"Media path {media_path!r} does not identify a file beneath media_root."
         )
 
+    if os.open not in os.supports_dir_fd:
+        file_fd = _open_sandboxed_media_fallback(media_root, rel_parts, media_path=media_path)
+        if file_fd is None:
+            return None, None
+        try:
+            return _hash_media_fd(file_fd, media_path=media_path, byte_cap=byte_cap)
+        finally:
+            os.close(file_fd)
+
     dir_base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     dir_step_flags = dir_base_flags | getattr(os, "O_NOFOLLOW", 0)
-    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
 
     try:
         cur_fd = os.open(media_root, dir_base_flags)
@@ -397,7 +546,7 @@ def _resolve_sandboxed_media(
     except OSError as exc:
         raise MigrationError(f"Failed to open media_root {str(media_root)!r}: {exc}") from exc
 
-    file_fd: int | None = None
+    file_fd = None
     try:
         for part in rel_parts[:-1]:
             try:
@@ -442,29 +591,7 @@ def _resolve_sandboxed_media(
                 return None, None
             raise MigrationError(f"Failed to read media path {media_path!r}: {exc}") from exc
 
-        st = os.fstat(file_fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, None
-        if st.st_size > byte_cap:
-            raise MigrationError(
-                f"Media file {media_path!r} ({st.st_size} bytes) exceeds "
-                f"MAX_MEDIA_BYTES ({byte_cap})."
-            )
-
-        hasher = hashlib.sha256()
-        total_bytes = 0
-        while True:
-            read_size = min(_HASH_CHUNK_BYTES, byte_cap - total_bytes + 1)
-            chunk = os.read(file_fd, read_size)
-            if not chunk:
-                break
-            total_bytes += len(chunk)
-            if total_bytes > byte_cap:
-                raise MigrationError(
-                    f"Media file {media_path!r} exceeds MAX_MEDIA_BYTES ({byte_cap})."
-                )
-            hasher.update(chunk)
-        return f"urn:sha256:{hasher.hexdigest()}", total_bytes
+        return _hash_media_fd(file_fd, media_path=media_path, byte_cap=byte_cap)
     finally:
         if file_fd is not None:
             os.close(file_fd)
