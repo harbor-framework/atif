@@ -103,6 +103,64 @@ class TestTrajectoryValidatorInputs:
         assert validator.validate(raw)
         assert validator.get_errors() == []
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"agent": {"name": "a", "version": "1"}, "steps": None},
+            {"agent": {"name": "a", "version": "1"}, "steps": [None]},
+            {
+                "agent": {"name": "a", "version": "1"},
+                "steps": [{"step_id": 1, "source": "user", "message": "hi", "observation": "bad"}],
+            },
+            {
+                "agent": {"name": "a", "version": "1"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "user",
+                        "message": "hi",
+                        "observation": {"results": None},
+                    }
+                ],
+            },
+            {
+                "agent": {"name": "a", "version": "1"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "user",
+                        "message": "hi",
+                        "observation": {"results": [None]},
+                    }
+                ],
+            },
+            {
+                "agent": {"name": "a", "version": "1"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "user",
+                        "message": [
+                            {
+                                "type": "image",
+                                "source": {"media_type": "image/png", "path": 123},
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    )
+    def test_malformed_file_reports_validation_errors_without_crashing(
+        self, tmp_path, payload
+    ):
+        path = tmp_path / "malformed.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        validator = TrajectoryValidator()
+
+        assert not validator.validate(path)
+        assert validator.get_errors()
+
 
 class TestTrajectoryValidatorBasics:
     """Basic unit tests for the trajectory validator CLI."""

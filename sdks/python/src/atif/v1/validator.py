@@ -57,7 +57,8 @@ class TrajectoryValidator:
         Args:
             trajectory_data: The parsed trajectory dictionary.
         """
-        if self._trajectory_dir is None:
+        trajectory_dir = self._trajectory_dir
+        if trajectory_dir is None:
             return
 
         def check_content_for_images(content: Any, location: str) -> None:
@@ -72,16 +73,16 @@ class TrajectoryValidator:
                     source = part.get("source", {})
                     if isinstance(source, dict):
                         image_path = source.get("path")
-                        if image_path:
+                        if isinstance(image_path, str) and image_path:
                             # Skip URLs - they can't be validated locally
-                            if self._is_url(image_path):  # ty: ignore[invalid-argument-type]
+                            if self._is_url(image_path):
                                 continue
                             # Handle both absolute and relative paths
-                            path_obj = Path(image_path)  # ty: ignore[invalid-argument-type]
+                            path_obj = Path(image_path)
                             if path_obj.is_absolute():
                                 full_path = path_obj
                             else:
-                                full_path = self._trajectory_dir / image_path  # ty: ignore[unsupported-operator]
+                                full_path = trajectory_dir / image_path
                             if not full_path.exists():
                                 self._add_error(
                                     f"{location}[{idx}].source.path: "
@@ -89,8 +90,14 @@ class TrajectoryValidator:
                                     f"{image_path}"
                                 )
 
+        steps = trajectory_data.get("steps")
+        if not isinstance(steps, list):
+            return
+
         # Check all steps for image references
-        for step_idx, step in enumerate(trajectory_data.get("steps", [])):
+        for step_idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
             step_loc = f"trajectory.steps[{step_idx}]"
 
             # Check message field
@@ -100,14 +107,18 @@ class TrajectoryValidator:
 
             # Check observation results
             observation = step.get("observation")
-            if observation:
-                for res_idx, result in enumerate(observation.get("results", [])):
-                    content = result.get("content")
-                    if isinstance(content, list):
-                        check_content_for_images(
-                            content,
-                            f"{step_loc}.observation.results[{res_idx}].content",
-                        )
+            if isinstance(observation, dict):
+                results = observation.get("results")
+                if isinstance(results, list):
+                    for res_idx, result in enumerate(results):
+                        if not isinstance(result, dict):
+                            continue
+                        content = result.get("content")
+                        if isinstance(content, list):
+                            check_content_for_images(
+                                content,
+                                f"{step_loc}.observation.results[{res_idx}].content",
+                            )
 
     def validate(
         self, trajectory: dict[str, Any] | str | Path, validate_images: bool = True
@@ -132,7 +143,7 @@ class TrajectoryValidator:
             # Path.exists() can raise for oversized JSON strings on Python <3.14.
             if os.path.exists(path):
                 self._trajectory_dir = path.parent
-                with open(path, "r") as f:
+                with open(path, encoding="utf-8") as f:
                     try:
                         trajectory = json.load(f)
                     except json.JSONDecodeError as e:
